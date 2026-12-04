@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import {
   anthropic,
   fileCooldownStore,
@@ -113,7 +114,7 @@ function createSafeFetcher(
     const url = typeof input === "string"
       ? input
       : input instanceof URL ? input.toString() : input.url;
-    allowedUrl(url, expectedOrigin);
+    const parsed = allowedUrl(url, expectedOrigin);
 
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
     const scanId = session?.getStore();
@@ -133,7 +134,7 @@ function createSafeFetcher(
     if (response.status >= 200 && response.status < 300) {
       const raw = await response.text();
       try {
-        validateJsonObject(JSON.parse(raw));
+        validateResponseEnvelope(validateJsonObject(JSON.parse(raw)), parsed.pathname);
       } catch {
         throw new KerfError("invalid_output");
       }
@@ -224,11 +225,49 @@ function mapToolCalls(toolCalls: readonly ToolCall[]): AiToolCall[] {
   }));
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function validateJsonObject(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isPlainObject(value)) {
     throw new KerfError("invalid_output");
   }
-  return value as Record<string, unknown>;
+  return value;
+}
+
+function validateResponseEnvelope(body: Record<string, unknown>, pathname: string): void {
+  if (pathname.endsWith("/chat/completions")) {
+    const choices = body.choices;
+    if (!Array.isArray(choices) || choices.length === 0 || !isPlainObject(choices[0]) ||
+        !isPlainObject(choices[0].message)) {
+      throw new KerfError("invalid_output");
+    }
+    const { content, tool_calls } = choices[0].message;
+    if (content !== undefined && content !== null && typeof content !== "string" &&
+        !(Array.isArray(content) && content.every(isPlainObject))) {
+      throw new KerfError("invalid_output");
+    }
+    if (tool_calls !== undefined && tool_calls !== null &&
+        !(Array.isArray(tool_calls) && tool_calls.every((call) =>
+          isPlainObject(call) && (call.type !== "function" || (
+            typeof call.id === "string" && isPlainObject(call.function) &&
+            typeof call.function.name === "string" && typeof call.function.arguments === "string"
+          )),
+        ))) {
+      throw new KerfError("invalid_output");
+    }
+  } else if (pathname.endsWith("/messages")) {
+    if (!Array.isArray(body.content) || !body.content.every((block) =>
+      isPlainObject(block) && typeof block.type === "string" &&
+      (block.type !== "text" || typeof block.text === "string") &&
+      (block.type !== "tool_use" || (
+        typeof block.id === "string" && typeof block.name === "string" && isPlainObject(block.input)
+      )),
+    )) {
+      throw new KerfError("invalid_output");
+    }
+  }
 }
 
 async function listCooldownsBounded(
@@ -340,12 +379,14 @@ export function createAiProviderClient(
     const baseURL = settings.ai.baseURL;
     if (!baseURL) throw new AiProviderError("provider_unavailable", "AI provider requires a base URL");
     const parsedUrl = allowedUrl(baseURL);
+    const canonicalEndpoint = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}${parsedUrl.search}`;
+    const endpointScope = `openai-compatible:${createHash("sha256").update(canonicalEndpoint).digest("hex").slice(0, 16)}`;
     const model = settings.ai.model ?? DEFAULT_GO_MODEL;
     const defaultModel = model.startsWith("opencode-go/") && model.length > "opencode-go/".length
       ? model.slice("opencode-go/".length) : model;
     providers.push(openaiCompatible({
       id: "openai-compatible", baseURL, apiKey, defaultModel, headers,
-      quotaScope: () => `openai-compatible:${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`,
+      quotaScope: () => endpointScope,
       fetch: createSafeFetcher(parsedUrl.origin, config.fetcher, session),
     }));
   } else {
@@ -425,7 +466,9 @@ export function createAiProviderClient(
         } catch (error) {
           if (!request.signal.aborted &&
               error instanceof KerfError && error.code === "invalid_output") {
-            return { content: "", calls: [] };
+            return request.tools.length > 0
+              ? { content: "", calls: [], invalidResponse: true }
+              : { content: "", calls: [] };
           }
           throw await normalizeError(error, request.signal, cooldowns, secrets, deadlineAt, providers);
         }

@@ -149,6 +149,7 @@ export interface AiTurnRequest {
 export interface AiTurnResponse {
   content?: string;
   calls: AiToolCall[];
+  invalidResponse?: boolean;
 }
 
 export interface AiProviderClient {
@@ -1341,6 +1342,15 @@ export class AiAnalyst {
     }
 
     const trail: InvestigationTrail = { steps: [] };
+    const rejectInvalidResponse = (): InvestigationResult => {
+      trail.steps.push({
+        tool: "verdict",
+        reason: "Rejected malformed or invalid AI provider response",
+        outcome: "rejected",
+        evidenceIds: [],
+      });
+      return { status: "offline", findings: [], proposals: [], trail, reason: "invalid_response" };
+    };
     const tools = broker.getToolDefinitions();
     const messages: ChatCompletionMessageParam[] = [
       { role: "system", content: SYSTEM_PROMPT },
@@ -1386,6 +1396,7 @@ export class AiAnalyst {
           controller.signal,
         );
 
+        if (response.invalidResponse === true) return rejectInvalidResponse();
         const calls = response.calls ?? [];
         if (calls.length === 0) {
           break;
@@ -1470,6 +1481,7 @@ export class AiAnalyst {
         controller.signal,
       );
 
+      if (finalResponse.invalidResponse === true) return rejectInvalidResponse();
       const finalCalls = finalResponse.calls ?? [];
       const finalContent =
         finalCalls.length === 0 ? finalResponse.content : undefined;

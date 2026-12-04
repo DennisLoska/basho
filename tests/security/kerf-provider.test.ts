@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1019,10 +1020,16 @@ const malformedEnvelopes = [
   { name: "null", body: "null", contentType: "application/json" },
   { name: "array", body: "[]", contentType: "application/json" },
   { name: "empty choices", body: '{"choices":[]}', contentType: "application/json" },
+  { name: "missing message", body: '{"choices":[{}]}', contentType: "application/json", provider: "openai" },
+  { name: "null message", body: '{"choices":[{"message":null}]}', contentType: "application/json", provider: "openai" },
+  { name: "null tool call", body: '{"choices":[{"message":{"tool_calls":[null]}}]}', contentType: "application/json", provider: "openai" },
+  { name: "string content", body: '{"content":"not-an-array"}', contentType: "application/json", provider: "anthropic" },
+  { name: "incomplete tool_use", body: '{"content":[{"type":"tool_use"}]}', contentType: "application/json", provider: "anthropic" },
 ];
 
 for (const envelope of malformedEnvelopes) {
   for (const provider of ["openai", "anthropic"] as const) {
+    if (envelope.provider !== undefined && envelope.provider !== provider) continue;
     test(`classifies malformed ${provider} ${envelope.name} envelopes without fallback or backoff`, async () => {
       const primaryHost = provider === "openai" ? "api.openai.com" : "api.anthropic.com";
       const cooldowns = memoryCooldownStore();
@@ -1043,22 +1050,68 @@ for (const envelope of malformedEnvelopes) {
 
       expect(await client.complete(request())).toEqual({ content: "", calls: [] });
       expect(await client.complete({ ...request(), tools: broker().getToolDefinitions() }))
-        .toEqual({ content: "", calls: [] });
+        .toEqual({ content: "", calls: [], invalidResponse: true });
       const analyst = new AiAnalyst({ client });
       const first = await analyst.investigate("scan-fixture", broker());
       expect(first.status).toBe("offline");
       expect(first.reason).toBe("invalid_response");
-      expect(requests.map(({ url }) => hostOf(url))).toEqual(Array(4).fill(primaryHost));
+      expect(requests.map(({ url }) => hostOf(url))).toEqual(Array(3).fill(primaryHost));
       expect(await cooldowns.list()).toEqual([]);
 
       malformed = false;
       const second = await analyst.investigate("scan-fixture", broker());
       expect(second.status).toBe("ready");
-      expect(requests.map(({ url }) => hostOf(url))).toEqual(Array(6).fill(primaryHost));
+      expect(requests.map(({ url }) => hostOf(url))).toEqual(Array(5).fill(primaryHost));
       expect(await cooldowns.list()).toEqual([]);
     });
   }
 }
+
+for (const [name, malformed] of [
+  ["nested envelope", '{"choices":[{}]}'],
+  ["invalid JSON", "not JSON"],
+] as const) {
+  test(`AiAnalyst stops after a malformed tool-turn ${name} even if the next response would be healthy`, async () => {
+    const cooldowns = memoryCooldownStore();
+    let firstResponse = true;
+    const { fetcher, requests } = recordingFetch(() => {
+      if (firstResponse) {
+        firstResponse = false;
+        return new Response(malformed, { headers: { "content-type": "application/json" } });
+      }
+      return openaiResponse(healthyVerdictJson());
+    });
+    const client = createAiProviderClient(settings({ model: "openai/gpt-6-luna" }), SECRETS, {
+      fetcher, cooldowns,
+    })!;
+    const analyst = new AiAnalyst({ client });
+
+    expect(await analyst.investigate("scan-fixture", broker())).toMatchObject({
+      status: "offline", reason: "invalid_response", findings: [], proposals: [],
+      trail: { steps: [{ tool: "verdict", reason: "Rejected malformed or invalid AI provider response", outcome: "rejected", evidenceIds: [] }] },
+    });
+    expect(requests.map(({ url }) => hostOf(url))).toEqual(["api.openai.com"]);
+    expect(await cooldowns.list()).toEqual([]);
+    expect((await analyst.investigate("scan-fixture", broker())).status).toBe("ready");
+    expect(requests.map(({ url }) => hostOf(url))).toEqual(Array(3).fill("api.openai.com"));
+    expect(await cooldowns.list()).toEqual([]);
+  });
+}
+
+test("AiAnalyst rejects a custom client's flagged final turn even when its content is healthy", async () => {
+  const analyst = new AiAnalyst({ client: {
+    async complete(turn) {
+      return {
+        content: healthyVerdictJson(), calls: [],
+        ...(turn.tools.length === 0 ? { invalidResponse: true } : {}),
+      };
+    },
+  } });
+  expect(await analyst.investigate("scan-fixture", broker())).toMatchObject({
+    status: "offline", reason: "invalid_response",
+    trail: { steps: [{ tool: "verdict", reason: "Rejected malformed or invalid AI provider response", outcome: "rejected", evidenceIds: [] }] },
+  });
+});
 
 const toolProviders: Array<{
   name: string;
@@ -1860,7 +1913,8 @@ test("isolates persistent cooldowns between distinct compatible endpoints", asyn
       .toMatchObject({ reason: "rate_limited" });
     const persisted = await fileCooldownStore({ path }).list();
     expect(persisted).toHaveLength(1);
-    expect(persisted[0]!.key).toBe("openai-compatible:https://endpoint-a.example.test/v1");
+    const scopeHash = createHash("sha256").update("https://endpoint-a.example.test/v1").digest("hex").slice(0, 16);
+    expect(persisted[0]!.key).toBe(`openai-compatible:${scopeHash}`);
 
     let unavailable = false;
     const second = recordingFetch(() => unavailable
@@ -1887,6 +1941,35 @@ test("isolates persistent cooldowns between distinct compatible endpoints", asyn
     expect(await captureFailure(() => secondClient.complete(request())))
       .toMatchObject({ reason: "provider_unavailable" });
     expect(second.requests).toHaveLength(2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("isolates persistent cooldowns between query-routed compatible endpoints without storing raw queries", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "basho-compatible-query-cooldowns-"));
+  try {
+    const path = join(dir, "cooldowns.json");
+    const endpoint = "https://compatible.example.test/v1";
+    const { fetcher, requests } = recordingFetch(({ url }) => new URL(url).searchParams.get("route") === "a"
+      ? Response.json({ error: { message: "fixture quota" } }, { status: 429, headers: { "retry-after": "120" } })
+      : openaiResponse());
+    const first = createAiProviderClient(compatibleSettings({ baseURL: `${endpoint}?route=a` }), SECRETS, {
+      fetcher, cooldowns: fileCooldownStore({ path }),
+    })!;
+    expect(await captureFailure(() => first.complete(request()))).toMatchObject({ reason: "rate_limited" });
+
+    const second = createAiProviderClient(compatibleSettings({ baseURL: `${endpoint}?route=b` }), SECRETS, {
+      fetcher, cooldowns: fileCooldownStore({ path }),
+    })!;
+    expect(await second.complete(request())).toEqual({ content: "{}", calls: [] });
+    const persisted = await fileCooldownStore({ path }).list();
+    expect(persisted).toHaveLength(1);
+    const scopeHash = createHash("sha256").update(`${endpoint}?route=a`).digest("hex").slice(0, 16);
+    expect(persisted[0]!.key).toBe(`openai-compatible:${scopeHash}`);
+    expect(persisted[0]!.key).not.toContain("route=a");
+    expect(await captureFailure(() => first.complete(request()))).toMatchObject({ reason: "rate_limited" });
+    expect(requests.map(({ url }) => new URL(url).searchParams.get("route"))).toEqual(["a", "b"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
