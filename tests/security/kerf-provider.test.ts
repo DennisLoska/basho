@@ -10,6 +10,10 @@ import {
   AiAnalyst,
   AiProviderError,
   EvidenceBroker,
+  INVESTIGATION_DEADLINE_MS,
+  MAX_TOOL_ROUNDS,
+  PROVIDER_MAX_TOKENS,
+  PROVIDER_TIMEOUT_MS,
   createAiProviderClient,
 } from "../../src/security/ai-analyst";
 import type {
@@ -293,7 +297,8 @@ test("defaults to OpenCode Go subscription inference", async () => {
     "https://opencode.ai/inference/go/openai/v1/chat/completions",
   );
   expect(requests[0]!.body.model).toBe("deepseek-v4.1-flash");
-  expect(requests[0]!.body.max_tokens).toBe(1500);
+  expect(requests[0]!.body.max_tokens).toBe(4096);
+  expect(requests[0]!.body.max_tokens).toBe(PROVIDER_MAX_TOKENS);
   expect(requests[0]!.body.response_format).toEqual({
     type: "json_object",
   });
@@ -532,8 +537,8 @@ test("unblocks error normalization when the monotonic turn deadline expires with
         await backing.set(cooldown);
         setCalls += 1;
         if (setCalls === 2) {
-          // Advance the monotonic clock so only ~20ms of the 12s turn deadline remains.
-          nowMs = 12_980;
+          // Advance the monotonic clock so only ~20ms of the turn deadline remains.
+          nowMs = 1_000 + PROVIDER_TIMEOUT_MS - 20;
         }
       },
       list: () => {
@@ -2096,7 +2101,7 @@ test("redacts every provider credential and raw body from errors", async () => {
 // Task 4 Step 6: timeout and abort semantics
 // ---------------------------------------------------------------------------
 
-test("enforces a single twelve-second provider turn deadline", async () => {
+test("enforces a single provider turn deadline without a fallback request", async () => {
   const { fetcher, requests } = recordingFetch(({ init }) =>
     new Promise<Response>((_, reject) => {
       const signal = init.signal;
@@ -2114,6 +2119,7 @@ test("enforces a single twelve-second provider turn deadline", async () => {
   const client = createAiProviderClient(settings(), SECRETS, {
     fetcher,
     cooldowns: memoryCooldownStore(),
+    timeoutMs: 250,
   })!;
 
   const started = performance.now();
@@ -2129,10 +2135,37 @@ test("enforces a single twelve-second provider turn deadline", async () => {
 
   expect(failure).toBeInstanceOf(AiProviderError);
   expect((failure as AiProviderError).reason).toBe("timeout");
-  expect(elapsed).toBeGreaterThanOrEqual(11_500);
-  expect(elapsed).toBeLessThan(15_000);
+  expect(elapsed).toBeGreaterThanOrEqual(200);
+  expect(elapsed).toBeLessThan(2_000);
   expect(requests).toHaveLength(1);
-}, 16_000);
+}, 5_000);
+
+test("pins the provider turn budget and investigation deadline, ignoring invalid timeout overrides", async () => {
+  expect(PROVIDER_TIMEOUT_MS).toBe(45_000);
+  expect(PROVIDER_MAX_TOKENS).toBe(4_096);
+  expect(INVESTIGATION_DEADLINE_MS).toBe(
+    (MAX_TOOL_ROUNDS + 1) * PROVIDER_TIMEOUT_MS + 10_000,
+  );
+  expect(INVESTIGATION_DEADLINE_MS).toBe(190_000);
+
+  for (const timeoutMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const { fetcher } = recordingFetch(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      return openaiResponse("{}");
+    });
+
+    const client = createAiProviderClient(settings(), SECRETS, {
+      fetcher,
+      cooldowns: memoryCooldownStore(),
+      timeoutMs,
+    })!;
+
+    expect(await client.complete(request())).toEqual({
+      content: "{}",
+      calls: [],
+    });
+  }
+}, 10_000);
 
 test("aborts immediately on caller abort without a fallback request", async () => {
   const { fetcher, requests } = recordingFetch(({ init }) =>

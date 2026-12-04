@@ -27,6 +27,7 @@ import type { HttpFetcher, SecuritySecrets, SecuritySettings } from "./types";
 export interface AiProviderClientOptions {
   fetcher?: HttpFetcher;
   cooldowns?: CooldownStore;
+  timeoutMs?: number;
 }
 
 export type ProviderFailureReason =
@@ -56,8 +57,8 @@ export class AiProviderError extends Error {
   }
 }
 
-const PROVIDER_TIMEOUT_MS = 12_000;
-const PROVIDER_MAX_TOKENS = 1_500;
+export const PROVIDER_TIMEOUT_MS = 45_000;
+export const PROVIDER_MAX_TOKENS = 4_096;
 const USER_AGENT = "basho-security-analyst/1.0";
 const LEGACY_ZEN_PATH = /\/zen\/(?:go\/)?v1(?:\/|$)/i;
 const OPENAI_MODELS = ["gpt-6-luna", "gpt-6.2-sol"];
@@ -394,6 +395,12 @@ export function createAiProviderClient(
 ): AiProviderClient | undefined {
   const config = typeof options === "function" ? { fetcher: options } : (options ?? {});
   const cooldowns = config.cooldowns ?? fileCooldownStore();
+  const timeoutMs =
+    typeof config.timeoutMs === "number" &&
+    Number.isFinite(config.timeoutMs) &&
+    config.timeoutMs > 0
+      ? config.timeoutMs
+      : PROVIDER_TIMEOUT_MS;
   const providers: ProviderConfig[] = [];
   const goModels = [...new Set([DEFAULT_GO_MODEL, ...(settings.ai.opencodeGoAllow ?? [])])];
   const catalog = new Map<string, readonly string[]>([
@@ -451,13 +458,13 @@ export function createAiProviderClient(
     fallback: providers.map((provider) => provider.id!),
     policy: ROUTING_POLICY,
     cooldowns,
-    timeoutMs: PROVIDER_TIMEOUT_MS,
+    timeoutMs,
   });
 
   return {
     complete(request): Promise<AiTurnResponse> {
       const executeTurn = async (): Promise<AiTurnResponse> => {
-        const deadlineAt = performance.now() + PROVIDER_TIMEOUT_MS;
+        const deadlineAt = performance.now() + timeoutMs;
         try {
           if (request.signal.aborted) throw new KerfError("aborted");
           const preferredRoute = settings.ai.provider === "kerf" && settings.ai.model !== undefined
@@ -465,7 +472,7 @@ export function createAiProviderClient(
           const common = {
             messages: request.tools.length > 0 ? translateMessages(request) : translateFinalMessages(request),
             maxTokens: PROVIDER_MAX_TOKENS,
-            timeoutMs: PROVIDER_TIMEOUT_MS,
+            timeoutMs,
             signal: request.signal,
             ...preferredRoute,
             ...(settings.ai.provider === "kerf" && settings.ai.sessionHeader

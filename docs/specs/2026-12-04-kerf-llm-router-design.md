@@ -45,6 +45,7 @@ Integrate the `kerf` v0.1.0 TypeScript LLM router SDK into Basho's security AI a
 export interface AiProviderClientOptions {
   fetcher?: HttpFetcher;
   cooldowns?: CooldownStore;
+  timeoutMs?: number;
 }
 
 export function createAiProviderClient(
@@ -80,7 +81,7 @@ In `kerf` mode (`provider: "kerf"`, the new default):
   - `retry: { maxRetries: 0, baseDelayMs: 250, maxDelayMs: 2_000 }`
   - Provider-wide quota scopes (default Kerf provider-ID scope) so Go quota exhaustion suspends Go routing across models.
   - `cooldowns`: `options.cooldowns ?? fileCooldownStore()`.
-  - `timeoutMs: PROVIDER_TIMEOUT_MS` (12,000 ms) — single turn deadline across fallback and structured negotiation.
+  - `timeoutMs: PROVIDER_TIMEOUT_MS` (45,000 ms, overridable via `options.timeoutMs`) — single turn deadline across fallback and structured negotiation (paired with `INVESTIGATION_DEADLINE_MS` = 190,000 ms in `AiAnalyst`).
 
 In `openai-compatible` mode (`provider: "openai-compatible"`):
 - Single provider constructed via Kerf `openaiCompatible({ id: "openai-compatible", baseURL: settings.ai.baseURL, apiKey: secrets.aiKey, defaultModel, headers: { "User-Agent": USER_AGENT }, quotaScope: () => endpointScope, fetch: guardedFetch })`.
@@ -170,12 +171,12 @@ Legacy migration & Zen URL rejection:
 
 ### Tool Turns vs. Final Structured JSON Turn
 - **With tools (`request.tools.length > 0`):**
-  - Translates history with `translateMessages` and calls `router.complete({ messages, tools, toolChoice: "auto", maxTokens: 1500, timeoutMs: PROVIDER_TIMEOUT_MS, signal: request.signal, ...(session ? { session } : {}), ...preferredRoute })`.
+  - Translates history with `translateMessages` and calls `router.complete({ messages, tools, toolChoice: "auto", maxTokens: 4096, timeoutMs: PROVIDER_TIMEOUT_MS, signal: request.signal, ...(session ? { session } : {}), ...preferredRoute })`.
   - If `router.complete` throws `KerfError("invalid_output")` (from malformed JSON or malformed nested 2xx response envelopes caught by `createSafeFetcher`), returns `{ content: "", calls: [], invalidResponse: true }` so `AiAnalyst` terminates immediately with `invalid_response` and resets provider backoff.
 - **Without tools (`request.tools.length === 0`, final verdict turn):**
-  - Translates history with `translateFinalMessages` and calls `router.completeObject({ messages, maxTokens: 1500, timeoutMs: PROVIDER_TIMEOUT_MS, signal: request.signal, ...(session ? { session } : {}), ...preferredRoute, modes: ["json_object", "prompt"], schema: { name: "security_verdict", jsonSchema: { type: "object" }, validate: validateJsonObject } })`.
+  - Translates history with `translateFinalMessages` and calls `router.completeObject({ messages, maxTokens: 4096, timeoutMs: PROVIDER_TIMEOUT_MS, signal: request.signal, ...(session ? { session } : {}), ...preferredRoute, modes: ["json_object", "prompt"], schema: { name: "security_verdict", jsonSchema: { type: "object" }, validate: validateJsonObject } })`.
   - On `opencode-go` (OpenAI-chat) and `openai`, Kerf sends `response_format: { type: "json_object" }`.
-  - On `anthropic` (fallback or explicit override), Kerf catches `unsupported_capability` on `json_object`, memoizes it for that `(provider, model)`, and transparently completes in `prompt` mode within the same 12s deadline!
+  - On `anthropic` (fallback or explicit override), Kerf catches `unsupported_capability` on `json_object`, memoizes it for that `(provider, model)`, and transparently completes in `prompt` mode within the same 45s deadline!
   - Returns `{ content: JSON.stringify(result.value), calls: [] }` (clean valid JSON even if Anthropic emitted a single JSON code fence), leaving full verdict/evidence validation to `AiAnalyst.parseFinalResponse`.
   - If `completeObject` throws `KerfError("invalid_output")` (from malformed JSON or malformed nested 2xx envelopes), returns `{ content: "", calls: [] }` so `AiAnalyst.parseFinalResponse` classifies it as `invalid_response` and resets provider backoff (instead of `provider_unavailable` / provider backoff).
 
@@ -227,7 +228,7 @@ Legacy migration & Zen URL rejection:
    - Native JSON-schema tool calling (all 5 tools) across providers
    - SSRF & redirect guard: origin mismatch, private `http://`, embedded credentials, `redirect: "error"`, 3xx status, cross-origin `response.redirected` all reject immediately without falling back to the next provider
    - Credential resolution: `OPENCODE_API_KEY` precedence over `~/.local/share/opencode/auth.json` (`["opencode-go"].key`), fallback-only credentials (`OPENAI_API_KEY` or `ANTHROPIC_API_KEY` alone), missing/malformed auth file -> `undefined` (`unconfigured`), test isolation from host home directory
-   - Timeout & `AbortSignal`: 12s per-turn timeout, external abort cancels immediately, secret redaction across all 3 API keys
+   - Timeout & `AbortSignal`: 45s per-turn timeout (`PROVIDER_TIMEOUT_MS` = 45,000 ms, `PROVIDER_MAX_TOKENS` = 4,096, `INVESTIGATION_DEADLINE_MS` = 190,000 ms, with `options.timeoutMs` override), external abort cancels immediately, secret redaction across all 3 API keys
    - Config migration: old bundled `opencode-harness` + `zen/go/v1` migrates cleanly to `kerf`; `OPENCODE_SERVER_URL` / `serverUrl` / explicit `/zen/v1` / `/zen/go/v1` fail with clear migration errors
 3. **Update docs & fixtures:** `README.md` (keeping all `tests/security/docs.test.ts` terms intact), `GLOSSARY.md`, `docs/adr/0004-kerf-llm-router-adoption.md`, and any test fixtures still specifying `"opencode-harness"` (`tests/security/lockdown.test.ts`, `tests/security/collector.test.ts`, `tests/security/runtime-auth-scanner.test.ts`).
 
