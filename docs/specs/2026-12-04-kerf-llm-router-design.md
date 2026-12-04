@@ -83,8 +83,9 @@ In `kerf` mode (`provider: "kerf"`, the new default):
   - `timeoutMs: PROVIDER_TIMEOUT_MS` (12,000 ms) — single turn deadline across fallback and structured negotiation.
 
 In `openai-compatible` mode (`provider: "openai-compatible"`):
-- Single provider constructed via Kerf `openaiCompatible({ id: "openai-compatible", baseURL: settings.ai.baseURL, apiKey: secrets.aiKey, defaultModel, headers: { "User-Agent": USER_AGENT }, fetch: guardedFetch })`.
+- Single provider constructed via Kerf `openaiCompatible({ id: "openai-compatible", baseURL: settings.ai.baseURL, apiKey: secrets.aiKey, defaultModel, headers: { "User-Agent": USER_AGENT }, quotaScope: () => endpointScope, fetch: guardedFetch })`.
 - Requires `secrets.aiKey` (returns `undefined` when missing) and a validated non-Zen `settings.ai.baseURL`.
+- Cooldown scope (`quotaScope`) hashes the canonical endpoint (`origin + pathname` with trailing slashes stripped `+ search`) with SHA-256 (`openai-compatible:<16-hex>`) so distinct custom endpoints keep isolated cooldown entries.
 - Preserves `x-opencode-session` header when `settings.ai.sessionHeader` is true via an `AsyncLocalStorage`-scoped header injection inside the `openai-compatible` provider's guarded `fetch` wrapper (since Kerf's `openai-chat` transport strips `x-opencode-session` from per-request `headers` outside `opencode-go`).
 
 ### Configuration & Legacy Migration (`src/security/types.ts`, `src/security/config.ts`, `config/security.json`)
@@ -156,10 +157,11 @@ Legacy migration & Zen URL rejection:
 ## Data Flow & Edge Cases (auto-approved)
 
 ### Message & Tool Translation
-- `ChatCompletionMessageParam[]` -> Kerf `Message[]`:
+- Tool turns (`request.tools.length > 0`) use `translateMessages(request)` (`ChatCompletionMessageParam[]` -> Kerf `Message[]`), preserving native `toolCalls`/`tool` messages with Anthropic-compatible tool call IDs allocated by `AiAnalyst` against `SAFE_CALL_ID_PATTERN` (`/^[A-Za-z0-9_-]{1,64}$/`):
   - `system` / `user`: `{ role, content: serializeContent(msg.content) }`
   - `assistant`: `{ role: "assistant", ...(text ? { content: text } : {}), ...(toolCalls.length ? { toolCalls } : {}) }` mapping `tool_calls` (`type === "function"`) to `{ id, name, arguments }`.
   - `tool`: `{ role: "tool", toolCallId: msg.tool_call_id, content: serializeContent(msg.content) }`.
+- Tool-free final verdict turns (`request.tools.length === 0`, `router.completeObject`) use `translateFinalMessages(request)` to flatten earlier `assistant` tool calls (`[Tool calls requested: ...]`) and `tool` results (`role: "user"`, `[Tool result for <toolCallId>]: ...`) into plain-text `assistant`/`user` messages so Anthropic never receives `tool_use`/`tool_result` blocks without `tools`.
 - `ChatCompletionTool[]` -> Kerf `ToolDefinition[]`:
   - Each `type === "function"` tool maps to `{ name: tool.function.name, description: tool.function.description, inputSchema: tool.function.parameters }`.
 - Kerf `Completion` -> `AiTurnResponse`:
@@ -168,13 +170,14 @@ Legacy migration & Zen URL rejection:
 
 ### Tool Turns vs. Final Structured JSON Turn
 - **With tools (`request.tools.length > 0`):**
-  - Calls `router.complete({ messages, tools, toolChoice: "auto", maxTokens: 1500, timeoutMs: PROVIDER_TIMEOUT_MS, signal: request.signal, ...(session ? { session } : {}), ...preferredRoute })`.
+  - Translates history with `translateMessages` and calls `router.complete({ messages, tools, toolChoice: "auto", maxTokens: 1500, timeoutMs: PROVIDER_TIMEOUT_MS, signal: request.signal, ...(session ? { session } : {}), ...preferredRoute })`.
+  - If `router.complete` throws `KerfError("invalid_output")` (from malformed JSON or malformed nested 2xx response envelopes caught by `createSafeFetcher`), returns `{ content: "", calls: [], invalidResponse: true }` so `AiAnalyst` terminates immediately with `invalid_response` and resets provider backoff.
 - **Without tools (`request.tools.length === 0`, final verdict turn):**
-  - Calls `router.completeObject({ messages, maxTokens: 1500, timeoutMs: PROVIDER_TIMEOUT_MS, signal: request.signal, ...(session ? { session } : {}), ...preferredRoute, modes: ["json_object", "prompt"], schema: { name: "security_verdict", jsonSchema: { type: "object" }, validate: validateJsonObject } })`.
+  - Translates history with `translateFinalMessages` and calls `router.completeObject({ messages, maxTokens: 1500, timeoutMs: PROVIDER_TIMEOUT_MS, signal: request.signal, ...(session ? { session } : {}), ...preferredRoute, modes: ["json_object", "prompt"], schema: { name: "security_verdict", jsonSchema: { type: "object" }, validate: validateJsonObject } })`.
   - On `opencode-go` (OpenAI-chat) and `openai`, Kerf sends `response_format: { type: "json_object" }`.
   - On `anthropic` (fallback or explicit override), Kerf catches `unsupported_capability` on `json_object`, memoizes it for that `(provider, model)`, and transparently completes in `prompt` mode within the same 12s deadline!
   - Returns `{ content: JSON.stringify(result.value), calls: [] }` (clean valid JSON even if Anthropic emitted a single JSON code fence), leaving full verdict/evidence validation to `AiAnalyst.parseFinalResponse`.
-  - If `completeObject` throws `KerfError("invalid_output")`, returns `{ content: "", calls: [] }` so `AiAnalyst.parseFinalResponse` classifies it as `invalid_response` instead of `provider_unavailable` / provider backoff!
+  - If `completeObject` throws `KerfError("invalid_output")` (from malformed JSON or malformed nested 2xx envelopes), returns `{ content: "", calls: [] }` so `AiAnalyst.parseFinalResponse` classifies it as `invalid_response` and resets provider backoff (instead of `provider_unavailable` / provider backoff).
 
 ### Headers (`User-Agent` and `x-opencode-session`)
 - Every provider gets `headers: { "User-Agent": "basho-security-analyst/1.0" }`.
@@ -192,14 +195,15 @@ Legacy migration & Zen URL rejection:
   2. Exact `parsed.origin === expectedOrigin` (and `http:` only for local/private/Tailscale hosts).
   3. Outbound `redirect: "error"` on `RequestInit`.
   4. Rejects `3xx` responses and `response.redirected` with missing/cross-origin/credentialed `response.url`.
-- **Critical Kerf integration detail:** Violations throw `new KerfError("policy", { message: "..." })` (NOT a retryable/fallback-eligible error), guaranteeing Kerf NEVER falls back to another provider on an SSRF/redirect policy rejection. Outside `router.complete`/`completeObject`, `mapKerfError` converts `KerfError("policy")` into `AiProviderError("provider_unavailable", safeMessage)` matching Basho's existing contract.
+  5. Validates 2xx response bodies as JSON objects matching the expected `/chat/completions` or `/messages` nested envelope shape, throwing `new KerfError("invalid_output")` on malformed JSON or malformed nested 2xx envelopes.
+- **Critical Kerf integration detail:** Violations throw `new KerfError("policy")` (no `{ message: "..." }` option, matching Kerf v0.1.0; NOT a retryable/fallback-eligible error), guaranteeing Kerf NEVER falls back to another provider on an SSRF/redirect policy rejection. Outside `router.complete`/`completeObject`, `normalizeError` converts `KerfError("policy")` into `AiProviderError("provider_unavailable", safeMessage)` matching Basho's existing contract.
 
 ### Error Mapping & Backoff Coordination
 - `KerfError` / `RoutesExhaustedError` / `ModelNotAllowedError` -> `AiProviderError`:
-  - `signalAborted` or `code === "timeout"` or `code === "aborted"` (or all failed attempts in `RoutesExhaustedError` are `timeout`) -> `AiProviderError("timeout", "AI provider request timed out")`.
-  - `code === "rate_limited"` (or `RoutesExhaustedError` where any failed attempt is `rate_limited` or cooldown-skipped due to rate limit) -> `AiProviderError("rate_limited", "AI provider rate limited", retryAfterHint)`.
-    - Extract `retryAfterHint` from `error.retryAfterMs` when present, or when `RoutesExhaustedError`, query `await cooldowns.list()` for the earliest future `until` timestamp among active cooldowns (`{ kind: "date", epochMs: earliestUntil }`).
-  - `code === "invalid_output"` -> return `{ content: "", calls: [] }` (handled as `invalid_response` by `AiAnalyst`, not an `AiProviderError`).
+  - `signalAborted` or `code === "timeout"` or `code === "aborted"` (or all non-`unsupported_capability` failed attempts in `RoutesExhaustedError` are `timeout`, excluding `unsupported_capability` negotiation probes from the all-timeout check) -> `AiProviderError("timeout", "AI provider request timed out")`.
+  - `code === "rate_limited"` (or `RoutesExhaustedError` where any failed attempt is `rate_limited` or any cooldown-skipped involved scope has an active `rate_limited` cooldown) -> `AiProviderError("rate_limited", "AI provider rate limited", retryAfterHint)`.
+    - Extract `retryAfterHint` from `error.retryAfterMs` when present; on `RoutesExhaustedError`, resolve each attempt's scope (`provider.quotaScope?.(route) ?? route.provider`), query `cooldowns.list()` bounded by the turn deadline/signal, and emit `{ kind: "date", epochMs: earliestUntil }` ONLY when every involved provider scope in the exhausted request has an active cooldown entry (never letting a single cooled primary inflate backoff while an uncooled fallback failed with a transient/timeout error).
+  - `code === "invalid_output"` (from malformed JSON or malformed nested 2xx envelopes, when `!request.signal.aborted`) -> return `{ content: "", calls: [] }` on tool-free turns and `{ content: "", calls: [], invalidResponse: true }` on tool turns so `AiAnalyst` terminates immediately with `invalid_response` and resets provider backoff (not an `AiProviderError`).
   - `code === "policy" | "auth" | "model_not_allowed" | "route_unresolved" | "invalid_request" | "configuration" | "provider_unavailable" | "internal"` -> `AiProviderError("provider_unavailable", safeRedactedMessage)`.
 - Never leak `secrets.aiKey`, `secrets.openaiApiKey`, `secrets.anthropicApiKey`, `Authorization`/`x-api-key` headers, or raw upstream response bodies in error messages or stacks.
 

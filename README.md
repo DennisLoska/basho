@@ -132,12 +132,14 @@ endpoint are no longer supported. Basho automatically migrates the former
 bundled harness configuration, but operators who previously set
 `BASHO_AI_PROVIDER` to the removed harness value must unset it or change it
 to `kerf` (otherwise startup fails). Operators who previously set
-`BASHO_AI_PROVIDER=openai-compatible` with `OPENCODE_API_KEY` and relied on
-the old shipped `/zen/go/v1` endpoint without `OPENCODE_BASE_URL` will also
-hit a startup error because `config/security.json` no longer ships a default
-Zen `baseURL`: either unset `BASHO_AI_PROVIDER` (or set it to `kerf`) to use
-`kerf` with OpenCode Go, or set an explicit non-Zen `OPENCODE_BASE_URL` if
-targeting a custom endpoint. Remove `OPENCODE_SERVER_URL`,
+`BASHO_AI_PROVIDER=openai-compatible` (or `ai.provider: "openai-compatible"`
+in `config/security.json`) with `OPENCODE_API_KEY` and relied on the old
+shipped `/zen/go/v1` endpoint without `OPENCODE_BASE_URL` (or `ai.baseURL`)
+will also hit a startup error because `config/security.json` no longer ships
+a default Zen `baseURL`: either unset `BASHO_AI_PROVIDER` (or set it to
+`kerf`) and set `ai.provider` to `"kerf"` (or remove it) to use `kerf` with
+OpenCode Go, or configure an explicit non-Zen `OPENCODE_BASE_URL` /
+`ai.baseURL` if targeting a custom endpoint. Remove `OPENCODE_SERVER_URL`,
 `OPENCODE_SERVER_PASSWORD`, and any custom legacy harness server
 configuration.
 
