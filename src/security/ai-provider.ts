@@ -256,6 +256,10 @@ function validateResponseEnvelope(body: Record<string, unknown>, pathname: strin
         ))) {
       throw new KerfError("invalid_output");
     }
+    if (choices[0].finish_reason === "tool_calls" &&
+        !(Array.isArray(tool_calls) && tool_calls.length > 0)) {
+      throw new KerfError("invalid_output");
+    }
   } else if (pathname.endsWith("/messages")) {
     if (!Array.isArray(body.content) || !body.content.every((block) =>
       isPlainObject(block) && typeof block.type === "string" &&
@@ -264,6 +268,10 @@ function validateResponseEnvelope(body: Record<string, unknown>, pathname: strin
         typeof block.id === "string" && typeof block.name === "string" && isPlainObject(block.input)
       )),
     )) {
+      throw new KerfError("invalid_output");
+    }
+    if (body.stop_reason === "tool_use" &&
+        !body.content.some((block) => isPlainObject(block) && block.type === "tool_use")) {
       throw new KerfError("invalid_output");
     }
   }

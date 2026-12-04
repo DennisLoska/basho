@@ -1067,21 +1067,86 @@ for (const envelope of malformedEnvelopes) {
   }
 }
 
-for (const [name, malformed] of [
-  ["nested envelope", '{"choices":[{}]}'],
-  ["invalid JSON", "not JSON"],
-  [
-    "tool_calls missing type discriminator",
-    JSON.stringify({
+const malformedToolTurnCases: Array<{
+  provider: "openai" | "anthropic";
+  name: string;
+  malformed: string;
+}> = [
+  { provider: "openai", name: "nested envelope", malformed: '{"choices":[{}]}' },
+  { provider: "openai", name: "invalid JSON", malformed: "not JSON" },
+  {
+    provider: "openai",
+    name: "tool_calls missing type discriminator",
+    malformed: JSON.stringify({
       choices: [{
         index: 0,
         message: { role: "assistant", content: null, tool_calls: [{}] },
         finish_reason: "tool_calls",
       }],
     }),
-  ],
-] as const) {
-  test(`AiAnalyst stops after a malformed tool-turn ${name} even if the next response would be healthy`, async () => {
+  },
+  {
+    provider: "openai",
+    name: "finish_reason tool_calls with absent tool_calls",
+    malformed: JSON.stringify({
+      choices: [{
+        index: 0,
+        message: { role: "assistant", content: null },
+        finish_reason: "tool_calls",
+      }],
+    }),
+  },
+  {
+    provider: "openai",
+    name: "finish_reason tool_calls with null tool_calls",
+    malformed: JSON.stringify({
+      choices: [{
+        index: 0,
+        message: { role: "assistant", content: null, tool_calls: null },
+        finish_reason: "tool_calls",
+      }],
+    }),
+  },
+  {
+    provider: "openai",
+    name: "finish_reason tool_calls with empty tool_calls",
+    malformed: JSON.stringify({
+      choices: [{
+        index: 0,
+        message: { role: "assistant", content: null, tool_calls: [] },
+        finish_reason: "tool_calls",
+      }],
+    }),
+  },
+  {
+    provider: "anthropic",
+    name: "stop_reason tool_use with empty content",
+    malformed: JSON.stringify({
+      id: "msg_fixture",
+      type: "message",
+      role: "assistant",
+      model: "claude-haiku-5-5",
+      content: [],
+      stop_reason: "tool_use",
+    }),
+  },
+  {
+    provider: "anthropic",
+    name: "stop_reason tool_use with text-only content",
+    malformed: JSON.stringify({
+      id: "msg_fixture",
+      type: "message",
+      role: "assistant",
+      model: "claude-haiku-5-5",
+      content: [{ type: "text", text: "Need more evidence" }],
+      stop_reason: "tool_use",
+    }),
+  },
+];
+
+for (const { provider, name, malformed } of malformedToolTurnCases) {
+  test(`AiAnalyst stops after a malformed ${provider} tool-turn ${name} even if the next response would be healthy`, async () => {
+    const expectedHost = provider === "openai" ? "api.openai.com" : "api.anthropic.com";
     const cooldowns = memoryCooldownStore();
     let firstResponse = true;
     const { fetcher, requests } = recordingFetch(() => {
@@ -1089,9 +1154,13 @@ for (const [name, malformed] of [
         firstResponse = false;
         return new Response(malformed, { headers: { "content-type": "application/json" } });
       }
-      return openaiResponse(healthyVerdictJson());
+      return provider === "anthropic"
+        ? anthropicResponse(healthyVerdictJson())
+        : openaiResponse(healthyVerdictJson());
     });
-    const client = createAiProviderClient(settings({ model: "openai/gpt-6-luna" }), SECRETS, {
+    const client = createAiProviderClient(settings({
+      model: provider === "openai" ? "openai/gpt-6-luna" : "anthropic/claude-haiku-5-5",
+    }), SECRETS, {
       fetcher, cooldowns,
     })!;
     const analyst = new AiAnalyst({ client });
@@ -1100,10 +1169,10 @@ for (const [name, malformed] of [
       status: "offline", reason: "invalid_response", findings: [], proposals: [],
       trail: { steps: [{ tool: "verdict", reason: "Rejected malformed or invalid AI provider response", outcome: "rejected", evidenceIds: [] }] },
     });
-    expect(requests.map(({ url }) => hostOf(url))).toEqual(["api.openai.com"]);
+    expect(requests.map(({ url }) => hostOf(url))).toEqual([expectedHost]);
     expect(await cooldowns.list()).toEqual([]);
     expect((await analyst.investigate("scan-fixture", broker())).status).toBe("ready");
-    expect(requests.map(({ url }) => hostOf(url))).toEqual(Array(3).fill("api.openai.com"));
+    expect(requests.map(({ url }) => hostOf(url))).toEqual(Array(3).fill(expectedHost));
     expect(await cooldowns.list()).toEqual([]);
   });
 }
