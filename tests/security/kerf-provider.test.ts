@@ -16,6 +16,7 @@ import type {
   AiTurnRequest,
 } from "../../src/security/ai-analyst";
 import type {
+  Clock,
   Evidence,
   HttpFetcher,
   SecuritySecrets,
@@ -1310,6 +1311,74 @@ test("AiAnalyst rejects a custom client's flagged final turn even when its conte
   });
 });
 
+test("AiAnalyst resets exponential backoff after an early tool-turn invalidResponse", async () => {
+  let now = 1_000_000;
+  const clock: Clock = { now: () => now };
+  let callIndex = 0;
+  const { fetcher, requests } = recordingFetch(() => {
+    callIndex += 1;
+    if (callIndex === 1) {
+      return Response.json(
+        { error: { message: "fixture unavailable" } },
+        { status: 503, headers: { "retry-after": "0" } },
+      );
+    }
+    if (callIndex === 2) {
+      return new Response('{"choices":[{}]}', {
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (callIndex === 3) {
+      return Response.json(
+        { error: { message: "fixture unavailable" } },
+        { status: 503, headers: { "retry-after": "0" } },
+      );
+    }
+    return openaiResponse(healthyVerdictJson());
+  });
+  const client = createAiProviderClient(settings(), {
+    openaiApiKey: SECRETS.openaiApiKey,
+  }, { fetcher, cooldowns: memoryCooldownStore() })!;
+  const analyst = new AiAnalyst({ client, clock });
+
+  // 1. First failure -> consecutiveFailures = 1 -> 30s backoff.
+  expect(await analyst.investigate("scan-fixture", broker())).toMatchObject({
+    status: "offline",
+    reason: "provider_unavailable",
+  });
+  expect(requests).toHaveLength(1);
+
+  // 2. Advance past 30s -> malformed 2xx tool-turn envelope -> invalid_response & resets backoff.
+  now += 31_000;
+  expect(await analyst.investigate("scan-fixture", broker())).toMatchObject({
+    status: "offline",
+    reason: "invalid_response",
+  });
+  expect(requests).toHaveLength(2);
+
+  // 3. Subsequent transient failure must back off for 30s (not 60s).
+  expect(await analyst.investigate("scan-fixture", broker())).toMatchObject({
+    status: "offline",
+    reason: "provider_unavailable",
+  });
+  expect(requests).toHaveLength(3);
+
+  // At +29s, analyst is still in backoff and must not contact the provider.
+  now += 29_000;
+  expect(await analyst.investigate("scan-fixture", broker())).toMatchObject({
+    status: "offline",
+    reason: "provider_unavailable",
+  });
+  expect(requests).toHaveLength(3);
+
+  // At +31s total, backoff has expired and analyst contacts the provider again.
+  now += 2_000;
+  expect(await analyst.investigate("scan-fixture", broker())).toMatchObject({
+    status: "ready",
+  });
+  expect(requests.length).toBeGreaterThan(3);
+});
+
 const toolProviders: Array<{
   name: string;
   secrets: SecuritySecrets;
@@ -1596,6 +1665,67 @@ test("AiAnalyst preserves evidence history when OpenAI falls back to Anthropic m
     evidence: postureEvidence().map(({ id, facts }) => ({ id, facts })),
   });
   expectToolFreeAnthropicHistory(requests[3]!.body);
+});
+
+test("AiAnalyst remaps dotted/colon OpenAI tool call IDs for mid-investigation fallback to Anthropic", async () => {
+  const anthropicToolIdPattern = /^[A-Za-z0-9_-]+$/;
+  const dottedCall: ScriptedCall = {
+    ...POSTURE_CALL,
+    id: "call.openai:1",
+  };
+  let openaiTurns = 0;
+  const { fetcher, requests } = recordingFetch(({ url, body }) => {
+    if (hostOf(url) === "api.openai.com") {
+      openaiTurns += 1;
+      return openaiTurns === 1
+        ? openaiToolResponse([dottedCall])
+        : Response.json({ error: { message: "fixture rate limit" } }, {
+          status: 429, headers: { "retry-after": "60" },
+        });
+    }
+    const invalidBlock = anthropicToolBlocks(body).find((block) => {
+      const id = block.type === "tool_use" ? block.id : block.tool_use_id;
+      return typeof id !== "string" || !anthropicToolIdPattern.test(id);
+    });
+    if (invalidBlock) {
+      return Response.json({
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          message: "Tool call id must match ^[a-zA-Z0-9_-]+$",
+        },
+      }, { status: 400 });
+    }
+    return anthropicResponse(healthyVerdictJson());
+  });
+  const client = createAiProviderClient(settings(), {
+    openaiApiKey: SECRETS.openaiApiKey,
+    anthropicApiKey: SECRETS.anthropicApiKey,
+  }, { fetcher, cooldowns: memoryCooldownStore() })!;
+
+  const result = await new AiAnalyst({ client }).investigate(
+    "scan-fixture",
+    broker(postureEvidence()),
+  );
+
+  expect(result.status).toBe("ready");
+  expect(requests.map(({ url }) => hostOf(url))).toEqual([
+    "api.openai.com", "api.openai.com", "api.anthropic.com", "api.anthropic.com",
+  ]);
+  const fallbackBlocks = anthropicToolBlocks(requests[2]!.body);
+  const toolUse = fallbackBlocks.find((block) => block.type === "tool_use");
+  const toolResult = fallbackBlocks.find((block) => block.type === "tool_result");
+  expect(toolUse).toEqual({
+    type: "tool_use",
+    id: "call-1",
+    name: POSTURE_CALL.name,
+    input: { criterionId: "ssh_hardening" },
+  });
+  expect(toolResult?.tool_use_id).toBe("call-1");
+  expect(JSON.parse(toolResult!.content as string)).toEqual({
+    criterionId: "ssh_hardening",
+    evidence: postureEvidence().map(({ id, facts }) => ({ id, facts })),
+  });
 });
 
 test("reserves final-turn budget for Kerf's structured output instruction", async () => {

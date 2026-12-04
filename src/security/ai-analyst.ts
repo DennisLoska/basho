@@ -45,7 +45,7 @@ const MAX_SUMMARY_CHARS = 500;
 const MAX_EVIDENCE_IDS_PER_ITEM = 20;
 
 const SYSTEMD_UNIT_SCHEMA_PATTERN = "^[A-Za-z0-9_@.:-]{1,128}$";
-const SAFE_CALL_ID_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/;
+const SAFE_CALL_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const SAFE_WORKLOAD_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
 const CATEGORIES: readonly Category[] = [
@@ -1343,6 +1343,7 @@ export class AiAnalyst {
 
     const trail: InvestigationTrail = { steps: [] };
     const rejectInvalidResponse = (): InvestigationResult => {
+      this.resetProviderBackoff();
       trail.steps.push({
         tool: "verdict",
         reason: "Rejected malformed or invalid AI provider response",
