@@ -1742,6 +1742,71 @@ test("resolves auth.json relative to the supplied HOME", () => {
   }
 });
 
+test("openai-compatible mode never falls back to OpenCode auth.json and requires explicit OPENCODE_API_KEY", () => {
+  const dir = mkdtempSync(join(tmpdir(), "basho-auth-compatible-"));
+
+  try {
+    const authFile = writeFixture(
+      dir,
+      "auth.json",
+      JSON.stringify({ "opencode-go": { key: "fixture-go-key" } }),
+    );
+    const opencodeDir = join(dir, ".local", "share", "opencode");
+    mkdirSync(opencodeDir, { recursive: true });
+    writeFileSync(
+      join(opencodeDir, "auth.json"),
+      JSON.stringify({ "opencode-go": { key: "home-go-key" } }),
+    );
+
+    const viaEnv = loadSecurityConfig({
+      env: { BASHO_AI_PROVIDER: "openai-compatible", HOME: dir },
+      fileConfig: {},
+      authFile,
+    });
+    expect(viaEnv.settings.ai.provider).toBe("openai-compatible");
+    expect(viaEnv.secrets.aiKey).toBeUndefined();
+
+    const viaFile = loadSecurityConfig({
+      env: { HOME: dir },
+      fileConfig: {
+        ai: {
+          provider: "openai-compatible",
+          baseURL: "https://custom.example.test/v1",
+        },
+      },
+      authFile,
+    });
+    expect(viaFile.settings.ai.provider).toBe("openai-compatible");
+    expect(viaFile.secrets.aiKey).toBeUndefined();
+
+    const viaHomeOnly = loadSecurityConfig({
+      env: { BASHO_AI_PROVIDER: "openai-compatible", HOME: dir },
+      fileConfig: {},
+    });
+    expect(viaHomeOnly.settings.ai.provider).toBe("openai-compatible");
+    expect(viaHomeOnly.secrets.aiKey).toBeUndefined();
+
+    const explicitKey = loadSecurityConfig({
+      env: {
+        BASHO_AI_PROVIDER: "openai-compatible",
+        OPENCODE_API_KEY: "  explicit-compatible-key  ",
+        HOME: dir,
+      },
+      fileConfig: {
+        ai: {
+          provider: "openai-compatible",
+          baseURL: "https://custom.example.test/v1",
+        },
+      },
+      authFile,
+    });
+    expect(explicitKey.settings.ai.provider).toBe("openai-compatible");
+    expect(explicitKey.secrets.aiKey).toBe("explicit-compatible-key");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 const authFileFallbackCases: Array<{
   name: string;
   prepare: (dir: string) => string;

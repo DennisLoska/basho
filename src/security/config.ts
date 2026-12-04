@@ -585,13 +585,15 @@ export function loadSecurityConfig(
     throw new Error("Invalid lockdown.helperEnabled: expected boolean");
   }
 
-  const home =
-    nonEmptyCredential(env.HOME) ??
-    (input.env === undefined ? homedir() : undefined);
-
-  const authFile =
-    input.authFile ??
-    (home ? join(home, ".local", "share", "opencode", "auth.json") : undefined);
+  let authFile: string | undefined;
+  if (provider !== "openai-compatible") {
+    const home =
+      nonEmptyCredential(env.HOME) ??
+      (input.env === undefined ? homedir() : undefined);
+    authFile =
+      input.authFile ??
+      (home ? join(home, ".local", "share", "opencode", "auth.json") : undefined);
+  }
 
   const processSettings = parseProcessSettings(env);
   const secrets = extractSecrets(env, authFile);
