@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   aiProviderKinds,
   alertChannels,
@@ -32,6 +33,7 @@ export interface LoadSecurityConfigInput {
   overrides?: RuntimeOverrides;
   fileConfig?: unknown;
   configPath?: string;
+  authFile?: string;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -331,14 +333,37 @@ function parseProcessSettings(env: Record<string, string | undefined>): ProcessS
   return { host, port, securityDbPath, demo };
 }
 
-function extractSecrets(env: Record<string, string | undefined>): SecuritySecrets {
+function nonEmptyCredential(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return value.trim() || undefined;
+}
+
+function readOpencodeGoKey(authFile: string | undefined): string | undefined {
+  if (!authFile) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(authFile, "utf8"));
+    if (!isPlainObject(parsed)) return undefined;
+    const entry = parsed["opencode-go"];
+    if (!isPlainObject(entry)) return undefined;
+    return nonEmptyCredential(entry.key);
+  } catch {
+    return undefined;
+  }
+}
+
+function extractSecrets(
+  env: Record<string, string | undefined>,
+  authFile: string | undefined,
+): SecuritySecrets {
   const readSecret = (key: string): string | undefined => {
     const val = env[key];
     return val !== undefined && val !== "" ? val : undefined;
   };
   const opencodeServerPassword = readSecret("OPENCODE_SERVER_PASSWORD");
   return {
-    aiKey: readSecret("OPENCODE_API_KEY"),
+    aiKey: nonEmptyCredential(env.OPENCODE_API_KEY) ?? readOpencodeGoKey(authFile),
+    openaiApiKey: nonEmptyCredential(env.OPENAI_API_KEY),
+    anthropicApiKey: nonEmptyCredential(env.ANTHROPIC_API_KEY),
     ...(opencodeServerPassword !== undefined ? { opencodeServerPassword } : {}),
     authToken: readSecret("BASHO_AUTH_TOKEN"),
     ntfyToken: readSecret("BASHO_NTFY_TOKEN"),
@@ -355,6 +380,8 @@ export function redactSecrets(text: string, secrets: SecuritySecrets): string {
   const secretValues = new Set<string>();
   const rawSecrets = [
     secrets.aiKey,
+    secrets.openaiApiKey,
+    secrets.anthropicApiKey,
     secrets.opencodeServerPassword,
     secrets.authToken,
     secrets.ntfyToken,
@@ -394,6 +421,10 @@ export function redactSecrets(text: string, secrets: SecuritySecrets): string {
 
   result = result.replace(/\bBasic\s+[A-Za-z0-9+/=]+/gi, "[redacted]");
   result = result.replace(/\bBearer\s+[^\s"',;]+/gi, "[redacted]");
+  result = result.replace(
+    /\bx-api-key["']?\s*[:=]\s*["']?[^\s"',;]+/gi,
+    "x-api-key: [redacted]",
+  );
 
   return result;
 }
@@ -554,8 +585,16 @@ export function loadSecurityConfig(
     throw new Error("Invalid lockdown.helperEnabled: expected boolean");
   }
 
+  const home =
+    nonEmptyCredential(env.HOME) ??
+    (input.env === undefined ? homedir() : undefined);
+
+  const authFile =
+    input.authFile ??
+    (home ? join(home, ".local", "share", "opencode", "auth.json") : undefined);
+
   const processSettings = parseProcessSettings(env);
-  const secrets = extractSecrets(env);
+  const secrets = extractSecrets(env, authFile);
 
   const settings: SecuritySettings = {
     mode,

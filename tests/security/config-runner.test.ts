@@ -1,14 +1,23 @@
 import { expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadSecurityConfig } from "../../src/security/config";
+import { loadSecurityConfig, redactSecrets } from "../../src/security/config";
 import { createCommandRunner, readBounded } from "../../src/security/runner";
 import { criterionIds } from "../../src/security/types";
 import type { LockdownMode } from "../../src/security/types";
 
 const SECRET_ENV_KEYS = [
   "OPENCODE_API_KEY",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
   "BASHO_AUTH_TOKEN",
   "BASHO_NTFY_TOKEN",
   "BASHO_DISCORD_WEBHOOK",
@@ -118,6 +127,8 @@ test("missing secrets stay undefined and never become settings fields", () => {
   const { settings, secrets } = loadSecurityConfig({ env: {} });
 
   expect(secrets.aiKey).toBeUndefined();
+  expect(secrets.openaiApiKey).toBeUndefined();
+  expect(secrets.anthropicApiKey).toBeUndefined();
   expect(secrets.authToken).toBeUndefined();
   expect(secrets.ntfyToken).toBeUndefined();
   expect(secrets.discordWebhook).toBeUndefined();
@@ -157,6 +168,8 @@ test("every environment secret lands only in the secrets object", () => {
 
   expect(secrets).toEqual({
     aiKey: values.OPENCODE_API_KEY,
+    openaiApiKey: values.OPENAI_API_KEY,
+    anthropicApiKey: values.ANTHROPIC_API_KEY,
     authToken: values.BASHO_AUTH_TOKEN,
     ntfyToken: values.BASHO_NTFY_TOKEN,
     discordWebhook: values.BASHO_DISCORD_WEBHOOK,
@@ -1640,4 +1653,225 @@ test("journal reports skippedCursor on single oversized record with valid top-le
   } finally {
     whichSpy.mockRestore();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Fallback credentials and isolated OpenCode authentication (Kerf router)
+// ---------------------------------------------------------------------------
+
+function writeFixture(dir: string, name: string, content: string): string {
+  const file = join(dir, name);
+  writeFileSync(file, content);
+  return file;
+}
+
+test("resolves OpenCode Go credentials from an explicitly supplied auth file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "basho-auth-file-"));
+
+  try {
+    const authFile = writeFixture(
+      dir,
+      "auth.json",
+      JSON.stringify({
+        "opencode-go": { key: "  fixture-go-key  " },
+        opencode: { key: "incorrect-provider-key" },
+      }),
+    );
+
+    const { secrets } = loadSecurityConfig({ env: {}, fileConfig: {}, authFile });
+    expect(secrets.aiKey).toBe("fixture-go-key");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit API credentials take precedence and are trimmed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "basho-auth-precedence-"));
+
+  try {
+    const authFile = writeFixture(
+      dir,
+      "auth.json",
+      JSON.stringify({ "opencode-go": { key: "file-key" } }),
+    );
+
+    const { settings, secrets } = loadSecurityConfig({
+      env: {
+        OPENCODE_API_KEY: "  go-key  ",
+        OPENAI_API_KEY: "  openai-key  ",
+        ANTHROPIC_API_KEY: "  anthropic-key  ",
+      },
+      fileConfig: {},
+      authFile,
+    });
+
+    expect(secrets.aiKey).toBe("go-key");
+    expect(secrets.openaiApiKey).toBe("openai-key");
+    expect(secrets.anthropicApiKey).toBe("anthropic-key");
+
+    const serializedSettings = JSON.stringify(settings);
+    for (const value of ["go-key", "openai-key", "anthropic-key"]) {
+      expect(serializedSettings).not.toContain(value);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolves auth.json relative to the supplied HOME", () => {
+  const dir = mkdtempSync(join(tmpdir(), "basho-auth-home-"));
+
+  try {
+    const opencodeDir = join(dir, ".local", "share", "opencode");
+    mkdirSync(opencodeDir, { recursive: true });
+    writeFileSync(
+      join(opencodeDir, "auth.json"),
+      JSON.stringify({ "opencode-go": { key: "home-fixture-key" } }),
+    );
+
+    expect(
+      loadSecurityConfig({ env: { HOME: dir }, fileConfig: {} }).secrets.aiKey,
+    ).toBe("home-fixture-key");
+
+    // An explicitly passed env without HOME must never fall back to the host chain.
+    expect(
+      loadSecurityConfig({ env: {}, fileConfig: {} }).secrets.aiKey,
+    ).toBeUndefined();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const authFileFallbackCases: Array<{
+  name: string;
+  prepare: (dir: string) => string;
+  env?: Record<string, string | undefined>;
+  expected: string | undefined;
+}> = [
+  {
+    name: "missing file",
+    prepare: (dir) => join(dir, "does-not-exist.json"),
+    expected: undefined,
+  },
+  {
+    name: "directory instead of a file",
+    prepare: (dir) => {
+      const target = join(dir, "auth-directory");
+      mkdirSync(target, { recursive: true });
+      return target;
+    },
+    expected: undefined,
+  },
+  {
+    name: "not JSON",
+    prepare: (dir) => writeFixture(dir, "not-json.json", "not JSON"),
+    expected: undefined,
+  },
+  {
+    name: "null document",
+    prepare: (dir) => writeFixture(dir, "null.json", "null"),
+    expected: undefined,
+  },
+  {
+    name: "empty object",
+    prepare: (dir) => writeFixture(dir, "empty.json", "{}"),
+    expected: undefined,
+  },
+  {
+    name: "only a non-Go provider key",
+    prepare: (dir) =>
+      writeFixture(
+        dir,
+        "wrong-provider.json",
+        JSON.stringify({ opencode: { key: "wrong-provider" } }),
+      ),
+    expected: undefined,
+  },
+  {
+    name: "non-string Go key",
+    prepare: (dir) =>
+      writeFixture(
+        dir,
+        "non-string.json",
+        JSON.stringify({ "opencode-go": { key: 123 } }),
+      ),
+    expected: undefined,
+  },
+  {
+    name: "whitespace-only Go key",
+    prepare: (dir) =>
+      writeFixture(
+        dir,
+        "whitespace.json",
+        JSON.stringify({ "opencode-go": { key: "   " } }),
+      ),
+    expected: undefined,
+  },
+  {
+    name: "valid Go key with whitespace-only environment override",
+    prepare: (dir) =>
+      writeFixture(
+        dir,
+        "valid.json",
+        JSON.stringify({ "opencode-go": { key: "  file-go-key  " } }),
+      ),
+    env: { OPENCODE_API_KEY: "   " },
+    expected: "file-go-key",
+  },
+];
+
+for (const { name, prepare, env, expected } of authFileFallbackCases) {
+  test(`auth file fallback ignores unusable input: ${name}`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "basho-auth-fallback-"));
+
+    try {
+      const authFile = prepare(dir);
+      const { secrets } = loadSecurityConfig({
+        env: env ?? {},
+        fileConfig: {},
+        authFile,
+      });
+      expect(secrets.aiKey).toBe(expected);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("redacts all inference provider credentials and authorization patterns", () => {
+  const secrets = {
+    aiKey: "go/key+fixture",
+    openaiApiKey: "openai/key+fixture",
+    anthropicApiKey: "anthropic/key+fixture",
+  };
+
+  const input = [
+    `raw go ${secrets.aiKey}`,
+    `encoded go ${encodeURIComponent(secrets.aiKey)}`,
+    `raw openai ${secrets.openaiApiKey}`,
+    `encoded openai ${encodeURIComponent(secrets.openaiApiKey)}`,
+    `raw anthropic ${secrets.anthropicApiKey}`,
+    `encoded anthropic ${encodeURIComponent(secrets.anthropicApiKey)}`,
+    "Bearer unknown-fixture",
+    "Basic Zml4dHVyZQ==",
+    "x-api-key: unknown-anthropic-fixture",
+  ].join("\n");
+
+  const redacted = redactSecrets(input, secrets);
+  const mustNotRemain = [
+    secrets.aiKey,
+    encodeURIComponent(secrets.aiKey),
+    secrets.openaiApiKey,
+    encodeURIComponent(secrets.openaiApiKey),
+    secrets.anthropicApiKey,
+    encodeURIComponent(secrets.anthropicApiKey),
+    "unknown-fixture",
+    "Zml4dHVyZQ==",
+    "unknown-anthropic-fixture",
+  ];
+
+  for (const value of mustNotRemain) {
+    expect(redacted).not.toContain(value);
+  }
+  expect(redacted).toContain("[redacted]");
 });

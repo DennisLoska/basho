@@ -278,6 +278,8 @@ export interface SecuritySettings {
 
 export interface SecuritySecrets {
   aiKey?: string;
+  openaiApiKey?: string;
+  anthropicApiKey?: string;
   opencodeServerPassword?: string;
   authToken?: string;
   ntfyToken?: string;
