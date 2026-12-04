@@ -243,7 +243,7 @@ function validateResponseEnvelope(body: Record<string, unknown>, pathname: strin
         !isPlainObject(choices[0].message)) {
       throw new KerfError("invalid_output");
     }
-    const { content, tool_calls } = choices[0].message;
+    const { content, tool_calls, function_call } = choices[0].message;
     if (content !== undefined && content !== null && typeof content !== "string" &&
         !(Array.isArray(content) && content.every(isPlainObject))) {
       throw new KerfError("invalid_output");
@@ -254,6 +254,10 @@ function validateResponseEnvelope(body: Record<string, unknown>, pathname: strin
           typeof call.id === "string" && isPlainObject(call.function) &&
           typeof call.function.name === "string" && typeof call.function.arguments === "string",
         ))) {
+      throw new KerfError("invalid_output");
+    }
+    if (choices[0].finish_reason === "function_call" ||
+        (function_call !== undefined && function_call !== null)) {
       throw new KerfError("invalid_output");
     }
     if (choices[0].finish_reason === "tool_calls" &&

@@ -1119,6 +1119,53 @@ const malformedToolTurnCases: Array<{
     }),
   },
   {
+    provider: "openai",
+    name: "finish_reason function_call with legacy message.function_call",
+    malformed: JSON.stringify({
+      choices: [{
+        index: 0,
+        message: {
+          role: "assistant",
+          content: null,
+          function_call: {
+            name: "read_posture_detail",
+            arguments: '{"criterionId":"ssh_hardening"}',
+          },
+        },
+        finish_reason: "function_call",
+      }],
+    }),
+  },
+  {
+    provider: "openai",
+    name: "finish_reason function_call without message.function_call",
+    malformed: JSON.stringify({
+      choices: [{
+        index: 0,
+        message: { role: "assistant", content: null },
+        finish_reason: "function_call",
+      }],
+    }),
+  },
+  {
+    provider: "openai",
+    name: "legacy message.function_call with stop finish_reason",
+    malformed: JSON.stringify({
+      choices: [{
+        index: 0,
+        message: {
+          role: "assistant",
+          content: null,
+          function_call: {
+            name: "read_posture_detail",
+            arguments: '{"criterionId":"ssh_hardening"}',
+          },
+        },
+        finish_reason: "stop",
+      }],
+    }),
+  },
+  {
     provider: "anthropic",
     name: "stop_reason tool_use with empty content",
     malformed: JSON.stringify({
