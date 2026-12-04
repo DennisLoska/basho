@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { memoryCooldownStore } from "kerf";
 import type { CooldownStore } from "kerf";
 import { loadSecurityConfig } from "../../src/security/config";
@@ -288,3 +288,57 @@ test("unblocks error normalization immediately on caller abort when cooldowns.li
   expect(caught).toBeInstanceOf(AiProviderError);
   expect((caught as AiProviderError).reason).toBe("timeout");
 });
+
+test("unblocks error normalization when the monotonic turn deadline expires without caller abort", async () => {
+  const backing = memoryCooldownStore();
+  let nowMs = 1_000;
+  let setCalls = 0;
+  let listCalls = 0;
+  const realNow = performance.now.bind(performance);
+  const perfSpy = spyOn(performance, "now").mockImplementation(() => nowMs);
+
+  try {
+    const hangingCooldowns: CooldownStore = {
+      get: (key) => backing.get(key),
+      set: async (cooldown) => {
+        await backing.set(cooldown);
+        setCalls += 1;
+        if (setCalls === 2) {
+          // Advance the monotonic clock so only ~20ms of the 12s turn deadline remains.
+          nowMs = 12_980;
+        }
+      },
+      list: () => {
+        listCalls += 1;
+        return new Promise(() => {});
+      },
+    };
+    const { fetcher } = recordingFetch(() => Response.json(
+      { error: { message: "fixture quota exhausted" } },
+      { status: 429, headers: { "retry-after": "60" } },
+    ));
+    const client = createAiProviderClient(settings(), {
+      aiKey: SECRETS.aiKey,
+      openaiApiKey: SECRETS.openaiApiKey,
+    }, {
+      fetcher,
+      cooldowns: hangingCooldowns,
+    })!;
+
+    const startedAt = realNow();
+    let caught: unknown;
+    try {
+      await client.complete(request());
+    } catch (error) {
+      caught = error;
+    }
+    const elapsedMs = realNow() - startedAt;
+
+    expect(listCalls).toBe(1);
+    expect(elapsedMs).toBeLessThan(2_000);
+    expect(caught).toBeInstanceOf(AiProviderError);
+    expect((caught as AiProviderError).reason).toBe("rate_limited");
+  } finally {
+    perfSpy.mockRestore();
+  }
+}, 2_000);

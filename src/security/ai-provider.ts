@@ -223,7 +223,7 @@ async function listCooldownsBounded(
   deadlineAt: number,
 ): Promise<readonly Cooldown[]> {
   if (signal.aborted) return [];
-  const remainingMs = Math.max(0, deadlineAt - Date.now());
+  const remainingMs = Math.max(0, deadlineAt - performance.now());
   if (remainingMs === 0) return [];
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -366,7 +366,7 @@ export function createAiProviderClient(
   return {
     complete(request): Promise<AiTurnResponse> {
       const executeTurn = async (): Promise<AiTurnResponse> => {
-        const deadlineAt = Date.now() + PROVIDER_TIMEOUT_MS;
+        const deadlineAt = performance.now() + PROVIDER_TIMEOUT_MS;
         try {
           if (request.signal.aborted) throw new KerfError("aborted");
           const preferredRoute = settings.ai.provider === "kerf" && settings.ai.model !== undefined
