@@ -10,14 +10,16 @@ import {
   RoutesExhaustedError,
 } from "kerf";
 import type {
+  Cooldown,
   CooldownStore,
   Message,
   ProviderConfig,
   RequestOptions,
   RoutingPolicy,
+  ToolCall,
   ToolDefinition,
 } from "kerf";
-import type { AiProviderClient, AiTurnRequest, AiTurnResponse } from "./ai-analyst";
+import type { AiProviderClient, AiToolCall, AiTurnRequest, AiTurnResponse } from "./ai-analyst";
 import { isLocalOrPrivateHost, redactSecrets } from "./config";
 import type { HttpFetcher, SecuritySecrets, SecuritySettings } from "./types";
 
@@ -202,6 +204,12 @@ function translateTools(request: AiTurnRequest): ToolDefinition[] {
   });
 }
 
+function mapToolCalls(toolCalls: readonly ToolCall[]): AiToolCall[] {
+  return toolCalls.map(({ id, name, arguments: args }) => ({
+    id, name, arguments: args,
+  }));
+}
+
 function validateJsonObject(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new KerfError("invalid_output");
@@ -209,17 +217,51 @@ function validateJsonObject(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+async function listCooldownsBounded(
+  cooldowns: CooldownStore,
+  signal: AbortSignal,
+  deadlineAt: number,
+): Promise<readonly Cooldown[]> {
+  if (signal.aborted) return [];
+  const remainingMs = Math.max(0, deadlineAt - Date.now());
+  if (remainingMs === 0) return [];
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await new Promise<readonly Cooldown[]>((resolve, reject) => {
+      onAbort = () => resolve([]);
+      signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => resolve([]), remainingMs);
+      timer.unref?.();
+
+      try {
+        Promise.resolve(cooldowns.list()).then(resolve, reject);
+      } catch (error) {
+        reject(error);
+      }
+    });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function normalizeError(
   error: unknown,
   signal: AbortSignal,
   cooldowns: CooldownStore,
   secrets: SecuritySecrets,
+  deadlineAt: number,
 ): Promise<AiProviderError> {
+  if (signal.aborted) {
+    return new AiProviderError("timeout", "AI provider request timed out");
+  }
   const code = error instanceof KerfError ? error.code : undefined;
   const exhausted = error instanceof RoutesExhaustedError ? error : undefined;
   const failures = exhausted?.attempts.filter((attempt) => attempt.outcome === "failed") ?? [];
   if (
-    signal.aborted || code === "aborted" || code === "timeout" ||
+    code === "aborted" || code === "timeout" ||
     (failures.length > 0 && failures.every((attempt) => attempt.code === "timeout"))
   ) {
     return new AiProviderError("timeout", "AI provider request timed out");
@@ -239,8 +281,9 @@ async function normalizeError(
         ? [attempt.route.provider] : [],
     ));
     try {
+      const entries = await listCooldownsBounded(cooldowns, signal, deadlineAt);
       const now = Date.now();
-      const active = (await cooldowns.list()).filter((entry) =>
+      const active = entries.filter((entry) =>
         involved.has(entry.provider) && Number.isFinite(entry.until) && entry.until > now,
       );
       rateLimited ||= active.some((entry) => skipped.has(entry.provider) && entry.reason === "rate_limited");
@@ -323,6 +366,7 @@ export function createAiProviderClient(
   return {
     complete(request): Promise<AiTurnResponse> {
       const executeTurn = async (): Promise<AiTurnResponse> => {
+        const deadlineAt = Date.now() + PROVIDER_TIMEOUT_MS;
         try {
           if (request.signal.aborted) throw new KerfError("aborted");
           const preferredRoute = settings.ai.provider === "kerf" && settings.ai.model !== undefined
@@ -342,9 +386,7 @@ export function createAiProviderClient(
               tools: translateTools(request),
               toolChoice: "auto",
             });
-            const calls = completion.toolCalls.map(({ id, name, arguments: args }) => ({
-              id, name, arguments: args,
-            }));
+            const calls = mapToolCalls(completion.toolCalls);
             return { ...(completion.text || calls.length === 0 ? { content: completion.text } : {}), calls };
           }
 
@@ -357,13 +399,17 @@ export function createAiProviderClient(
               validate: validateJsonObject,
             },
           });
+          const calls = mapToolCalls(result.completion.toolCalls);
+          if (calls.length > 0) {
+            return { calls };
+          }
           return { content: JSON.stringify(result.value), calls: [] };
         } catch (error) {
           if (!request.signal.aborted && request.tools.length === 0 &&
               error instanceof KerfError && error.code === "invalid_output") {
             return { content: "", calls: [] };
           }
-          throw await normalizeError(error, request.signal, cooldowns, secrets);
+          throw await normalizeError(error, request.signal, cooldowns, secrets, deadlineAt);
         }
       };
       return session ? session.run(request.scanId, executeTurn) : executeTurn();

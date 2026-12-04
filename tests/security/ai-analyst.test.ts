@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { memoryCooldownStore } from "kerf";
 import {
@@ -289,28 +292,40 @@ describe("createAiProviderClient", () => {
   });
 
   test("sends baseURL, bearer auth, user agent, session header, model, token cap and JSON response format", async () => {
-    const { fetcher, requests } = recordingFetch(() =>
-      jsonResponse(completionBody("{\"verdict\":null}")),
-    );
-    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, fetcher);
-    expect(client).toBeDefined();
+    const previousXdgCacheHome = process.env.XDG_CACHE_HOME;
+    const cacheDir = mkdtempSync(join(tmpdir(), "basho-kerf-cache-"));
+    process.env.XDG_CACHE_HOME = cacheDir;
+    try {
+      const { fetcher, requests } = recordingFetch(() =>
+        jsonResponse(completionBody("{\"verdict\":null}")),
+      );
+      const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, fetcher);
+      expect(client).toBeDefined();
 
-    const result = await client!.complete(turnRequest("scan-42"));
+      const result = await client!.complete(turnRequest("scan-42"));
 
-    expect(result.content).toBe("{\"verdict\":null}");
-    expect(result.calls).toEqual([]);
-    expect(requests).toHaveLength(1);
+      expect(result.content).toBe("{\"verdict\":null}");
+      expect(result.calls).toEqual([]);
+      expect(requests).toHaveLength(1);
 
-    const sent = requests[0]!;
-    expect(sent.url.startsWith("https://opencode.example.test/v1")).toBe(true);
-    expect(sent.url).toContain("/chat/completions");
-    expect(sent.headers.get("authorization")).toBe(`Bearer ${API_KEY}`);
-    expect(sent.headers.get("user-agent")).toBe("basho-security-analyst/1.0");
-    expect(sent.headers.get("x-opencode-session")).toBe("scan-42");
-    expect(sent.body.model).toBe("deepseek-v4.1-flash");
-    expect(sent.body.max_tokens).toBe(1500);
-    expect(sent.body.response_format).toEqual({ type: "json_object" });
-    expect(sent.body.tools).toBeUndefined();
+      const sent = requests[0]!;
+      expect(sent.url.startsWith("https://opencode.example.test/v1")).toBe(true);
+      expect(sent.url).toContain("/chat/completions");
+      expect(sent.headers.get("authorization")).toBe(`Bearer ${API_KEY}`);
+      expect(sent.headers.get("user-agent")).toBe("basho-security-analyst/1.0");
+      expect(sent.headers.get("x-opencode-session")).toBe("scan-42");
+      expect(sent.body.model).toBe("deepseek-v4.1-flash");
+      expect(sent.body.max_tokens).toBe(1500);
+      expect(sent.body.response_format).toEqual({ type: "json_object" });
+      expect(sent.body.tools).toBeUndefined();
+    } finally {
+      if (previousXdgCacheHome === undefined) {
+        delete process.env.XDG_CACHE_HOME;
+      } else {
+        process.env.XDG_CACHE_HOME = previousXdgCacheHome;
+      }
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
   });
 
   test("omits the session header when the setting is disabled", async () => {

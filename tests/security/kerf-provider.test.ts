@@ -1,8 +1,11 @@
 import { expect, test } from "bun:test";
 import { memoryCooldownStore } from "kerf";
+import type { CooldownStore } from "kerf";
 import { loadSecurityConfig } from "../../src/security/config";
 import {
+  AiAnalyst,
   AiProviderError,
+  EvidenceBroker,
   createAiProviderClient,
 } from "../../src/security/ai-analyst";
 import type {
@@ -177,4 +180,111 @@ test("maps HTTP retry hints to the earliest exhausted-route cooldown", async () 
     expect(hint.epochMs).toBeLessThanOrEqual(Date.now() + 60_000);
     expect(requests).toHaveLength(2);
   }
+});
+
+test("propagates unexpected tool calls alongside JSON on tool-free turns so AiAnalyst rejects as invalid_response", async () => {
+  const verdictJson = JSON.stringify({
+    verdict: { kind: "healthy", confidence: 0.95, summary: "No findings" },
+    findings: [],
+    proposals: [],
+  });
+  const unexpectedCall = {
+    id: "call-unexpected-1",
+    name: "read_posture_detail",
+    arguments: JSON.stringify({ criterionId: "ssh_hardening" }),
+  };
+  const responseWithJsonAndTools = () => Response.json({
+    id: "chatcmpl-fixture",
+    object: "chat.completion",
+    created: 0,
+    choices: [{
+      index: 0,
+      message: {
+        role: "assistant",
+        content: verdictJson,
+        tool_calls: [{
+          id: unexpectedCall.id,
+          type: "function",
+          function: {
+            name: unexpectedCall.name,
+            arguments: unexpectedCall.arguments,
+          },
+        }],
+      },
+      finish_reason: "tool_calls",
+    }],
+  });
+
+  const direct = recordingFetch(() => responseWithJsonAndTools());
+  const directClient = createAiProviderClient(settings(), SECRETS, {
+    fetcher: direct.fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+  const directResult = await directClient.complete(request());
+  expect(directResult.calls).toEqual([unexpectedCall]);
+  expect(directResult.content).toBeUndefined();
+
+  const analystFetch = recordingFetch(({ body }) =>
+    Array.isArray(body.tools) ? openaiResponse(verdictJson) : responseWithJsonAndTools(),
+  );
+  const analystClient = createAiProviderClient(settings(), SECRETS, {
+    fetcher: analystFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+  const broker = new EvidenceBroker({
+    scanId: "scan-fixture",
+    evidence: [],
+    recentEvents: () => [],
+  });
+
+  const investigation = await new AiAnalyst({ client: analystClient }).investigate(
+    "scan-fixture",
+    broker,
+  );
+  expect(analystFetch.requests).toHaveLength(2);
+  expect(investigation.status).toBe("offline");
+  expect(investigation.reason).toBe("invalid_response");
+});
+
+test("unblocks error normalization immediately on caller abort when cooldowns.list() hangs", async () => {
+  const backing = memoryCooldownStore();
+  let markListEntered!: () => void;
+  const listEntered = new Promise<void>((resolve) => {
+    markListEntered = resolve;
+  });
+  const hangingCooldowns: CooldownStore = {
+    get: (key) => backing.get(key),
+    set: (cooldown) => backing.set(cooldown),
+    list: () => {
+      markListEntered();
+      return new Promise(() => {});
+    },
+  };
+  const { fetcher } = recordingFetch(() => Response.json(
+    { error: { message: "fixture quota exhausted" } },
+    { status: 429, headers: { "retry-after": "60" } },
+  ));
+  const client = createAiProviderClient(settings(), {
+    aiKey: SECRETS.aiKey,
+    openaiApiKey: SECRETS.openaiApiKey,
+  }, {
+    fetcher,
+    cooldowns: hangingCooldowns,
+  })!;
+
+  const controller = new AbortController();
+  const pending = client.complete({ ...request(), signal: controller.signal });
+
+  await listEntered;
+  controller.abort();
+
+  let caught: unknown;
+  try {
+    await pending;
+  } catch (error) {
+    caught = error;
+  }
+
+  expect(caught).toBeInstanceOf(AiProviderError);
+  expect((caught as AiProviderError).reason).toBe("timeout");
 });
