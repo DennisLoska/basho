@@ -8,7 +8,7 @@ import {
   getDemoServices,
   getDemoSystemStats,
 } from "../../src/security/demo";
-import { createSecurityAuth } from "../../src/security/auth";
+import { createSecurityAuth, isDirectTailscalePeer } from "../../src/security/auth";
 import { createLiveSecurityRuntime, createSecurityRuntime } from "../../src/security/runtime";
 import { scan } from "../../src/services/scanner";
 import { loadSecurityConfig } from "../../src/security/config";
@@ -1281,6 +1281,70 @@ test("token-configured mode denies loopback reads without a session", () => {
   expect(
     mutate(auth, { peer: "127.0.0.1", origin: LOCAL_ORIGIN, csrf: "fixture" }),
   ).toBe(false);
+});
+
+test("direct Tailscale peer detection accepts only valid Tailscale addresses", () => {
+  for (const peer of [
+    "100.64.0.1", "100.79.86.17", "100.127.255.254", "::ffff:100.70.4.27",
+    "fd7a:115c:a1e0::1", "fd7a:115c:a1e0::4733:5612",
+  ]) expect(isDirectTailscalePeer(peer)).toBe(true);
+
+  for (const peer of [
+    "100.63.255.255", "100.128.0.0", "127.0.0.1", "::1", "192.168.1.10", "10.0.0.5",
+    "198.51.100.42", "fd7a:115c:a1e0:not-an-ip", "100.64.0.1, 203.0.113.9", "", " 100.64.0.1 ", undefined,
+  ]) expect(isDirectTailscalePeer(peer)).toBe(false);
+});
+
+test("tokenless mode allows direct Tailscale peers with matching local origins and CSRF", () => {
+  const auth = asAuth(createSecurityAuth({ clock: fakeClock() }));
+  const ipv4Origin = "http://100.79.86.17:6969";
+  const ipv4 = csrfFor(auth, "100.70.4.27", undefined, ipv4Origin);
+  expect(ipv4.token.length).toBeGreaterThan(0);
+  expect(ipv4.cookie).toBeDefined();
+  expect(ipv4.cookie).not.toContain("; Secure");
+  const ipv4Cookie = cookieHeader(ipv4.cookie);
+  expect(mutate(auth, { peer: "100.70.4.27", origin: ipv4Origin, url: `${ipv4Origin}/security/scan`, cookie: ipv4Cookie, csrf: ipv4.token })).toBe(true);
+  expect(mutate(auth, { peer: "100.70.4.27", referer: `${ipv4Origin}/security`, url: `${ipv4Origin}/security/scan`, cookie: ipv4Cookie, csrf: ipv4.token })).toBe(true);
+
+  for (const origin of ["http://flux.tail51c6dc.ts.net:6969", "http://flux:6969"]) {
+    const issued = csrfFor(auth, "::ffff:100.70.4.27", undefined, origin);
+    expect(mutate(auth, { peer: "::ffff:100.70.4.27", origin, url: `${origin}/security/scan`, cookie: cookieHeader(issued.cookie), csrf: issued.token })).toBe(true);
+  }
+
+  const ipv6Origin = "http://[fd7a:115c:a1e0::1]:6969";
+  const ipv6 = csrfFor(auth, "fd7a:115c:a1e0::42", undefined, ipv6Origin);
+  expect(mutate(auth, { peer: "fd7a:115c:a1e0::42", origin: ipv6Origin, url: `${ipv6Origin}/security/scan`, cookie: cookieHeader(ipv6.cookie), csrf: ipv6.token })).toBe(true);
+});
+
+test("tokenless mode rejects Tailscale spoofing, unsafe origins, LAN peers, and invalid CSRF", () => {
+  const auth = asAuth(createSecurityAuth({ clock: fakeClock() }));
+  const origin = "http://100.79.86.17:6969";
+  const issued = csrfFor(auth, "100.70.4.27", undefined, origin);
+  const cookie = cookieHeader(issued.cookie);
+  const proxyHeaders = {
+    "X-Forwarded-For": "100.70.4.27", Forwarded: "for=100.70.4.27", "X-Real-IP": "100.70.4.27",
+    "X-Forwarded-Host": "100.79.86.17:6969", "X-Forwarded-Proto": "http",
+  };
+  expect(auth.csrfToken(new Request(`${origin}/security`, { headers: proxyHeaders }), "100.70.4.27")).toBeNull();
+  expect(mutate(auth, { peer: "100.70.4.27", origin, url: `${origin}/security/scan`, cookie, csrf: issued.token, headers: proxyHeaders })).toBe(false);
+
+  for (const badOrigin of ["http://evil.example.com", "http://localhost:6969"]) {
+    expect(mutate(auth, { peer: "100.70.4.27", origin: badOrigin, url: `${badOrigin}/security/scan`, cookie, csrf: issued.token })).toBe(false);
+  }
+  expect(mutate(auth, { peer: "127.0.0.1", origin, url: `${origin}/security/scan`, cookie, csrf: issued.token })).toBe(false);
+
+  const lanOrigin = "http://192.168.1.10:6969";
+  expect(auth.csrfToken(new Request(`${lanOrigin}/security`), "192.168.1.25")).toBeNull();
+  expect(mutate(auth, { peer: "192.168.1.25", origin: lanOrigin, url: `${lanOrigin}/security/scan`, cookie, csrf: issued.token })).toBe(false);
+  expect(mutate(auth, { peer: "100.70.4.27", origin, url: `${origin}/security/scan`, cookie })).toBe(false);
+  expect(mutate(auth, { peer: "100.70.4.27", origin, url: `${origin}/security/scan`, cookie, csrf: tamper(issued.token) })).toBe(false);
+});
+
+test("token-configured mode denies Tailscale peers without session or bearer token", () => {
+  const auth = asAuth(createSecurityAuth({ token: FIXTURE_TOKEN, clock: fakeClock() }));
+  const request = new Request("http://100.79.86.17:6969/security");
+  expect(auth.authorizeRead(request, "100.70.4.27")).toBe(false);
+  expect(mutate(auth, { peer: "100.70.4.27", origin: "http://100.79.86.17:6969", url: "http://100.79.86.17:6969/security/scan", csrf: "fixture" })).toBe(false);
 });
 
 test("login rejects a wrong token or mismatched origin and issues a Secure-free HTTP session cookie", () => {

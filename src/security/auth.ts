@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import type { Clock } from "./types";
 
 const SESSION_COOKIE_NAME = "basho_session";
@@ -140,6 +141,73 @@ function isLoopbackOrigin(origin: string): boolean {
       return true;
     }
     return isLoopbackIpv4(host);
+  } catch {
+    return false;
+  }
+}
+
+function isTailscaleIpv4(ip: string): boolean {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return false;
+  let octet0 = -1;
+  let octet1 = -1;
+  for (let i = 0; i < 4; i += 1) {
+    const part = parts[i]!;
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return false;
+    const octet = Number(part);
+    if (!Number.isInteger(octet) || octet < 0 || octet > 255) return false;
+    if (i === 0) octet0 = octet;
+    if (i === 1) octet1 = octet;
+  }
+  return octet0 === 100 && octet1 >= 64 && octet1 <= 127;
+}
+
+function isTailscaleIpv6(ip: string): boolean {
+  return isIP(ip) === 6 && ip.startsWith("fd7a:115c:a1e0:");
+}
+
+export function isDirectTailscalePeer(peer: string | null | undefined): boolean {
+  if (typeof peer !== "string" || peer.length === 0) {
+    return false;
+  }
+  if (peer !== peer.trim() || /[\s,]/.test(peer)) {
+    return false;
+  }
+  const normalized = peer.toLowerCase();
+  if (isTailscaleIpv4(normalized) || isTailscaleIpv6(normalized)) {
+    return true;
+  }
+  if (normalized.startsWith("::ffff:")) {
+    const mapped = normalized.slice("::ffff:".length);
+    if (isTailscaleIpv4(mapped)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTailscaleOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (host === "localhost" || host === "::1" || isLoopbackIpv4(host)) {
+      return false;
+    }
+    if (isTailscaleIpv4(host) || isTailscaleIpv6(host)) {
+      return true;
+    }
+    if (
+      host.endsWith(".ts.net") &&
+      host.length > ".ts.net".length &&
+      !host.startsWith(".") &&
+      !host.includes("..")
+    ) {
+      return true;
+    }
+    return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(host);
   } catch {
     return false;
   }
@@ -452,13 +520,19 @@ export function createSecurityAuth(options: SecurityAuthOptions = {}): SecurityA
         return verifyCsrf("session", session, suppliedCsrf);
       }
 
-      // Tokenless mode: allow mutations only for direct loopback peers without
-      // proxy forwarding headers, on a loopback origin, with a valid local CSRF binding.
-      if (!isDirectLoopbackPeer(peer) || hasProxyForwardingHeaders(request)) {
+      // Tokenless mode: allow mutations only for direct loopback or Tailscale
+      // peers without proxy forwarding headers, on a matching origin, with a
+      // valid local CSRF binding.
+      const isLoopbackPeer = isDirectLoopbackPeer(peer);
+      const isTailscalePeer = !isLoopbackPeer && isDirectTailscalePeer(peer);
+      if ((!isLoopbackPeer && !isTailscalePeer) || hasProxyForwardingHeaders(request)) {
         return false;
       }
       const matchedOrigin = resolveBrowserOrigin(request);
-      if (!matchedOrigin || !isLoopbackOrigin(matchedOrigin)) {
+      if (
+        !matchedOrigin ||
+        !(isLoopbackPeer ? isLoopbackOrigin(matchedOrigin) : isTailscaleOrigin(matchedOrigin))
+      ) {
         return false;
       }
       const localBinding = readValidLocalBinding(request);
@@ -501,7 +575,10 @@ export function createSecurityAuth(options: SecurityAuthOptions = {}): SecurityA
         return { token: issueCsrf("session", session) };
       }
 
-      if (!isDirectLoopbackPeer(peer) || hasProxyForwardingHeaders(request)) {
+      if (
+        (!isDirectLoopbackPeer(peer) && !isDirectTailscalePeer(peer)) ||
+        hasProxyForwardingHeaders(request)
+      ) {
         return null;
       }
 
