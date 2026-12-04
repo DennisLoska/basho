@@ -1,5 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
-import { memoryCooldownStore } from "kerf";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileCooldownStore, memoryCooldownStore } from "kerf";
 import type { CooldownStore } from "kerf";
 import { loadSecurityConfig } from "../../src/security/config";
 import {
@@ -12,7 +15,9 @@ import type {
   AiTurnRequest,
 } from "../../src/security/ai-analyst";
 import type {
+  Evidence,
   HttpFetcher,
+  SecuritySecrets,
   SecuritySettings,
 } from "../../src/security/types";
 
@@ -80,6 +85,156 @@ function openaiResponse(content = "{}"): Response {
       finish_reason: "stop",
     }],
   });
+}
+
+function anthropicResponse(text = "{}"): Response {
+  return Response.json({
+    id: "msg_fixture",
+    type: "message",
+    role: "assistant",
+    model: "claude-haiku-5-5",
+    content: [{ type: "text", text }],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: 10, output_tokens: 5 },
+  });
+}
+
+interface ScriptedCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+function openaiToolResponse(calls: ScriptedCall[]): Response {
+  return Response.json({
+    id: "chatcmpl-fixture",
+    object: "chat.completion",
+    created: 0,
+    choices: [{
+      index: 0,
+      message: {
+        role: "assistant",
+        content: null,
+        tool_calls: calls.map((call) => ({
+          id: call.id,
+          type: "function",
+          function: { name: call.name, arguments: call.arguments },
+        })),
+      },
+      finish_reason: "tool_calls",
+    }],
+  });
+}
+
+function anthropicToolResponse(
+  id: string,
+  name: string,
+  input: Record<string, unknown>,
+): Response {
+  return Response.json({
+    id: "msg_fixture",
+    type: "message",
+    role: "assistant",
+    model: "claude-haiku-5-5",
+    content: [{ type: "tool_use", id, name, input }],
+    stop_reason: "tool_use",
+    stop_sequence: null,
+    usage: { input_tokens: 10, output_tokens: 5 },
+  });
+}
+
+function redirectedResponse(url: string): Response {
+  const response = Response.json({});
+  Object.defineProperty(response, "url", { value: url });
+  Object.defineProperty(response, "redirected", { value: true });
+  return response;
+}
+
+function hostOf(url: string): string {
+  return new URL(url).hostname;
+}
+
+async function captureFailure(run: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await run();
+    return undefined;
+  } catch (error) {
+    return error;
+  }
+}
+
+const EXPECTED_TOOLS = [
+  "read_posture_detail",
+  "read_listener_detail",
+  "read_recent_events",
+  "read_process_summary",
+  "read_unit_status",
+];
+
+const POSTURE_CALL: ScriptedCall = {
+  id: "fixture-call",
+  name: "read_posture_detail",
+  arguments: '{"criterionId":"ssh_hardening"}',
+};
+
+function healthyVerdictJson(): string {
+  return JSON.stringify({
+    verdict: { kind: "healthy", confidence: 0.95, summary: "No findings" },
+    findings: [],
+    proposals: [],
+  });
+}
+
+function postureEvidence(): Evidence[] {
+  return [{
+    id: "ev-1",
+    kind: "criterion",
+    facts: {
+      criterionId: "ssh_hardening",
+      status: "warn",
+      detail: "PasswordAuthentication yes",
+    },
+  }];
+}
+
+function broker(evidence: Evidence[] = []): EvidenceBroker {
+  return new EvidenceBroker({
+    scanId: "scan-fixture",
+    evidence,
+    recentEvents: () => [],
+  });
+}
+
+async function waitForRequestCount(
+  requests: unknown[],
+  count: number,
+): Promise<void> {
+  for (let attempt = 0; attempt < 400 && requests.length < count; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function bodyMessages(
+  body: Record<string, unknown>,
+): Array<Record<string, any>> {
+  return (body.messages ?? []) as Array<Record<string, any>>;
+}
+
+function toolSchemasFrom(
+  body: Record<string, unknown>,
+  shape: "openai" | "anthropic",
+): Array<{ name: string; schema: Record<string, any> }> {
+  const tools = (body.tools ?? []) as Array<Record<string, any>>;
+  return tools.map((entry) => shape === "anthropic"
+    ? {
+        name: entry.name as string,
+        schema: entry.input_schema as Record<string, any>,
+      }
+    : {
+        name: entry.function.name as string,
+        schema: entry.function.parameters as Record<string, any>,
+      });
 }
 
 test("defaults to OpenCode Go subscription inference", async () => {
@@ -342,3 +497,1263 @@ test("unblocks error normalization when the monotonic turn deadline expires with
     perfSpy.mockRestore();
   }
 }, 2_000);
+
+// ---------------------------------------------------------------------------
+// Task 4 Step 1: complete fallback ladder
+// ---------------------------------------------------------------------------
+
+test("falls back from Go through OpenAI to Anthropic", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) => {
+    const host = hostOf(url);
+
+    if (host === "opencode.ai" || host === "api.openai.com") {
+      return Response.json(
+        { error: { message: "fixture rate limit" } },
+        { status: 429, headers: { "retry-after": "60" } },
+      );
+    }
+
+    return anthropicResponse('```json\n{"healthy":true}\n```');
+  });
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: '{"healthy":true}',
+    calls: [],
+  });
+
+  expect(requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.openai.com",
+    "api.anthropic.com",
+  ]);
+
+  expect(requests.map((entry) => entry.body.model)).toEqual([
+    "deepseek-v4.1-flash",
+    "gpt-6-luna",
+    "claude-haiku-5-5",
+  ]);
+
+  expect(requests[0]!.headers.get("x-opencode-session"))
+    .toBe("scan-fixture");
+  expect(requests[1]!.headers.get("x-opencode-session")).toBeNull();
+  expect(requests[2]!.headers.get("x-opencode-session")).toBeNull();
+
+  for (const entry of requests) {
+    expect(entry.headers.get("user-agent"))
+      .toBe("basho-security-analyst/1.0");
+    expect(entry.init.redirect).toBe("error");
+  }
+});
+
+test("falls back to OpenAI when OpenCode Go returns 503", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) =>
+    hostOf(url) === "opencode.ai"
+      ? Response.json({ error: { message: "fixture unavailable" } }, { status: 503 })
+      : openaiResponse(),
+  );
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.openai.com",
+  ]);
+});
+
+test("falls back from Go through a failing OpenAI to Anthropic", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) => {
+    const host = hostOf(url);
+    if (host === "opencode.ai") {
+      return Response.json(
+        { error: { message: "fixture rate limit" } },
+        { status: 429, headers: { "retry-after": "60" } },
+      );
+    }
+    if (host === "api.openai.com") {
+      return Response.json(
+        { error: { message: "fixture unavailable" } },
+        { status: 503 },
+      );
+    }
+    return anthropicResponse();
+  });
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.openai.com",
+    "api.anthropic.com",
+  ]);
+});
+
+test("falls back to OpenAI when OpenCode Go returns HTTP 408 before the deadline", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) =>
+    hostOf(url) === "opencode.ai"
+      ? Response.json(
+        { error: { message: "fixture request timeout" } },
+        { status: 408 },
+      )
+      : openaiResponse(),
+  );
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.openai.com",
+  ]);
+});
+
+test("routes directly to OpenAI when only its credential is configured", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse());
+
+  const client = createAiProviderClient(settings(), {
+    openaiApiKey: SECRETS.openaiApiKey,
+  }, { fetcher, cooldowns: memoryCooldownStore() })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(requests).toHaveLength(1);
+  expect(hostOf(requests[0]!.url)).toBe("api.openai.com");
+  expect(requests[0]!.body.model).toBe("gpt-6-luna");
+});
+
+test("routes directly to Anthropic when only its credential is configured", async () => {
+  const { fetcher, requests } = recordingFetch(() => anthropicResponse());
+
+  const client = createAiProviderClient(settings(), {
+    anthropicApiKey: SECRETS.anthropicApiKey,
+  }, { fetcher, cooldowns: memoryCooldownStore() })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(requests).toHaveLength(1);
+  expect(hostOf(requests[0]!.url)).toBe("api.anthropic.com");
+  expect(requests[0]!.body.model).toBe("claude-haiku-5-5");
+  expect(requests[0]!.body.response_format).toBeUndefined();
+});
+
+test("falls back from Go to Anthropic when OpenAI is not configured", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) =>
+    hostOf(url) === "opencode.ai"
+      ? Response.json(
+        { error: { message: "fixture rate limit" } },
+        { status: 429, headers: { "retry-after": "60" } },
+      )
+      : anthropicResponse(),
+  );
+
+  const client = createAiProviderClient(settings(), {
+    aiKey: SECRETS.aiKey,
+    anthropicApiKey: SECRETS.anthropicApiKey,
+  }, { fetcher, cooldowns: memoryCooldownStore() })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.anthropic.com",
+  ]);
+});
+
+test("returns undefined when all credentials are missing or whitespace-only", () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse());
+  const cases: SecuritySecrets[] = [
+    {},
+    { aiKey: "   ", openaiApiKey: "\t", anthropicApiKey: " \n " },
+  ];
+
+  for (const secrets of cases) {
+    expect(createAiProviderClient(settings(), secrets, {
+      fetcher,
+      cooldowns: memoryCooldownStore(),
+    })).toBeUndefined();
+  }
+
+  expect(requests).toHaveLength(0);
+});
+
+test("raises rate_limited when every configured provider returns 429", async () => {
+  const { fetcher, requests } = recordingFetch(() => Response.json(
+    { error: { message: "fixture rate limit" } },
+    { status: 429, headers: { "retry-after": "60" } },
+  ));
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  const error = await captureFailure(() => client.complete(request()));
+  expect(error).toBeInstanceOf(AiProviderError);
+  expect((error as AiProviderError).reason).toBe("rate_limited");
+  expect(requests).toHaveLength(3);
+});
+
+test("raises provider_unavailable when every configured provider returns 503", async () => {
+  const { fetcher, requests } = recordingFetch(() => Response.json(
+    { error: { message: "fixture unavailable" } },
+    { status: 503 },
+  ));
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  const error = await captureFailure(() => client.complete(request()));
+  expect(error).toBeInstanceOf(AiProviderError);
+  expect((error as AiProviderError).reason).toBe("provider_unavailable");
+  expect(requests).toHaveLength(3);
+});
+
+test("sends only each provider's own credential in auth headers", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) => {
+    const host = hostOf(url);
+    if (host === "api.anthropic.com") return anthropicResponse();
+    return Response.json(
+      { error: { message: "fixture rate limit" } },
+      { status: 429, headers: { "retry-after": "60" } },
+    );
+  });
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(requests).toHaveLength(3);
+
+  expect(requests[0]!.headers.get("authorization"))
+    .toBe(`Bearer ${SECRETS.aiKey}`);
+  expect(requests[0]!.headers.get("x-api-key")).toBeNull();
+
+  expect(requests[1]!.headers.get("authorization"))
+    .toBe(`Bearer ${SECRETS.openaiApiKey}`);
+  expect(requests[1]!.headers.get("x-api-key")).toBeNull();
+
+  expect(requests[2]!.headers.get("x-api-key"))
+    .toBe(SECRETS.anthropicApiKey);
+  expect(requests[2]!.headers.get("authorization")).toBeNull();
+});
+
+// ---------------------------------------------------------------------------
+// Task 4 Step 2: model allowlists and explicit preferences
+// ---------------------------------------------------------------------------
+
+const preferences = [
+  ["gpt-6.2-sol", "api.openai.com", "gpt-6.2-sol"],
+  ["openai/gpt-6.2-sol", "api.openai.com", "gpt-6.2-sol"],
+  ["claude-sonnet-5-5", "api.anthropic.com", "claude-sonnet-5-5"],
+  ["claude-opus-5-5", "api.anthropic.com", "claude-opus-5-5"],
+  ["anthropic/claude-opus-5-5", "api.anthropic.com", "claude-opus-5-5"],
+  ["opencode-go/deepseek-v4.1-flash", "opencode.ai", "deepseek-v4.1-flash"],
+] as const;
+
+for (const [model, expectedHost, expectedModel] of preferences) {
+  test(`routes the explicit preference ${model}`, async () => {
+    const { fetcher, requests } = recordingFetch(({ url }) =>
+      hostOf(url) === "api.anthropic.com" ? anthropicResponse() : openaiResponse(),
+    );
+
+    const client = createAiProviderClient(settings({ model }), SECRETS, {
+      fetcher,
+      cooldowns: memoryCooldownStore(),
+    })!;
+
+    await client.complete(request());
+
+    expect(requests).toHaveLength(1);
+    expect(hostOf(requests[0]!.url)).toBe(expectedHost);
+    expect(requests[0]!.body.model).toBe(expectedModel);
+  });
+}
+
+const disallowedPreferences = [
+  "unknown-model",
+  "openai/gpt-not-allowed",
+  "anthropic/claude-not-allowed",
+  "opencode-go/not-allowed",
+  "unknown-provider/gpt-6.2-sol",
+] as const;
+
+for (const model of disallowedPreferences) {
+  test(`rejects the disallowed preference ${model} before HTTP`, async () => {
+    const { fetcher, requests } = recordingFetch(() => openaiResponse());
+    const client = createAiProviderClient(settings({ model }), SECRETS, {
+      fetcher,
+      cooldowns: memoryCooldownStore(),
+    })!;
+
+    const error = await captureFailure(() => client.complete(request()));
+    expect(error).toBeInstanceOf(AiProviderError);
+    expect((error as AiProviderError).reason).toBe("provider_unavailable");
+    expect(requests).toHaveLength(0);
+  });
+}
+
+test("rejects an allowed OpenAI model when only a Go credential is present", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse());
+  const client = createAiProviderClient(
+    settings({ model: "gpt-6.2-sol" }),
+    { aiKey: SECRETS.aiKey },
+    { fetcher, cooldowns: memoryCooldownStore() },
+  )!;
+
+  const error = await captureFailure(() => client.complete(request()));
+  expect(error).toBeInstanceOf(AiProviderError);
+  expect((error as AiProviderError).reason).toBe("provider_unavailable");
+  expect(requests).toHaveLength(0);
+});
+
+test("routes an explicitly allowed custom Go model", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse());
+  const client = createAiProviderClient(settings({
+    model: "opencode-go/extra-model",
+    opencodeGoAllow: ["extra-model"],
+  }), SECRETS, { fetcher, cooldowns: memoryCooldownStore() })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(requests).toHaveLength(1);
+  expect(hostOf(requests[0]!.url)).toBe("opencode.ai");
+  expect(requests[0]!.body.model).toBe("extra-model");
+});
+
+test("rejects a custom Go model that is not explicitly allowed", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse());
+  const client = createAiProviderClient(
+    settings({ model: "opencode-go/extra-model" }),
+    SECRETS,
+    { fetcher, cooldowns: memoryCooldownStore() },
+  )!;
+
+  const error = await captureFailure(() => client.complete(request()));
+  expect(error).toBeInstanceOf(AiProviderError);
+  expect((error as AiProviderError).reason).toBe("provider_unavailable");
+  expect(requests).toHaveLength(0);
+});
+
+test("preserves fallback after an explicit OpenAI preference receives 429", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) =>
+    hostOf(url) === "api.openai.com"
+      ? Response.json(
+        { error: { message: "fixture rate limit" } },
+        { status: 429, headers: { "retry-after": "60" } },
+      )
+      : openaiResponse(),
+  );
+
+  const client = createAiProviderClient(
+    settings({ model: "gpt-6.2-sol" }),
+    SECRETS,
+    { fetcher, cooldowns: memoryCooldownStore() },
+  )!;
+
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(requests.map((entry) => hostOf(entry.url))).toEqual([
+    "api.openai.com",
+    "opencode.ai",
+  ]);
+  expect(requests.map((entry) => entry.body.model)).toEqual([
+    "gpt-6.2-sol",
+    "deepseek-v4.1-flash",
+  ]);
+});
+
+// ---------------------------------------------------------------------------
+// Task 4 Step 3: structured output and native tool calling
+// ---------------------------------------------------------------------------
+
+test("returns clean structured JSON from Go, OpenAI, and Anthropic", async () => {
+  const go = recordingFetch(() => openaiResponse('{"verdict":null}'));
+  const goClient = createAiProviderClient(settings(), {
+    aiKey: SECRETS.aiKey,
+  }, { fetcher: go.fetcher, cooldowns: memoryCooldownStore() })!;
+  expect(await goClient.complete(request())).toEqual({
+    content: '{"verdict":null}',
+    calls: [],
+  });
+  expect(go.requests).toHaveLength(1);
+  expect(go.requests[0]!.body.response_format).toEqual({ type: "json_object" });
+
+  const openaiOnly = recordingFetch(() => openaiResponse('{"verdict":null}'));
+  const openaiClient = createAiProviderClient(settings(), {
+    openaiApiKey: SECRETS.openaiApiKey,
+  }, { fetcher: openaiOnly.fetcher, cooldowns: memoryCooldownStore() })!;
+  expect(await openaiClient.complete(request())).toEqual({
+    content: '{"verdict":null}',
+    calls: [],
+  });
+  expect(openaiOnly.requests).toHaveLength(1);
+  expect(openaiOnly.requests[0]!.body.response_format)
+    .toEqual({ type: "json_object" });
+
+  const anthropicOnly = recordingFetch(() =>
+    anthropicResponse('```json\n{"verdict":null}\n```'),
+  );
+  const anthropicClient = createAiProviderClient(settings(), {
+    anthropicApiKey: SECRETS.anthropicApiKey,
+  }, {
+    fetcher: anthropicOnly.fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+  expect(await anthropicClient.complete(request())).toEqual({
+    content: '{"verdict":null}',
+    calls: [],
+  });
+  expect(anthropicOnly.requests).toHaveLength(1);
+  expect(anthropicOnly.requests[0]!.body.response_format).toBeUndefined();
+  expect(bodyMessages(anthropicOnly.requests[0]!.body).at(-1)?.content)
+    .toContain("Return only valid JSON");
+});
+
+const malformedOutputs: Array<{
+  name: string;
+  secrets: SecuritySecrets;
+  respond: () => Response;
+}> = [
+  {
+    name: "Go plain text",
+    secrets: SECRETS,
+    respond: () => openaiResponse("not valid JSON"),
+  },
+  {
+    name: "OpenAI JSON array",
+    secrets: {
+      openaiApiKey: SECRETS.openaiApiKey,
+      anthropicApiKey: SECRETS.anthropicApiKey,
+    },
+    respond: () => openaiResponse("[]"),
+  },
+  {
+    name: "Anthropic fenced JSON",
+    secrets: { anthropicApiKey: SECRETS.anthropicApiKey },
+    respond: () => anthropicResponse('```json\n{"verdict":\n```'),
+  },
+];
+
+for (const entry of malformedOutputs) {
+  test(`returns an empty turn for malformed ${entry.name} output without fallback`, async () => {
+    const cooldowns = memoryCooldownStore();
+    const { fetcher, requests } = recordingFetch(() => entry.respond());
+    const client = createAiProviderClient(settings(), entry.secrets, {
+      fetcher,
+      cooldowns,
+    })!;
+
+    expect(await client.complete(request())).toEqual({
+      content: "",
+      calls: [],
+    });
+    expect(requests).toHaveLength(1);
+    expect(await cooldowns.list()).toHaveLength(0);
+  });
+}
+
+const toolProviders: Array<{
+  name: string;
+  secrets: SecuritySecrets;
+  shape: "openai" | "anthropic";
+}> = [
+  { name: "OpenCode Go", secrets: { aiKey: SECRETS.aiKey }, shape: "openai" },
+  {
+    name: "OpenAI",
+    secrets: { openaiApiKey: SECRETS.openaiApiKey },
+    shape: "openai",
+  },
+  {
+    name: "Anthropic",
+    secrets: { anthropicApiKey: SECRETS.anthropicApiKey },
+    shape: "anthropic",
+  },
+];
+
+for (const provider of toolProviders) {
+  test(`advertises the five closed evidence tools to ${provider.name}`, async () => {
+    const healthy = healthyVerdictJson();
+    const { fetcher, requests } = recordingFetch(() =>
+      provider.shape === "anthropic"
+        ? anthropicResponse(healthy)
+        : openaiResponse(healthy),
+    );
+    const client = createAiProviderClient(settings(), provider.secrets, {
+      fetcher,
+      cooldowns: memoryCooldownStore(),
+    })!;
+
+    const result = await new AiAnalyst({ client }).investigate(
+      "scan-fixture",
+      broker(),
+    );
+    expect(result.status).toBe("ready");
+    expect(requests.length).toBeGreaterThanOrEqual(1);
+
+    const schemas = toolSchemasFrom(requests[0]!.body, provider.shape);
+    expect(schemas.map((entry) => entry.name)).toEqual(EXPECTED_TOOLS);
+    for (const entry of schemas) {
+      expect(entry.schema.type).toBe("object");
+      expect(entry.schema.additionalProperties).toBe(false);
+    }
+  });
+}
+
+test("translates OpenAI native function calls and preserves call ids across turns", async () => {
+  const tools = broker().getToolDefinitions();
+  const direct = recordingFetch(() => openaiToolResponse([POSTURE_CALL]));
+  const directClient = createAiProviderClient(settings(), {
+    openaiApiKey: SECRETS.openaiApiKey,
+  }, { fetcher: direct.fetcher, cooldowns: memoryCooldownStore() })!;
+
+  const directResult = await directClient.complete({ ...request(), tools });
+  expect(directResult.calls).toEqual([POSTURE_CALL]);
+
+  let toolTurnServed = false;
+  const healthy = healthyVerdictJson();
+  const { fetcher, requests } = recordingFetch(({ body }) => {
+    const requestedTools = body.tools;
+    if (Array.isArray(requestedTools) && requestedTools.length > 0) {
+      if (!toolTurnServed) {
+        toolTurnServed = true;
+        return openaiToolResponse([POSTURE_CALL]);
+      }
+      return openaiResponse(healthy);
+    }
+    return openaiResponse(healthy);
+  });
+  const client = createAiProviderClient(settings(), {
+    openaiApiKey: SECRETS.openaiApiKey,
+  }, { fetcher, cooldowns: memoryCooldownStore() })!;
+
+  const result = await new AiAnalyst({ client }).investigate(
+    "scan-fixture",
+    broker(postureEvidence()),
+  );
+  expect(result.status).toBe("ready");
+  expect(result.trail.steps.some((step) =>
+    step.tool === "read_posture_detail" && step.outcome === "ok")).toBe(true);
+
+  const messages = bodyMessages(requests[1]!.body);
+  const assistant = messages.find((entry) =>
+    entry.role === "assistant" && Array.isArray(entry.tool_calls));
+  expect(assistant).toBeDefined();
+  expect(assistant!.tool_calls[0].id).toBe("fixture-call");
+  const toolMessage = messages.find((entry) => entry.role === "tool");
+  expect(toolMessage).toBeDefined();
+  expect(toolMessage!.tool_call_id).toBe("fixture-call");
+});
+
+test("translates Anthropic native tool_use calls and preserves call ids across turns", async () => {
+  const tools = broker().getToolDefinitions();
+  const direct = recordingFetch(() =>
+    anthropicToolResponse("fixture-call", "read_posture_detail", {
+      criterionId: "ssh_hardening",
+    }),
+  );
+  const directClient = createAiProviderClient(settings(), {
+    anthropicApiKey: SECRETS.anthropicApiKey,
+  }, { fetcher: direct.fetcher, cooldowns: memoryCooldownStore() })!;
+
+  const directResult = await directClient.complete({ ...request(), tools });
+  expect(directResult.calls).toEqual([POSTURE_CALL]);
+
+  let toolTurnServed = false;
+  const healthy = healthyVerdictJson();
+  const { fetcher, requests } = recordingFetch(({ body }) => {
+    const requestedTools = body.tools;
+    if (Array.isArray(requestedTools) && requestedTools.length > 0) {
+      if (!toolTurnServed) {
+        toolTurnServed = true;
+        return anthropicToolResponse("fixture-call", "read_posture_detail", {
+          criterionId: "ssh_hardening",
+        });
+      }
+      return anthropicResponse(healthy);
+    }
+    return anthropicResponse(healthy);
+  });
+  const client = createAiProviderClient(settings(), {
+    anthropicApiKey: SECRETS.anthropicApiKey,
+  }, { fetcher, cooldowns: memoryCooldownStore() })!;
+
+  const result = await new AiAnalyst({ client }).investigate(
+    "scan-fixture",
+    broker(postureEvidence()),
+  );
+  expect(result.status).toBe("ready");
+
+  const messages = bodyMessages(requests[1]!.body);
+  const blocks = messages.flatMap((entry) =>
+    Array.isArray(entry.content) ? entry.content as Array<Record<string, any>> : []);
+  const toolUse = blocks.find((block) => block.type === "tool_use");
+  expect(toolUse).toBeDefined();
+  expect(toolUse!.id).toBe("fixture-call");
+  const toolResult = blocks.find((block) => block.type === "tool_result");
+  expect(toolResult).toBeDefined();
+  expect(toolResult!.tool_use_id).toBe("fixture-call");
+});
+
+test("AiAnalyst falls back to OpenAI without investigation backoff", async () => {
+  let openaiToolTurns = 0;
+  const healthy = healthyVerdictJson();
+  const { fetcher, requests } = recordingFetch(({ url, body }) => {
+    if (hostOf(url) === "opencode.ai") {
+      return Response.json(
+        { error: { message: "fixture rate limit" } },
+        { status: 429, headers: { "retry-after": "60" } },
+      );
+    }
+
+    const requestedTools = body.tools;
+    if (Array.isArray(requestedTools) && requestedTools.length > 0) {
+      openaiToolTurns += 1;
+      if (openaiToolTurns === 1) {
+        return openaiToolResponse([POSTURE_CALL]);
+      }
+      return openaiResponse(healthy);
+    }
+    return openaiResponse(healthy);
+  });
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+  const analyst = new AiAnalyst({ client });
+
+  const first = await analyst.investigate(
+    "scan-fixture",
+    broker(postureEvidence()),
+  );
+  expect(first.status).toBe("ready");
+
+  const second = await analyst.investigate(
+    "scan-fixture",
+    broker(postureEvidence()),
+  );
+  expect(second.status).toBe("ready");
+
+  expect(requests.filter((entry) => hostOf(entry.url) === "opencode.ai"))
+    .toHaveLength(1);
+  expect(requests.filter((entry) => hostOf(entry.url) === "api.openai.com").length)
+    .toBeGreaterThanOrEqual(4);
+});
+
+test("AiAnalyst recovers from a malformed final verdict without backoff", async () => {
+  let finalTurn = 0;
+  const healthy = healthyVerdictJson();
+  const { fetcher, requests } = recordingFetch(({ body }) => {
+    const requestedTools = body.tools;
+    if (Array.isArray(requestedTools) && requestedTools.length > 0) {
+      return openaiResponse(healthy);
+    }
+    finalTurn += 1;
+    return finalTurn === 1
+      ? openaiResponse("not valid JSON")
+      : openaiResponse(healthy);
+  });
+
+  const client = createAiProviderClient(settings(), {
+    openaiApiKey: SECRETS.openaiApiKey,
+  }, { fetcher, cooldowns: memoryCooldownStore() })!;
+  const analyst = new AiAnalyst({ client });
+
+  const first = await analyst.investigate("scan-fixture", broker());
+  expect(first.status).toBe("offline");
+  expect(first.reason).toBe("invalid_response");
+  const requestsAfterFailure = requests.length;
+
+  const second = await analyst.investigate("scan-fixture", broker());
+  expect(second.status).toBe("ready");
+  expect(requests.length).toBeGreaterThan(requestsAfterFailure);
+});
+
+// ---------------------------------------------------------------------------
+// Task 4 Step 4: compatible-mode concurrent session isolation
+// ---------------------------------------------------------------------------
+
+function compatibleSettings(
+  ai: Partial<SecuritySettings["ai"]> = {},
+): SecuritySettings {
+  return settings({
+    provider: "openai-compatible",
+    baseURL: "https://compatible.example.test/v1",
+    model: "fixture-model",
+    ...ai,
+  });
+}
+
+function compatibleRequest(scanId: string): AiTurnRequest {
+  return {
+    scanId,
+    messages: [{ role: "user", content: `Assess ${scanId}.` }],
+    tools: [],
+    signal: new AbortController().signal,
+  };
+}
+
+test("keeps concurrent compatible-mode session headers isolated", async () => {
+  const { fetcher, requests } = recordingFetch(async ({ body }) => {
+    const content = bodyMessages(body)
+      .map((entry) => typeof entry.content === "string" ? entry.content : "")
+      .join("\n");
+    const delay = content.includes("scan-concurrent-a") ? 30 : 5;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    return openaiResponse();
+  });
+
+  const client = createAiProviderClient(compatibleSettings(), {
+    aiKey: SECRETS.aiKey,
+  }, { fetcher, cooldowns: memoryCooldownStore() })!;
+
+  await Promise.all([
+    client.complete(compatibleRequest("scan-concurrent-a")),
+    client.complete(compatibleRequest("scan-concurrent-b")),
+  ]);
+
+  expect(requests).toHaveLength(2);
+  const seen = new Set<string>();
+  for (const entry of requests) {
+    const content = bodyMessages(entry.body)
+      .map((message) => typeof message.content === "string" ? message.content : "")
+      .join("\n");
+    const scanId = content.includes("scan-concurrent-a")
+      ? "scan-concurrent-a"
+      : "scan-concurrent-b";
+    seen.add(scanId);
+    expect(content).toContain(scanId);
+    expect(entry.headers.get("x-opencode-session")).toBe(scanId);
+  }
+  expect(seen).toEqual(new Set(["scan-concurrent-a", "scan-concurrent-b"]));
+});
+
+test("omits the compatible-mode session header when disabled", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse());
+  const client = createAiProviderClient(
+    compatibleSettings({ sessionHeader: false }),
+    { aiKey: SECRETS.aiKey },
+    { fetcher, cooldowns: memoryCooldownStore() },
+  )!;
+
+  await Promise.all([
+    client.complete(compatibleRequest("scan-concurrent-a")),
+    client.complete(compatibleRequest("scan-concurrent-b")),
+  ]);
+
+  expect(requests).toHaveLength(2);
+  for (const entry of requests) {
+    expect(entry.headers.get("x-opencode-session")).toBeNull();
+  }
+});
+
+test("never routes compatible mode to OpenAI or Anthropic", async () => {
+  const { fetcher, requests } = recordingFetch(() => Response.json(
+    { error: { message: "fixture unavailable" } },
+    { status: 503 },
+  ));
+  const client = createAiProviderClient(compatibleSettings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  const error = await captureFailure(() => client.complete(request()));
+  expect(error).toBeInstanceOf(AiProviderError);
+  expect((error as AiProviderError).reason).toBe("provider_unavailable");
+  expect(requests).toHaveLength(1);
+  expect(hostOf(requests[0]!.url)).toBe("compatible.example.test");
+});
+
+// ---------------------------------------------------------------------------
+// Task 4 Step 5: destination policy and error redaction
+// ---------------------------------------------------------------------------
+
+const policyCases: Array<[string, () => Response]> = [
+  ["HTTP 302", () => new Response(null, {
+    status: 302,
+    headers: { location: "https://evil.example.test/v1" },
+  })],
+  ["HTTP 307", () => new Response(null, {
+    status: 307,
+    headers: { location: "https://evil.example.test/v1" },
+  })],
+  ["a redirected response with an empty final URL", () =>
+    redirectedResponse("")],
+  ["a redirected response with a cross-origin final URL", () =>
+    redirectedResponse("https://evil.example.test/v1/chat/completions")],
+  ["a redirected response with a credentialed final URL", () =>
+    redirectedResponse(
+      "https://user:pass@opencode.ai/inference/go/openai/v1/chat/completions",
+    )],
+];
+
+for (const [label, respond] of policyCases) {
+  test(`rejects ${label} from the primary provider without falling back`, async () => {
+    const { fetcher, requests } = recordingFetch(() => respond());
+    const client = createAiProviderClient(settings(), SECRETS, {
+      fetcher,
+      cooldowns: memoryCooldownStore(),
+    })!;
+
+    const error = await captureFailure(() => client.complete(request()));
+    expect(error).toBeInstanceOf(AiProviderError);
+    expect((error as AiProviderError).reason).toBe("provider_unavailable");
+    expect(requests).toHaveLength(1);
+    expect(hostOf(requests[0]!.url)).toBe("opencode.ai");
+    expect(requests[0]!.init.redirect).toBe("error");
+  });
+}
+
+test("redacts every provider credential and raw body from errors", async () => {
+  const cases: Array<{
+    name: string;
+    secrets: SecuritySecrets;
+    host: string;
+    marker: string;
+  }> = [
+    {
+      name: "OpenCode Go",
+      secrets: { aiKey: SECRETS.aiKey },
+      host: "opencode.ai",
+      marker: "RAW_GO_BODY_MARKER",
+    },
+    {
+      name: "OpenAI",
+      secrets: { openaiApiKey: SECRETS.openaiApiKey },
+      host: "api.openai.com",
+      marker: "RAW_OPENAI_BODY_MARKER",
+    },
+    {
+      name: "Anthropic",
+      secrets: { anthropicApiKey: SECRETS.anthropicApiKey },
+      host: "api.anthropic.com",
+      marker: "RAW_ANTHROPIC_BODY_MARKER",
+    },
+  ];
+
+  for (const entry of cases) {
+    const { fetcher, requests } = recordingFetch(() => Response.json({
+      error: {
+        message: [
+          SECRETS.aiKey,
+          SECRETS.openaiApiKey,
+          SECRETS.anthropicApiKey,
+          entry.marker,
+        ].join(" "),
+        authorization: `Bearer ${SECRETS.aiKey}`,
+      },
+    }, { status: 503 }));
+    const client = createAiProviderClient(settings(), entry.secrets, {
+      fetcher,
+      cooldowns: memoryCooldownStore(),
+    })!;
+
+    const error = await captureFailure(() => client.complete(request()));
+    expect(error).toBeInstanceOf(AiProviderError);
+    expect((error as AiProviderError).reason).toBe("provider_unavailable");
+    expect(requests).toHaveLength(1);
+    expect(hostOf(requests[0]!.url)).toBe(entry.host);
+
+    const surface = [
+      (error as Error).message,
+      (error as Error).stack ?? "",
+      JSON.stringify(error),
+    ].join("\n");
+    for (const secret of [
+      SECRETS.aiKey,
+      SECRETS.openaiApiKey,
+      SECRETS.anthropicApiKey,
+      entry.marker,
+    ]) {
+      expect(surface).not.toContain(secret);
+    }
+    expect((error as { cause?: unknown }).cause).toBeUndefined();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Task 4 Step 6: timeout and abort semantics
+// ---------------------------------------------------------------------------
+
+test("enforces a single twelve-second provider turn deadline", async () => {
+  const { fetcher, requests } = recordingFetch(({ init }) =>
+    new Promise<Response>((_, reject) => {
+      const signal = init.signal;
+
+      const abort = () => {
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+
+      if (!signal) throw new Error("expected an abort signal");
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+    }),
+  );
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  const started = performance.now();
+  let failure: unknown;
+
+  try {
+    await client.complete(request());
+  } catch (error) {
+    failure = error;
+  }
+
+  const elapsed = performance.now() - started;
+
+  expect(failure).toBeInstanceOf(AiProviderError);
+  expect((failure as AiProviderError).reason).toBe("timeout");
+  expect(elapsed).toBeGreaterThanOrEqual(11_500);
+  expect(elapsed).toBeLessThan(15_000);
+  expect(requests).toHaveLength(1);
+}, 16_000);
+
+test("aborts immediately on caller abort without a fallback request", async () => {
+  const { fetcher, requests } = recordingFetch(({ init }) =>
+    new Promise<Response>((_, reject) => {
+      const signal = init.signal;
+
+      const abort = () => {
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+
+      if (!signal) throw new Error("expected an abort signal");
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+    }),
+  );
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  const controller = new AbortController();
+  const started = performance.now();
+  const pending = client.complete({
+    ...request(),
+    signal: controller.signal,
+  }).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+
+  await waitForRequestCount(requests, 1);
+  controller.abort();
+
+  const error = await pending;
+  const elapsed = performance.now() - started;
+
+  expect(error).toBeInstanceOf(AiProviderError);
+  expect((error as AiProviderError).reason).toBe("timeout");
+  expect(elapsed).toBeLessThan(1_000);
+  expect(requests).toHaveLength(1);
+});
+
+// ---------------------------------------------------------------------------
+// Task 4 Step 7: persistent cooldowns across routers and processes
+// ---------------------------------------------------------------------------
+
+test("shares active cooldowns between independent router instances", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "basho-kerf-cooldowns-"));
+
+  try {
+    const path = join(dir, "cooldowns.json");
+
+    const first = recordingFetch(({ url }) =>
+      hostOf(url) === "opencode.ai"
+        ? Response.json(
+          { error: { message: "fixture quota" } },
+          { status: 429, headers: { "retry-after": "120" } },
+        )
+        : openaiResponse(),
+    );
+
+    const firstClient = createAiProviderClient(settings(), SECRETS, {
+      fetcher: first.fetcher,
+      cooldowns: fileCooldownStore({ path }),
+    })!;
+
+    await firstClient.complete(request());
+
+    const persisted = await fileCooldownStore({ path }).list();
+    expect(persisted).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        provider: "opencode-go",
+        reason: "rate_limited",
+      }),
+    ]));
+    const cooldown = persisted.find((entry) =>
+      entry.provider === "opencode-go");
+    expect(cooldown).toBeDefined();
+    expect(cooldown!.until).toBeGreaterThan(Date.now());
+
+    const second = recordingFetch(() => openaiResponse());
+    const secondClient = createAiProviderClient(settings(), SECRETS, {
+      fetcher: second.fetcher,
+      cooldowns: fileCooldownStore({ path }),
+    })!;
+
+    await secondClient.complete(request());
+
+    expect(second.requests.map(({ url }) => hostOf(url)))
+      .toEqual(["api.openai.com"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);
+
+const CROSS_PROCESS_CHILD_SOURCE = `
+import { fileCooldownStore } from "kerf";
+import { loadSecurityConfig } from "./src/security/config";
+import { createAiProviderClient } from "./src/security/ai-analyst";
+
+const path = process.argv.at(-1);
+const requests = [];
+
+const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
+
+const client = createAiProviderClient(settings, {
+  aiKey: "fixture-child-go",
+  openaiApiKey: "fixture-child-openai",
+}, {
+  cooldowns: fileCooldownStore({ path }),
+  fetcher: async (url) => {
+    requests.push(new URL(url).hostname);
+
+    return Response.json({
+      id: "chatcmpl-child",
+      object: "chat.completion",
+      created: 0,
+      choices: [{
+        index: 0,
+        message: { role: "assistant", content: "{}" },
+        finish_reason: "stop",
+      }],
+    });
+  },
+});
+
+const response = await client.complete({
+  scanId: "scan-child",
+  messages: [{ role: "user", content: "Assess fictional telemetry." }],
+  tools: [],
+  signal: new AbortController().signal,
+});
+
+console.log(JSON.stringify({ requests, response }));
+`;
+
+test("observes a persisted cooldown from a separate Bun process", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "basho-kerf-process-"));
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    const path = join(dir, "cooldowns.json");
+
+    const parent = recordingFetch(({ url }) =>
+      hostOf(url) === "opencode.ai"
+        ? Response.json(
+          { error: { message: "fixture quota" } },
+          { status: 429, headers: { "retry-after": "120" } },
+        )
+        : openaiResponse(),
+    );
+    const parentClient = createAiProviderClient(settings(), SECRETS, {
+      fetcher: parent.fetcher,
+      cooldowns: fileCooldownStore({ path }),
+    })!;
+    await parentClient.complete(request());
+
+    const persisted = await fileCooldownStore({ path }).list();
+    const cooldown = persisted.find((entry) =>
+      entry.provider === "opencode-go");
+    expect(cooldown).toBeDefined();
+    expect(cooldown!.until).toBeGreaterThan(Date.now());
+
+    const root = join(import.meta.dir, "../..");
+    child = Bun.spawn(
+      [process.execPath, "-e", CROSS_PROCESS_CHILD_SOURCE, path],
+      {
+        cwd: root,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          PATH: process.env.PATH ?? "",
+          HOME: dir,
+        },
+      },
+    );
+    killTimer = setTimeout(() => {
+      try {
+        child?.kill();
+      } catch {
+        // The child may already have exited.
+      }
+    }, 20_000);
+
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout as ReadableStream<Uint8Array>).text(),
+      new Response(child.stderr as ReadableStream<Uint8Array>).text(),
+      child.exited,
+    ]);
+
+    expect(exitCode).toBe(0);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      requests: ["api.openai.com"],
+      response: { content: "{}", calls: [] },
+    });
+  } finally {
+    if (killTimer) clearTimeout(killTimer);
+    if (child && child.exitCode === null) {
+      try {
+        child.kill();
+      } catch {
+        // The child may already have exited.
+      }
+      await child.exited.catch(() => {});
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("maps the earliest exhausted-route cooldown across all providers", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) => Response.json(
+    { error: { message: "fixture quota exhausted" } },
+    {
+      status: 429,
+      headers: {
+        "retry-after": hostOf(url) === "opencode.ai" ? "60" : "120",
+      },
+    },
+  ));
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  const start = Date.now();
+  const error = await captureFailure(() => client.complete(request()));
+
+  expect(error).toBeInstanceOf(AiProviderError);
+  const providerError = error as AiProviderError;
+  expect(providerError.reason).toBe("rate_limited");
+  expect(providerError.retryAfter?.kind).toBe("date");
+  if (providerError.retryAfter?.kind !== "date") {
+    throw new Error("Expected a date retry hint");
+  }
+  expect(providerError.retryAfter.epochMs).toBeGreaterThanOrEqual(
+    start + 60_000,
+  );
+  expect(providerError.retryAfter.epochMs).toBeLessThanOrEqual(
+    Date.now() + 60_000,
+  );
+  expect(requests).toHaveLength(3);
+});
+
+test("skips cooled providers for a freshly recreated router", async () => {
+  const cooldowns = memoryCooldownStore();
+  const first = recordingFetch(({ url }) => Response.json(
+    { error: { message: "fixture quota exhausted" } },
+    {
+      status: 429,
+      headers: {
+        "retry-after": hostOf(url) === "opencode.ai" ? "60" : "120",
+      },
+    },
+  ));
+  const firstClient = createAiProviderClient(settings(), SECRETS, {
+    fetcher: first.fetcher,
+    cooldowns,
+  })!;
+  const firstError = await captureFailure(() => firstClient.complete(request()));
+  expect((firstError as AiProviderError).reason).toBe("rate_limited");
+
+  const second = recordingFetch(() => openaiResponse());
+  const secondClient = createAiProviderClient(settings(), SECRETS, {
+    fetcher: second.fetcher,
+    cooldowns,
+  })!;
+  const secondError = await captureFailure(() =>
+    secondClient.complete(request()));
+
+  expect(second.requests).toHaveLength(0);
+  expect(secondError).toBeInstanceOf(AiProviderError);
+  const providerError = secondError as AiProviderError;
+  expect(providerError.reason).toBe("rate_limited");
+  expect(providerError.retryAfter?.kind).toBe("date");
+});
+
+test("classifies an HTTP-5xx-only cooldown as provider_unavailable", async () => {
+  const cooldowns = memoryCooldownStore();
+  const first = recordingFetch(() => Response.json(
+    { error: { message: "fixture unavailable" } },
+    { status: 503 },
+  ));
+  const firstClient = createAiProviderClient(settings(), SECRETS, {
+    fetcher: first.fetcher,
+    cooldowns,
+  })!;
+  const firstError = await captureFailure(() => firstClient.complete(request()));
+  expect((firstError as AiProviderError).reason).toBe("provider_unavailable");
+
+  const second = recordingFetch(() => openaiResponse());
+  const secondClient = createAiProviderClient(settings(), SECRETS, {
+    fetcher: second.fetcher,
+    cooldowns,
+  })!;
+  const secondError = await captureFailure(() =>
+    secondClient.complete(request()));
+
+  expect(second.requests).toHaveLength(0);
+  expect(secondError).toBeInstanceOf(AiProviderError);
+  expect((secondError as AiProviderError).reason).toBe("provider_unavailable");
+});
