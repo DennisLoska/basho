@@ -120,14 +120,18 @@ than prepaid charges.
 
 To use a custom OpenAI-compatible endpoint, set
 `BASHO_AI_PROVIDER=openai-compatible`, `OPENCODE_BASE_URL`, and
-`OPENCODE_API_KEY`. Custom endpoints must use HTTPS, except for explicitly
-configured local, private, or Tailscale HTTP endpoints; OpenCode Zen
-endpoints are unsupported, and `openai-compatible` mode never reads
-`~/.local/share/opencode/auth.json`.
+`OPENCODE_API_KEY`. This mode routes directly to the configured custom
+endpoint and model (`BASHO_AI_MODEL` or `ai.model`) without `kerf` model
+allowlists or automatic multi-provider fallback. Custom endpoints must use
+HTTPS, except for explicitly configured local, private, or Tailscale HTTP
+endpoints; OpenCode Zen endpoints are unsupported, and `openai-compatible`
+mode never reads `~/.local/share/opencode/auth.json`.
 
 **Migration:** The former `opencode-harness` backend and legacy `/zen/go/v1`
 endpoint are no longer supported. Basho automatically migrates the former
-bundled harness configuration. Remove `OPENCODE_SERVER_URL`,
+bundled harness configuration, but operators who previously set
+`BASHO_AI_PROVIDER` to the removed harness value must unset it or change it
+to `kerf` (otherwise startup fails). Remove `OPENCODE_SERVER_URL`,
 `OPENCODE_SERVER_PASSWORD`, and any custom legacy harness server
 configuration.
 
@@ -144,11 +148,11 @@ for a private topic. Use Test Alert to verify delivery.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `BASHO_AI_PROVIDER` | `kerf` | Kerf fallback routing or `openai-compatible` |
-| `BASHO_AI_MODEL` | *(unset)* | Preferred allowlisted model; automatic routing remains available |
+| `BASHO_AI_PROVIDER` | `kerf` | Kerf multi-provider fallback routing (`kerf`) or direct custom endpoint (`openai-compatible`, no multi-provider fallback) |
+| `BASHO_AI_MODEL` | *(unset)* | In `kerf` mode, preferred allowlisted model with automatic multi-provider fallback; in `openai-compatible` mode, model sent directly to the custom endpoint (no allowlist or multi-provider fallback) |
 | `OPENCODE_API_KEY` | *(unset)* | OpenCode Go or compatible endpoint credential; falls back to the OpenCode Go auth-file key (in `kerf` mode only) |
-| `OPENAI_API_KEY` | *(unset)* | Enables OpenAI fallback models (`gpt-6-luna`, `gpt-6.2-sol`) |
-| `ANTHROPIC_API_KEY` | *(unset)* | Enables Anthropic fallback models (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`) |
+| `OPENAI_API_KEY` | *(unset)* | Enables OpenAI fallback models (`gpt-6-luna`, `gpt-6.2-sol`) in `kerf` mode |
+| `ANTHROPIC_API_KEY` | *(unset)* | Enables Anthropic fallback models (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`) in `kerf` mode |
 | `OPENCODE_BASE_URL` | *(unset)* | Explicit custom URL for `openai-compatible` mode; Zen URLs are unsupported |
 | `BASHO_HOST` | `0.0.0.0` | Bind address for the HTTP server |
 | `BASHO_PORT` | `6969` | Listen port for the HTTP server |
@@ -167,7 +171,7 @@ for a private topic. Use Test Alert to verify delivery.
 
 #### AI Provider & Notification Channels
 
-- **AI provider:** Defaults to `kerf` with the credential-gated ladder OpenCode Go (`deepseek-v4.1-flash`, extensible via `ai.opencodeGoAllow` in `config/security.json`) → OpenAI (`gpt-6-luna`, allowlisting `gpt-6.2-sol`) → Anthropic (`claude-haiku-5-5`, allowlisting `claude-sonnet-5-5`, `claude-opus-5-5`), optional preferred model override via `BASHO_AI_MODEL` (or `ai.model`), and cross-process cooldown persistence via `fileCooldownStore()`. Set `BASHO_AI_PROVIDER=openai-compatible` with `OPENCODE_BASE_URL` and `OPENCODE_API_KEY` to target a custom OpenAI-compatible endpoint (Zen URLs unsupported). Investigation tools are strictly read-only and evidence-bound.
+- **AI provider:** Defaults to `kerf` with automatic multi-provider fallback across the credential-gated ladder OpenCode Go (`deepseek-v4.1-flash`, extensible via `ai.opencodeGoAllow` in `config/security.json`) → OpenAI (`gpt-6-luna`, allowlisting `gpt-6.2-sol`) → Anthropic (`claude-haiku-5-5`, allowlisting `claude-sonnet-5-5`, `claude-opus-5-5`), optional preferred allowlisted model override via `BASHO_AI_MODEL` (or `ai.model`), and cross-process cooldown persistence via `fileCooldownStore()`. Model allowlists (`ai.opencodeGoAllow` and the OpenAI/Anthropic allowlists) and automatic multi-provider fallback apply to `kerf` mode only; setting `BASHO_AI_PROVIDER=openai-compatible` with `OPENCODE_BASE_URL` and `OPENCODE_API_KEY` routes directly to the configured custom endpoint and model without multi-provider fallback (Zen URLs unsupported). Investigation tools are strictly read-only and evidence-bound.
 - **Alert channels (`notifications.channels`):**
   - `in-app` (default): Live dashboard alert banner, dismiss controls, and navigation indicator dot.
   - `desktop`: Local desktop notifications via `notify-send` using a fixed argument runner.
