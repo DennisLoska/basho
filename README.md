@@ -28,7 +28,7 @@ Local-first server dashboard for monitoring system resources, discovering local 
 - **Quick Telemetry Strip** — At-a-glance summary cards for CPU load, memory usage, GPU utilization/temp, and block I/O ops/s with anchor jump links
 - **Service Discovery** — Automatic TCP scanning of `localhost:1-9999` (excluding port 22) with HTML `<title>` extraction, live client-side online/offline health checks, instant search/port filtering, and LAN hostname rewriting for mobile access
 - **Security Posture & Network Exposure** — Continuous host hardening checks across 8 criteria, socket-to-firewall reachability matrix, journald/socket event triage, and SQLite audit history
-- **AI Investigation & Triage** — Bounded read-only evidence investigation defaulting to the local **OpenCode 2.x harness** (`ai-sdk-provider-opencode-sdk` using `@opencode/client` against your local OpenCode 2.x service, `opencode-go/deepseek-v4.1-flash`, zero API key fees via your local OpenCode Go subscription) with optional `openai-compatible` mode via the official `openai` SDK and graceful degradation when AI is unconfigured or offline
+- **AI Investigation & Triage** — Bounded, read-only evidence investigation using `kerf`, with OpenCode Go subscription inference by default and credential-gated OpenAI and Anthropic fallback. Posture monitoring continues when AI is unconfigured or unavailable.
 - **Tailscale-First Alerts & Guardrailed Containment** — Multi-channel alerting (`in-app`, `desktop`, `ntfy`, `discord`, `telegram`) and time-bounded containment (`monitor`, `approve`, `auto-lockdown`) protected by a `DeadMansSwitch` and independent rollback timers
 - **Live SSE Streaming** — Server-Sent Events push unified system telemetry every 2 seconds (plus live security status updates) with zero-dependency SVG sparkline charts (60-point rolling window)
 - **OpenCode Theme System** — High-contrast **OpenCode Dark** (`opencode`, default) and **OpenCode Light** (`opencode-light`) themes with `localStorage` persistence
@@ -45,7 +45,7 @@ Local-first server dashboard for monitoring system resources, discovering local 
 | Templates | Hono JSX |
 | Monitoring | [systeminformation](https://systeminformation.io) + `nvidia-smi` fallback |
 | Persistence | SQLite via `bun:sqlite` |
-| AI Investigation | Local [OpenCode 2.x harness](https://github.com/anomalyco/opencode) via `ai-sdk-provider-opencode-sdk` (`@opencode/client`, default), or official [OpenAI SDK](https://github.com/openai/openai-node) (`openai-compatible`) |
+| AI Investigation | [`kerf`](https://github.com/DennisLoska/kerf) LLM router (OpenCode Go default, credential-gated OpenAI & Anthropic fallback, optional `openai-compatible`) with native tool calling & structured output |
 | Alerting | In-app, `notify-send`, Tailscale-first `ntfy`, Discord, Telegram |
 | Containment | User-space systemd workloads + optional root-owned `ufw`/`systemd-run` helper |
 | Bundler | Bun (native) |
@@ -90,24 +90,50 @@ and investigation findings. Run it with `bun run start`, or preview fictional da
 BASHO_DEMO_SECURITY=1 BASHO_HOST=127.0.0.1 BASHO_PORT=16969 bun run start
 ```
 
-By default (`BASHO_AI_PROVIDER=opencode-harness`), Basho connects to your local
-**OpenCode 2.x harness** (`ai-sdk-provider-opencode-sdk` using `@opencode/client`
-against your local OpenCode 2.x service, default model
-`opencode-go/deepseek-v4.1-flash`) using your stored local OpenCode Go subscription
-with zero API key fees. Every turn uses the session-less, tool-less, history-less
-`generate.text` endpoint so OpenCode never executes host shell or file tools and
-never creates TUI session clutter. Set `OPENCODE_SERVER_URL` (and optionally
-`OPENCODE_SERVER_PASSWORD`) to target an explicit local/private/Tailscale OpenCode
-server instead of automatic local service discovery.
+By default (`BASHO_AI_PROVIDER=kerf`), Basho uses the `kerf` LLM router
+with OpenCode Go subscription inference at
+`https://opencode.ai/inference/go/{openai,anthropic}/v1`.
+The default model is `deepseek-v4.1-flash`.
 
-To use an external OpenAI-compatible HTTP endpoint instead, set
-`BASHO_AI_PROVIDER=openai-compatible` and `OPENCODE_API_KEY` (using the official
-`openai` SDK against `https://opencode.ai/zen/go/v1` or `OPENCODE_BASE_URL`).
-**Upgrade note:** shipped `config/security.json` defaults to `opencode-harness`, so
-users who prefer the HTTP API key mode should set `BASHO_AI_PROVIDER=openai-compatible`
-alongside `OPENCODE_API_KEY` (custom configs that omit `ai.provider` automatically
-fall back to `openai-compatible` when `OPENCODE_API_KEY` is set). Posture and event
-monitoring continue when AI is unavailable.
+Set `OPENCODE_API_KEY`, or let Basho read `["opencode-go"].key` from
+`~/.local/share/opencode/auth.json`.
+
+Optional `OPENAI_API_KEY` (`gpt-6-luna`, allowlisting `gpt-6.2-sol`) and
+`ANTHROPIC_API_KEY` (`claude-haiku-5-5`, allowlisting `claude-sonnet-5-5`
+and `claude-opus-5-5`) enable automatic fallback when an earlier provider
+encounters rate limits, timeouts, or transient unavailability. Fallback
+providers may incur their normal API charges.
+
+Set `BASHO_AI_MODEL` to prefer an allowlisted model, such as `gpt-6.2-sol`,
+`openai/gpt-6.2-sol`, `claude-sonnet-5-5`, `claude-opus-5-5`, or
+`anthropic/claude-opus-5-5`. The preferred provider must have credentials;
+automatic fallback remains enabled.
+
+Kerf uses `fileCooldownStore()` to share provider cooldowns across Basho
+processes without a daemon. Cooldowns are stored at
+`$XDG_CACHE_HOME/kerf/cooldowns.json` (defaulting to
+`~/.cache/kerf/cooldowns.json` when `XDG_CACHE_HOME` is unset).
+
+Disable **Extra Usage** in the OpenCode Console if you want subscription
+quota exhaustion to return HTTP 429 and trigger provider fallback rather
+than prepaid charges.
+
+To use a custom OpenAI-compatible endpoint, set
+`BASHO_AI_PROVIDER=openai-compatible`, `OPENCODE_BASE_URL`, and
+`OPENCODE_API_KEY`. Custom endpoints must use HTTPS, except for explicitly
+configured local, private, or Tailscale HTTP endpoints; OpenCode Zen
+endpoints are unsupported, and `openai-compatible` mode never reads
+`~/.local/share/opencode/auth.json`.
+
+**Migration:** The former `opencode-harness` backend and legacy `/zen/go/v1`
+endpoint are no longer supported. Basho automatically migrates the former
+bundled harness configuration. Remove `OPENCODE_SERVER_URL`,
+`OPENCODE_SERVER_PASSWORD`, and any custom legacy harness server
+configuration.
+
+Investigation tools remain strictly read-only and evidence-bound.
+Credential changes require restarting Basho. Posture and event monitoring
+continue when AI is unconfigured or unavailable.
 
 Configure `notifications.ntfyUrl` with the topic URL reachable from Basho over
 Tailscale, and `notifications.publicOrigin` with the dashboard origin reachable
@@ -118,11 +144,12 @@ for a private topic. Use Test Alert to verify delivery.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `BASHO_AI_PROVIDER` | `opencode-harness` | AI provider backend: `opencode-harness` (local OpenCode 2.x harness via `ai-sdk-provider-opencode-sdk` using `@opencode/client`, no API key required) or `openai-compatible` (official `openai` SDK) |
-| `OPENCODE_SERVER_URL` | *(auto-discovered)* | Explicit OpenCode 2.x server URL for `opencode-harness` (overrides local service discovery; `http://` restricted to local, private, or Tailscale endpoints) |
-| `OPENCODE_SERVER_PASSWORD` | *(unset)* | Optional Basic-auth password for an authenticated OpenCode 2.x server (`opencode:<password>`) |
-| `OPENCODE_API_KEY` | *(unset)* | API key for `BASHO_AI_PROVIDER=openai-compatible` via the official `openai` SDK; `openai-compatible` stays `unconfigured` when omitted |
-| `OPENCODE_BASE_URL` | `https://opencode.ai/zen/go/v1` | OpenAI-compatible base URL for `openai-compatible` mode (overrides `ai.baseURL` in `config/security.json`) |
+| `BASHO_AI_PROVIDER` | `kerf` | Kerf fallback routing or `openai-compatible` |
+| `BASHO_AI_MODEL` | *(unset)* | Preferred allowlisted model; automatic routing remains available |
+| `OPENCODE_API_KEY` | *(unset)* | OpenCode Go or compatible endpoint credential; falls back to the OpenCode Go auth-file key (in `kerf` mode only) |
+| `OPENAI_API_KEY` | *(unset)* | Enables OpenAI fallback models (`gpt-6-luna`, `gpt-6.2-sol`) |
+| `ANTHROPIC_API_KEY` | *(unset)* | Enables Anthropic fallback models (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`) |
+| `OPENCODE_BASE_URL` | *(unset)* | Explicit custom URL for `openai-compatible` mode; Zen URLs are unsupported |
 | `BASHO_HOST` | `0.0.0.0` | Bind address for the HTTP server |
 | `BASHO_PORT` | `6969` | Listen port for the HTTP server |
 | `BASHO_AUTH_TOKEN` | *(unset)* | Operator bearer/login token protecting `/security` reads and mutations; when unset, `/security` reads are open to any peer that can reach `BASHO_HOST` (default `0.0.0.0`) while mutations fall back to direct loopback-only (`127.0.0.1` / `::1`) without proxy headers |
@@ -140,7 +167,7 @@ for a private topic. Use Test Alert to verify delivery.
 
 #### AI Provider & Notification Channels
 
-- **AI provider:** Defaults to `opencode-harness` (`ai-sdk-provider-opencode-sdk` using `@opencode/client` against your local OpenCode 2.x service, default model `opencode-go/deepseek-v4.1-flash`) over its session-less, tool-less `generate.text` route using your local OpenCode Go subscription (no `OPENCODE_API_KEY` required; override with `OPENCODE_SERVER_URL` / `OPENCODE_SERVER_PASSWORD`). Set `BASHO_AI_PROVIDER=openai-compatible` with `OPENCODE_API_KEY` to use the official `openai` SDK against `https://opencode.ai/zen/go/v1` or any OpenAI-compatible endpoint via `OPENCODE_BASE_URL`. Investigation tools are strictly read-only and evidence-bound.
+- **AI provider:** Defaults to `kerf` with the credential-gated ladder OpenCode Go (`deepseek-v4.1-flash`, extensible via `ai.opencodeGoAllow` in `config/security.json`) → OpenAI (`gpt-6-luna`, allowlisting `gpt-6.2-sol`) → Anthropic (`claude-haiku-5-5`, allowlisting `claude-sonnet-5-5`, `claude-opus-5-5`), optional preferred model override via `BASHO_AI_MODEL` (or `ai.model`), and cross-process cooldown persistence via `fileCooldownStore()`. Set `BASHO_AI_PROVIDER=openai-compatible` with `OPENCODE_BASE_URL` and `OPENCODE_API_KEY` to target a custom OpenAI-compatible endpoint (Zen URLs unsupported). Investigation tools are strictly read-only and evidence-bound.
 - **Alert channels (`notifications.channels`):**
   - `in-app` (default): Live dashboard alert banner, dismiss controls, and navigation indicator dot.
   - `desktop`: Local desktop notifications via `notify-send` using a fixed argument runner.
@@ -248,7 +275,8 @@ src/
     security.tsx          — Security tab routes, session login, CSRF-protected controls & proposals
     sse.ts                — SSE endpoints (/sse/system-stats, /sse/security) for live telemetry
   security/
-    ai-analyst.ts         — Bounded read-only AI investigation via local OpenCode harness (default) or OpenAI SDK
+    ai-analyst.ts         — Bounded read-only AI investigation and verdict validation
+    ai-provider.ts        — Kerf routing, model policy, guarded transport, and cooldowns
     auth.ts               — Signed HttpOnly session cookies, CSRF tokens & loopback/remote auth guards
     collector.ts          — 8-criterion posture checks and socket/UFW/Tailscale exposure collector
     config.ts             — Validated config/security.json + environment loader

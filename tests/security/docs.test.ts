@@ -115,6 +115,46 @@ function metadataText(chunk: { type: string; data: Uint8Array }): string | null 
   }
 }
 
+test("README documents Kerf inference, fallback, and provider migration", async () => {
+  const readme = await Bun.file("README.md").text();
+
+  for (const term of [
+    "kerf",
+    "https://opencode.ai/inference/go/{openai,anthropic}/v1",
+    "deepseek-v4.1-flash",
+    "gpt-6-luna",
+    "gpt-6.2-sol",
+    "claude-haiku-5-5",
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "OPENCODE_API_KEY",
+    "~/.local/share/opencode/auth.json",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "BASHO_AI_PROVIDER",
+    "BASHO_AI_MODEL",
+    "OPENCODE_BASE_URL",
+    "fileCooldownStore()",
+    "Extra Usage",
+    "openai-compatible",
+    "opencode-harness",
+    "/zen/go/v1",
+    "ai-provider.ts",
+  ]) {
+    expect(readme).toContain(term);
+  }
+
+  expect(readme).not.toMatch(/BASHO_AI_PROVIDER=opencode-harness/);
+  expect(readme).not.toMatch(/defaults? to `opencode-harness`/i);
+  expect(readme).not.toContain("ai-sdk-provider-opencode-sdk");
+  expect(readme).not.toContain(
+    "| `OPENCODE_BASE_URL` | `https://opencode.ai/zen/go/v1` |",
+  );
+
+  expect(readme).toMatch(/disable.*Extra Usage/i);
+  expect(readme).toMatch(/read-only.*evidence/i);
+});
+
 test("demo screenshot metadata leaks no local paths, secrets, or hostnames", async () => {
   const forbidden = ["/home/", "OPENCODE_API_KEY", "BASHO_AUTH_TOKEN"];
   const machine = hostname();
