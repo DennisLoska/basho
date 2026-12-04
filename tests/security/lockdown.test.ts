@@ -102,9 +102,7 @@ function makeSettings(overrides: Partial<SecuritySettings> = {}): SecuritySettin
     expectedPorts: [22],
     workloads: [],
     ai: {
-      provider: "opencode-harness",
-      baseURL: "https://ai.example.test/v1",
-      model: "fixture-model",
+      provider: "kerf",
       sessionHeader: false,
       confidenceThreshold: 0.85,
       triageCooldownMinutes: 15,

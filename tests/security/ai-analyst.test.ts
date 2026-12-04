@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { memoryCooldownStore } from "kerf";
 import {
   AiAnalyst,
+  AiProviderError,
   EvidenceBroker,
   createAiProviderClient,
 } from "../../src/security/ai-analyst";
@@ -59,7 +61,7 @@ function makeSettings(ai: Partial<SecuritySettings["ai"]> = {}): SecuritySetting
     workloads: [],
     ai: {
       provider: "openai-compatible",
-      baseURL: "https://opencode.example.test/zen/go/v1",
+      baseURL: "https://opencode.example.test/v1",
       model: "deepseek-v4.1-flash",
       sessionHeader: true,
       confidenceThreshold: 0.85,
@@ -300,7 +302,7 @@ describe("createAiProviderClient", () => {
     expect(requests).toHaveLength(1);
 
     const sent = requests[0]!;
-    expect(sent.url.startsWith("https://opencode.example.test/zen/go/v1")).toBe(true);
+    expect(sent.url.startsWith("https://opencode.example.test/v1")).toBe(true);
     expect(sent.url).toContain("/chat/completions");
     expect(sent.headers.get("authorization")).toBe(`Bearer ${API_KEY}`);
     expect(sent.headers.get("user-agent")).toBe("basho-security-analyst/1.0");
@@ -316,7 +318,7 @@ describe("createAiProviderClient", () => {
     const client = createAiProviderClient(
       makeSettings({ sessionHeader: false }),
       { aiKey: API_KEY },
-      fetcher,
+      { fetcher, cooldowns: memoryCooldownStore() },
     );
 
     await client!.complete(turnRequest("scan-7"));
@@ -332,7 +334,7 @@ describe("createAiProviderClient", () => {
         ]),
       ),
     );
-    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, fetcher);
+    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, { fetcher, cooldowns: memoryCooldownStore() });
     const tools = [
       {
         type: "function" as const,
@@ -365,7 +367,7 @@ describe("createAiProviderClient", () => {
         { status: 429, headers: { "retry-after": "60" } },
       ),
     );
-    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, fetcher);
+    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, { fetcher, cooldowns: memoryCooldownStore() });
 
     const error = await captureError(() => client!.complete(turnRequest("scan-1")));
     const surface = describeError(error);
@@ -382,7 +384,7 @@ describe("createAiProviderClient", () => {
         { status: 503 },
       ),
     );
-    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, fetcher);
+    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, { fetcher, cooldowns: memoryCooldownStore() });
 
     const error = await captureError(() => client!.complete(turnRequest("scan-1")));
     const surface = describeError(error);
@@ -398,7 +400,7 @@ describe("createAiProviderClient", () => {
       error.name = "TimeoutError";
       throw error;
     };
-    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, fetcher);
+    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, { fetcher, cooldowns: memoryCooldownStore() });
 
     const error = await captureError(() => client!.complete(turnRequest("scan-1")));
 
@@ -1452,13 +1454,12 @@ describe("AiAnalyst investigation", () => {
 describe("AiAnalyst provider backoff and degradation", () => {
   test("a 429 with Retry-After seconds parks the analyst until the window passes", async () => {
     let now = NOW;
-    const { fetcher, requests } = recordingFetch(() =>
-      jsonResponse(
-        { error: { message: "RAW_PROVIDER_BODY_MARKER slow down" } },
-        { status: 429, headers: { "retry-after": "60" } },
-      ),
-    );
-    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, fetcher)!;
+    const requests: AiTurnRequest[] = [];
+    const client = scriptedClient([() => {
+      throw new AiProviderError("rate_limited", "AI provider rate limited", {
+        kind: "seconds", seconds: 60,
+      });
+    }], requests);
     const analyst = new AiAnalyst({ client, clock: { now: () => now } });
     const broker = makeBroker({ evidence: postureEvidence() });
 
@@ -1485,16 +1486,12 @@ describe("AiAnalyst provider backoff and degradation", () => {
 
   test("a 429 with an HTTP-date Retry-After is honored, capped at 30 minutes", async () => {
     let now = NOW;
-    const { fetcher, requests } = recordingFetch(() =>
-      jsonResponse(
-        { error: { message: "RAW_PROVIDER_BODY_MARKER" } },
-        {
-          status: 429,
-          headers: { "retry-after": new Date(NOW + 2 * MINUTE).toUTCString() },
-        },
-      ),
-    );
-    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, fetcher)!;
+    const requests: AiTurnRequest[] = [];
+    const client = scriptedClient([() => {
+      throw new AiProviderError("rate_limited", "AI provider rate limited", {
+        kind: "date", epochMs: NOW + 2 * MINUTE,
+      });
+    }], requests);
     const analyst = new AiAnalyst({ client, clock: { now: () => now } });
     const broker = makeBroker();
 
@@ -1510,47 +1507,35 @@ describe("AiAnalyst provider backoff and degradation", () => {
     expect(requests.length).toBeGreaterThan(baseline);
 
     // A far-future date must not park the analyst beyond the 30 minute cap.
-    const capped = recordingFetch(() =>
-      jsonResponse(
-        { error: { message: "RAW_PROVIDER_BODY_MARKER" } },
-        {
-          status: 429,
-          headers: { "retry-after": new Date(NOW + 12 * HOUR).toUTCString() },
-        },
-      ),
-    );
-    const cappedClient = createAiProviderClient(
-      makeSettings(),
-      { aiKey: API_KEY },
-      capped.fetcher,
-    )!;
+    const cappedRequests: AiTurnRequest[] = [];
+    const cappedClient = scriptedClient([() => {
+      throw new AiProviderError("rate_limited", "AI provider rate limited", {
+        kind: "date", epochMs: NOW + 12 * HOUR,
+      });
+    }], cappedRequests);
     now = NOW;
     const cappedAnalyst = new AiAnalyst({ client: cappedClient, clock: { now: () => now } });
 
     await cappedAnalyst.investigate("scan-4", broker);
-    const cappedBaseline = capped.requests.length;
+    const cappedBaseline = cappedRequests.length;
 
     now = NOW + 29 * MINUTE;
     await cappedAnalyst.investigate("scan-5", broker);
-    expect(capped.requests.length).toBe(cappedBaseline);
+    expect(cappedRequests.length).toBe(cappedBaseline);
 
     now = NOW + 31 * MINUTE;
     await cappedAnalyst.investigate("scan-6", broker);
-    expect(capped.requests.length).toBeGreaterThan(cappedBaseline);
+    expect(cappedRequests.length).toBeGreaterThan(cappedBaseline);
   });
 
   test("repeated 5xx responses back off exponentially from 30s to 30m and reset after success", async () => {
     let now = NOW;
     let unhealthy = true;
-    const { fetcher, requests } = recordingFetch(() =>
-      unhealthy
-        ? jsonResponse(
-            { error: { message: "RAW_PROVIDER_BODY_MARKER upstream exploded" } },
-            { status: 500 },
-          )
-        : jsonResponse(completionBody(JSON.stringify(healthyFinal()))),
-    );
-    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, fetcher)!;
+    const requests: AiTurnRequest[] = [];
+    const client = scriptedClient([() => {
+      if (unhealthy) throw new AiProviderError("provider_unavailable", "AI provider unavailable");
+      return finalTurn();
+    }], requests);
     const analyst = new AiAnalyst({ client, clock: { now: () => now } });
     const broker = makeBroker();
 
@@ -1722,7 +1707,7 @@ describe("AiAnalyst provider backoff and degradation", () => {
           headers: { location: "https://evil.example.test/steal" },
         }),
     );
-    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, fetcher)!;
+    const client = createAiProviderClient(makeSettings(), { aiKey: API_KEY }, { fetcher, cooldowns: memoryCooldownStore() })!;
 
     const error = await captureError(() => client.complete(turnRequest("scan-redirect")));
     expect(error).toBeInstanceOf(Error);

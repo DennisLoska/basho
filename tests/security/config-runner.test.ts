@@ -96,9 +96,9 @@ test("default settings match the documented security defaults", () => {
   expect(settings.expectedPorts).toEqual([22, 6969]);
   expect(settings.workloads).toEqual([]);
 
-  expect(settings.ai.provider).toBe("opencode-harness");
-  expect(settings.ai.baseURL).toBe("https://opencode.ai/zen/go/v1");
-  expect(settings.ai.model).toBe("opencode-go/deepseek-v4.1-flash");
+  expect(settings.ai.provider).toBe("kerf");
+  expect(settings.ai.baseURL).toBeUndefined();
+  expect(settings.ai.model).toBeUndefined();
   expect(settings.ai.sessionHeader).toBe(true);
   expect(settings.ai.confidenceThreshold).toBe(0.85);
   expect(settings.ai.triageCooldownMinutes).toBe(10);
@@ -145,6 +145,7 @@ test("missing secrets stay undefined and never become settings fields", () => {
 test("runtime overrides and environment have distinct destinations", () => {
   const { settings, secrets } = loadSecurityConfig({
     env: {
+      BASHO_AI_PROVIDER: "openai-compatible",
       OPENCODE_API_KEY: "fixture-secret",
       OPENCODE_BASE_URL: "https://ai.example.test/v1",
     },
@@ -152,6 +153,7 @@ test("runtime overrides and environment have distinct destinations", () => {
   });
 
   expect(settings.scanIntervalMinutes).toBe(30);
+  expect(settings.ai.provider).toBe("openai-compatible");
   expect(settings.ai.baseURL).toBe("https://ai.example.test/v1");
   expect(settings.mode).toBe("approve");
   expect(secrets.aiKey).toBe("fixture-secret");
@@ -213,6 +215,7 @@ test("file content is merged under overrides and environment", () => {
   });
 
   expect(settings.scanIntervalMinutes).toBe(30);
+  expect(settings.ai.provider).toBe("openai-compatible");
   expect(settings.ai.baseURL).toBe("https://env.example.test/v1");
   expect(settings.ai.model).toBe("file-model");
   expect(settings.notifications.cooldownMinutes).toBe(45);
@@ -233,12 +236,17 @@ test("criteria overrides cannot drop unnamed criteria", () => {
 
 test("OPENCODE_BASE_URL overrides the configured AI endpoint", () => {
   const custom = loadSecurityConfig({
-    env: { OPENCODE_BASE_URL: "https://ai.example.test/v1" },
+    env: {
+      BASHO_AI_PROVIDER: "openai-compatible",
+      OPENCODE_BASE_URL: "https://ai.example.test/v1",
+    },
   });
+  expect(custom.settings.ai.provider).toBe("openai-compatible");
   expect(custom.settings.ai.baseURL).toBe("https://ai.example.test/v1");
 
   const fallback = loadSecurityConfig({ env: {} });
-  expect(fallback.settings.ai.baseURL).toBe("https://opencode.ai/zen/go/v1");
+  expect(fallback.settings.ai.provider).toBe("kerf");
+  expect(fallback.settings.ai.baseURL).toBeUndefined();
 });
 
 test("process environment variables parse into typed settings", () => {
@@ -1759,7 +1767,11 @@ test("openai-compatible mode never falls back to OpenCode auth.json and requires
     );
 
     const viaEnv = loadSecurityConfig({
-      env: { BASHO_AI_PROVIDER: "openai-compatible", HOME: dir },
+      env: {
+        BASHO_AI_PROVIDER: "openai-compatible",
+        OPENCODE_BASE_URL: "https://compatible.example.test/v1",
+        HOME: dir,
+      },
       fileConfig: {},
       authFile,
     });
@@ -1780,7 +1792,11 @@ test("openai-compatible mode never falls back to OpenCode auth.json and requires
     expect(viaFile.secrets.aiKey).toBeUndefined();
 
     const viaHomeOnly = loadSecurityConfig({
-      env: { BASHO_AI_PROVIDER: "openai-compatible", HOME: dir },
+      env: {
+        BASHO_AI_PROVIDER: "openai-compatible",
+        OPENCODE_BASE_URL: "https://compatible.example.test/v1",
+        HOME: dir,
+      },
       fileConfig: {},
     });
     expect(viaHomeOnly.settings.ai.provider).toBe("openai-compatible");
@@ -1940,3 +1956,231 @@ test("redacts all inference provider credentials and authorization patterns", ()
   }
   expect(redacted).toContain("[redacted]");
 });
+
+// ---------------------------------------------------------------------------
+// Kerf provider configuration migration (Task 3)
+// ---------------------------------------------------------------------------
+
+test("migrates the former shipped harness configuration to automatic Kerf routing", () => {
+  const { settings } = loadSecurityConfig({
+    env: {},
+    fileConfig: {
+      ai: {
+        provider: "opencode-harness",
+        baseURL: "https://opencode.ai/zen/go/v1",
+        model: "opencode-go/deepseek-v4.1-flash",
+      },
+    },
+  });
+
+  expect(settings.ai.provider).toBe("kerf");
+  expect(settings.ai.baseURL).toBeUndefined();
+  expect(settings.ai.model).toBeUndefined();
+});
+
+test("rejects custom base URLs in explicit Kerf mode", () => {
+  expect(() =>
+    loadSecurityConfig({
+      env: { OPENCODE_BASE_URL: "https://custom.example.test/v1" },
+      fileConfig: { ai: { provider: "kerf" } },
+    }),
+  ).toThrow(/BASHO_AI_PROVIDER=openai-compatible/);
+});
+
+type AiConfigExpectation =
+  | {
+      kind: "resolved";
+      provider: "kerf" | "openai-compatible";
+      baseURL?: string;
+      model?: string;
+      opencodeGoAllow?: string[];
+    }
+  | { kind: "error"; error: RegExp };
+
+const aiConfigMatrix: Array<{
+  name: string;
+  env: Record<string, string | undefined>;
+  fileConfig: { ai?: Record<string, unknown> };
+  expected: AiConfigExpectation;
+}> = [
+  {
+    name: "empty environment and empty file configuration default to automatic Kerf routing",
+    env: {},
+    fileConfig: {},
+    expected: { kind: "resolved", provider: "kerf" },
+  },
+  {
+    name: "an OpenCode Go API key alone keeps automatic Kerf routing",
+    env: { OPENCODE_API_KEY: "go-key" },
+    fileConfig: {},
+    expected: { kind: "resolved", provider: "kerf" },
+  },
+  {
+    name: "a custom environment base URL selects compatible mode",
+    env: { OPENCODE_BASE_URL: "https://custom.example.test/v1" },
+    fileConfig: {},
+    expected: {
+      kind: "resolved",
+      provider: "openai-compatible",
+      baseURL: "https://custom.example.test/v1",
+    },
+  },
+  {
+    name: "a custom file base URL selects compatible mode",
+    env: {},
+    fileConfig: { ai: { baseURL: "https://custom.example.test/v1" } },
+    expected: {
+      kind: "resolved",
+      provider: "openai-compatible",
+      baseURL: "https://custom.example.test/v1",
+    },
+  },
+  {
+    name: "explicit Kerf mode with a custom base URL is rejected with actionable guidance",
+    env: { BASHO_AI_PROVIDER: "kerf" },
+    fileConfig: { ai: { baseURL: "https://custom.example.test/v1" } },
+    expected: {
+      kind: "error",
+      error: /BASHO_AI_PROVIDER=openai-compatible/,
+    },
+  },
+  {
+    name: "explicit compatible mode without a base URL is rejected",
+    env: { BASHO_AI_PROVIDER: "openai-compatible" },
+    fileConfig: { ai: { provider: "kerf" } },
+    expected: { kind: "error", error: /base\s?url/i },
+  },
+  {
+    name: "BASHO_AI_MODEL takes precedence over the file model",
+    env: { BASHO_AI_MODEL: "gpt-6.2-sol" },
+    fileConfig: { ai: { model: "deepseek-v4.1-flash" } },
+    expected: { kind: "resolved", provider: "kerf", model: "gpt-6.2-sol" },
+  },
+  {
+    name: "file model identifiers are trimmed",
+    env: {},
+    fileConfig: { ai: { model: " claude-opus-5-5 " } },
+    expected: { kind: "resolved", provider: "kerf", model: "claude-opus-5-5" },
+  },
+  {
+    name: "a legacy harness provider without a URL migrates to Kerf",
+    env: {},
+    fileConfig: { ai: { provider: "opencode-harness" } },
+    expected: { kind: "resolved", provider: "kerf" },
+  },
+  {
+    name: "migration strips the former default harness model",
+    env: {},
+    fileConfig: {
+      ai: {
+        provider: "opencode-harness",
+        model: "opencode-go/deepseek-v4.1-flash",
+      },
+    },
+    expected: { kind: "resolved", provider: "kerf" },
+  },
+  {
+    name: "migration preserves an explicitly configured non-default model",
+    env: {},
+    fileConfig: { ai: { provider: "opencode-harness", model: "gpt-6.2-sol" } },
+    expected: { kind: "resolved", provider: "kerf", model: "gpt-6.2-sol" },
+  },
+  {
+    name: "legacy harness configuration with a custom base URL is rejected",
+    env: {},
+    fileConfig: {
+      ai: {
+        provider: "opencode-harness",
+        baseURL: "https://custom.example.test/v1",
+      },
+    },
+    expected: { kind: "error", error: /opencode-harness/i },
+  },
+  {
+    name: "a configured OPENCODE_SERVER_URL is rejected as a removed setting",
+    env: { OPENCODE_SERVER_URL: "http://127.0.0.1:49374" },
+    fileConfig: {},
+    expected: { kind: "error", error: /OPENCODE_SERVER_URL/ },
+  },
+  {
+    name: "a configured OPENCODE_SERVER_PASSWORD is rejected as a removed setting",
+    env: { OPENCODE_SERVER_PASSWORD: "fixture" },
+    fileConfig: {},
+    expected: { kind: "error", error: /OPENCODE_SERVER_PASSWORD/ },
+  },
+  {
+    name: "a configured file server URL is rejected as a removed setting",
+    env: {},
+    fileConfig: { ai: { serverUrl: "http://127.0.0.1:49374" } },
+    expected: { kind: "error", error: /server\s?url/i },
+  },
+  {
+    name: "the removed opencode-harness provider is rejected in the environment",
+    env: { BASHO_AI_PROVIDER: "opencode-harness" },
+    fileConfig: {},
+    expected: { kind: "error", error: /opencode-harness/i },
+  },
+  {
+    name: "unknown providers are rejected",
+    env: { BASHO_AI_PROVIDER: "unknown" },
+    fileConfig: {},
+    expected: { kind: "error", error: /BASHO_AI_PROVIDER/ },
+  },
+  {
+    name: "OpenCode Zen endpoints are rejected",
+    env: {},
+    fileConfig: { ai: { baseURL: "https://opencode.ai/zen/v1" } },
+    expected: { kind: "error", error: /zen/i },
+  },
+  {
+    name: "OpenCode Zen endpoints are rejected case-insensitively",
+    env: {},
+    fileConfig: { ai: { baseURL: "https://example.test/ZEN/GO/V1/" } },
+    expected: { kind: "error", error: /zen/i },
+  },
+  {
+    name: "the OpenCode Go allowlist is trimmed and deduplicated",
+    env: {},
+    fileConfig: {
+      ai: { opencodeGoAllow: [" extra-model ", "extra-model"] },
+    },
+    expected: {
+      kind: "resolved",
+      provider: "kerf",
+      opencodeGoAllow: ["extra-model"],
+    },
+  },
+  {
+    name: "non-string allowlist entries are rejected",
+    env: {},
+    fileConfig: { ai: { opencodeGoAllow: [123] } },
+    expected: { kind: "error", error: /opencodeGoAllow/ },
+  },
+  {
+    name: "whitespace-only allowlist entries are rejected",
+    env: {},
+    fileConfig: { ai: { opencodeGoAllow: [" "] } },
+    expected: { kind: "error", error: /opencodeGoAllow/ },
+  },
+  {
+    name: "an explicit null allowlist is rejected",
+    env: {},
+    fileConfig: { ai: { opencodeGoAllow: null } },
+    expected: { kind: "error", error: /opencodeGoAllow/ },
+  },
+];
+
+for (const { name, env, fileConfig, expected } of aiConfigMatrix) {
+  test(`AI configuration matrix: ${name}`, () => {
+    if (expected.kind === "error") {
+      expect(() => loadSecurityConfig({ env, fileConfig })).toThrow(expected.error);
+      return;
+    }
+
+    const { settings } = loadSecurityConfig({ env, fileConfig });
+    expect(settings.ai.provider).toBe(expected.provider);
+    expect(settings.ai.baseURL).toBe(expected.baseURL);
+    expect(settings.ai.model).toBe(expected.model);
+    expect(settings.ai.opencodeGoAllow).toEqual(expected.opencodeGoAllow);
+  });
+}
