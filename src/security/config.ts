@@ -558,7 +558,9 @@ export function loadSecurityConfig(
     throw new Error("A custom AI base URL requires BASHO_AI_PROVIDER=openai-compatible");
   }
   if (provider === "openai-compatible" && baseURL === undefined) {
-    throw new Error("BASHO_AI_PROVIDER=openai-compatible requires an AI base URL");
+    throw new Error(
+      "BASHO_AI_PROVIDER=openai-compatible requires an explicit OPENCODE_BASE_URL (or ai.baseURL); unset BASHO_AI_PROVIDER to use kerf with OpenCode Go",
+    );
   }
 
   const fileModel =
@@ -568,7 +570,7 @@ export function loadSecurityConfig(
   const validatedFileModel =
     fileModel !== undefined ? validateModel(fileModel, "ai.model") : undefined;
   const model =
-    env.BASHO_AI_MODEL !== undefined
+    env.BASHO_AI_MODEL !== undefined && env.BASHO_AI_MODEL !== ""
       ? validateModel(env.BASHO_AI_MODEL, "BASHO_AI_MODEL")
       : validatedFileModel;
   const opencodeGoAllow =

@@ -2057,6 +2057,24 @@ const aiConfigMatrix: Array<{
     expected: { kind: "resolved", provider: "kerf", model: "gpt-6.2-sol" },
   },
   {
+    name: "empty BASHO_AI_MODEL is treated as unset when file omits model",
+    env: { BASHO_AI_MODEL: "" },
+    fileConfig: {},
+    expected: { kind: "resolved", provider: "kerf" },
+  },
+  {
+    name: "empty BASHO_AI_MODEL falls back to fileConfig.ai.model",
+    env: { BASHO_AI_MODEL: "" },
+    fileConfig: { ai: { model: "deepseek-v4.1-flash" } },
+    expected: { kind: "resolved", provider: "kerf", model: "deepseek-v4.1-flash" },
+  },
+  {
+    name: "whitespace-only BASHO_AI_MODEL is still rejected",
+    env: { BASHO_AI_MODEL: "   " },
+    fileConfig: {},
+    expected: { kind: "error", error: /Invalid BASHO_AI_MODEL/ },
+  },
+  {
     name: "file model identifiers are trimmed",
     env: {},
     fileConfig: { ai: { model: " claude-opus-5-5 " } },
@@ -2184,3 +2202,12 @@ for (const { name, env, fileConfig, expected } of aiConfigMatrix) {
     expect(settings.ai.opencodeGoAllow).toEqual(expected.opencodeGoAllow);
   });
 }
+
+test("explicit openai-compatible mode without baseURL guides setting explicit base URL or unsetting BASHO_AI_PROVIDER to use kerf", () => {
+  expect(() =>
+    loadSecurityConfig({
+      env: { BASHO_AI_PROVIDER: "openai-compatible" },
+      fileConfig: {},
+    }),
+  ).toThrow(/OPENCODE_BASE_URL.*ai\.baseURL.*unset BASHO_AI_PROVIDER.*kerf/i);
+});
