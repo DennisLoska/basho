@@ -130,6 +130,20 @@ function createSafeFetcher(
     }
     if (response.redirected) allowedUrl(response.url, expectedOrigin);
 
+    if (response.status >= 200 && response.status < 300) {
+      const raw = await response.text();
+      try {
+        validateJsonObject(JSON.parse(raw));
+      } catch {
+        throw new KerfError("invalid_output");
+      }
+      // Preserve the response for Kerf's own envelope and verdict validation.
+      return new Response(raw, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+    }
     return response;
   };
   return safeFetch as typeof globalThis.fetch;
@@ -253,6 +267,7 @@ async function normalizeError(
   cooldowns: CooldownStore,
   secrets: SecuritySecrets,
   deadlineAt: number,
+  providers: readonly ProviderConfig[],
 ): Promise<AiProviderError> {
   if (signal.aborted) {
     return new AiProviderError("timeout", "AI provider request timed out");
@@ -275,18 +290,20 @@ async function normalizeError(
       hint = { kind: "seconds", seconds: ms / 1_000 };
     }
   } else if (exhausted) {
-    const involved = new Set(exhausted.attempts.map((attempt) => attempt.route.provider));
+    const scopeKey = (route: { provider: string; model: string }): string =>
+      providers.find((provider) => provider.id === route.provider)?.quotaScope?.(route) ?? route.provider;
+    const involved = new Set(exhausted.attempts.map((attempt) => scopeKey(attempt.route)));
     const skipped = new Set(exhausted.attempts.flatMap((attempt) =>
       attempt.outcome === "skipped" && attempt.reason === "cooldown"
-        ? [attempt.route.provider] : [],
+        ? [scopeKey(attempt.route)] : [],
     ));
     try {
       const entries = await listCooldownsBounded(cooldowns, signal, deadlineAt);
       const now = Date.now();
       const active = entries.filter((entry) =>
-        involved.has(entry.provider) && Number.isFinite(entry.until) && entry.until > now,
+        involved.has(entry.key) && Number.isFinite(entry.until) && entry.until > now,
       );
-      rateLimited ||= active.some((entry) => skipped.has(entry.provider) && entry.reason === "rate_limited");
+      rateLimited ||= active.some((entry) => skipped.has(entry.key) && entry.reason === "rate_limited");
       if (active.length) {
         hint = { kind: "date", epochMs: Math.min(...active.map((entry) => entry.until)) };
       }
@@ -322,13 +339,14 @@ export function createAiProviderClient(
     if (!apiKey) return undefined;
     const baseURL = settings.ai.baseURL;
     if (!baseURL) throw new AiProviderError("provider_unavailable", "AI provider requires a base URL");
-    const origin = allowedUrl(baseURL).origin;
+    const parsedUrl = allowedUrl(baseURL);
     const model = settings.ai.model ?? DEFAULT_GO_MODEL;
     const defaultModel = model.startsWith("opencode-go/") && model.length > "opencode-go/".length
       ? model.slice("opencode-go/".length) : model;
     providers.push(openaiCompatible({
       id: "openai-compatible", baseURL, apiKey, defaultModel, headers,
-      fetch: createSafeFetcher(origin, config.fetcher, session),
+      quotaScope: () => `openai-compatible:${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}`,
+      fetch: createSafeFetcher(parsedUrl.origin, config.fetcher, session),
     }));
   } else {
     if (secrets.aiKey?.trim()) {
@@ -405,11 +423,11 @@ export function createAiProviderClient(
           }
           return { content: JSON.stringify(result.value), calls: [] };
         } catch (error) {
-          if (!request.signal.aborted && request.tools.length === 0 &&
+          if (!request.signal.aborted &&
               error instanceof KerfError && error.code === "invalid_output") {
             return { content: "", calls: [] };
           }
-          throw await normalizeError(error, request.signal, cooldowns, secrets, deadlineAt);
+          throw await normalizeError(error, request.signal, cooldowns, secrets, deadlineAt, providers);
         }
       };
       return session ? session.run(request.scanId, executeTurn) : executeTurn();

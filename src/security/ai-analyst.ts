@@ -31,6 +31,8 @@ const INVESTIGATION_DEADLINE_MS = 45_000;
 export const MAX_TOOL_ROUNDS = 3;
 const MAX_TOOL_CALLS = 6;
 const MAX_INPUT_TOKENS = 12_000;
+// Kerf appends a JSON-schema instruction to tool-free completion messages.
+const STRUCTURED_PROMPT_RESERVE_TOKENS = 40;
 const MAX_TOOL_RESULT_BYTES = 4 * 1024;
 const MAX_INITIAL_EVIDENCE_BYTES = 20 * 1024;
 
@@ -1016,7 +1018,8 @@ function estimateInputTokens(
 function trimMessagesForBudget(
   messages: ChatCompletionMessageParam[],
 ): ChatCompletionMessageParam[] {
-  if (estimateInputTokens(messages, []) <= MAX_INPUT_TOKENS) {
+  const finalInputBudget = MAX_INPUT_TOKENS - STRUCTURED_PROMPT_RESERVE_TOKENS;
+  if (estimateInputTokens(messages, []) <= finalInputBudget) {
     return messages;
   }
 
@@ -1025,7 +1028,7 @@ function trimMessagesForBudget(
     const msg = trimmed[i];
     if (msg && msg.role === "tool") {
       trimmed[i] = { ...msg, content: '{"truncated":true}' };
-      if (estimateInputTokens(trimmed, []) <= MAX_INPUT_TOKENS) {
+      if (estimateInputTokens(trimmed, []) <= finalInputBudget) {
         return trimmed;
       }
     }
@@ -1036,11 +1039,15 @@ function trimMessagesForBudget(
   if (userIndex !== -1) {
     const target = trimmed[userIndex];
     if (target && typeof target.content === "string") {
-      const maxUserBytes = Math.max(512, MAX_INPUT_TOKENS * 2);
-      trimmed[userIndex] = {
-        ...target,
-        content: truncateUtf8(target.content, maxUserBytes),
-      };
+      const content = target.content;
+      let maxUserBytes = Math.min(Buffer.byteLength(content, "utf8"), finalInputBudget * 2);
+      // JSON serialization may expand escaped telemetry beyond its raw byte size.
+      do {
+        trimmed[userIndex] = { ...target, content: truncateUtf8(content, maxUserBytes) };
+        if (estimateInputTokens(trimmed, []) <= finalInputBudget) break;
+        maxUserBytes = Math.floor(maxUserBytes * 0.75);
+      } while (maxUserBytes > 0);
+      if (maxUserBytes === 0) trimmed[userIndex] = { ...target, content: "" };
     }
   }
   return trimmed;
