@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   aiProviderKinds,
   alertChannels,
@@ -23,6 +24,10 @@ const DEFAULT_CONFIG_PATH = resolve(import.meta.dir, "../../config/security.json
 
 const CRITERION_SET = new Set<string>(criterionIds);
 const MODE_SET = new Set<string>(lockdownModes);
+const LEGACY_ZEN_PATH = /\/zen\/(?:go\/)?v1(?:\/|$)/i;
+const REMOVED_PROVIDER_MESSAGE =
+  "opencode-harness was removed; use kerf with OPENCODE_API_KEY or ~/.local/share/opencode/auth.json";
+
 const AI_PROVIDER_SET = new Set<string>(aiProviderKinds);
 const CHANNEL_SET = new Set<string>(alertChannels);
 const OVERRIDE_KEYS = new Set(["mode", "scanIntervalMinutes", "criteria"]);
@@ -32,6 +37,7 @@ export interface LoadSecurityConfigInput {
   overrides?: RuntimeOverrides;
   fileConfig?: unknown;
   configPath?: string;
+  authFile?: string;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -58,6 +64,30 @@ function validateAiProvider(value: unknown, label: string): AiProviderKind {
     );
   }
   return value as AiProviderKind;
+}
+
+function validateAiBaseURL(value: unknown, label: string): string {
+  const url = validateUrl(value, label);
+  if (LEGACY_ZEN_PATH.test(new URL(url).pathname)) {
+    throw new Error(
+      "OpenCode Zen endpoints are unsupported; Kerf uses OpenCode Go at https://opencode.ai/inference/go/{openai,anthropic}/v1",
+    );
+  }
+  return url;
+}
+
+function validateModel(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`Invalid ${label}: expected non-empty string`);
+  }
+  return value.trim();
+}
+
+function validateOpencodeGoAllow(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error("Invalid ai.opencodeGoAllow: expected array of non-empty strings");
+  }
+  return [...new Set(value.map((model) => validateModel(model, "ai.opencodeGoAllow")))];
 }
 
 function validateIntRange(value: unknown, min: number, max: number, label: string): number {
@@ -331,15 +361,36 @@ function parseProcessSettings(env: Record<string, string | undefined>): ProcessS
   return { host, port, securityDbPath, demo };
 }
 
-function extractSecrets(env: Record<string, string | undefined>): SecuritySecrets {
+function nonEmptyCredential(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return value.trim() || undefined;
+}
+
+function readOpencodeGoKey(authFile: string | undefined): string | undefined {
+  if (!authFile) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(authFile, "utf8"));
+    if (!isPlainObject(parsed)) return undefined;
+    const entry = parsed["opencode-go"];
+    if (!isPlainObject(entry)) return undefined;
+    return nonEmptyCredential(entry.key);
+  } catch {
+    return undefined;
+  }
+}
+
+function extractSecrets(
+  env: Record<string, string | undefined>,
+  authFile: string | undefined,
+): SecuritySecrets {
   const readSecret = (key: string): string | undefined => {
     const val = env[key];
     return val !== undefined && val !== "" ? val : undefined;
   };
-  const opencodeServerPassword = readSecret("OPENCODE_SERVER_PASSWORD");
   return {
-    aiKey: readSecret("OPENCODE_API_KEY"),
-    ...(opencodeServerPassword !== undefined ? { opencodeServerPassword } : {}),
+    aiKey: nonEmptyCredential(env.OPENCODE_API_KEY) ?? readOpencodeGoKey(authFile),
+    openaiApiKey: nonEmptyCredential(env.OPENAI_API_KEY),
+    anthropicApiKey: nonEmptyCredential(env.ANTHROPIC_API_KEY),
     authToken: readSecret("BASHO_AUTH_TOKEN"),
     ntfyToken: readSecret("BASHO_NTFY_TOKEN"),
     discordWebhook: readSecret("BASHO_DISCORD_WEBHOOK"),
@@ -355,7 +406,8 @@ export function redactSecrets(text: string, secrets: SecuritySecrets): string {
   const secretValues = new Set<string>();
   const rawSecrets = [
     secrets.aiKey,
-    secrets.opencodeServerPassword,
+    secrets.openaiApiKey,
+    secrets.anthropicApiKey,
     secrets.authToken,
     secrets.ntfyToken,
     secrets.discordWebhook,
@@ -375,18 +427,6 @@ export function redactSecrets(text: string, secrets: SecuritySecrets): string {
     }
   }
 
-  if (
-    typeof secrets.opencodeServerPassword === "string" &&
-    secrets.opencodeServerPassword.length > 0
-  ) {
-    const basicBlob = Buffer.from(
-      `opencode:${secrets.opencodeServerPassword}`,
-      "utf8",
-    ).toString("base64");
-    secretValues.add(`Basic ${basicBlob}`);
-    secretValues.add(basicBlob);
-  }
-
   const orderedSecrets = [...secretValues].sort((a, b) => b.length - a.length);
   for (const secret of orderedSecrets) {
     result = result.split(secret).join("[redacted]");
@@ -394,6 +434,10 @@ export function redactSecrets(text: string, secrets: SecuritySecrets): string {
 
   result = result.replace(/\bBasic\s+[A-Za-z0-9+/=]+/gi, "[redacted]");
   result = result.replace(/\bBearer\s+[^\s"',;]+/gi, "[redacted]");
+  result = result.replace(
+    /\bx-api-key["']?\s*[:=]\s*["']?[^\s"',;]+/gi,
+    "x-api-key: [redacted]",
+  );
 
   return result;
 }
@@ -471,40 +515,70 @@ export function loadSecurityConfig(
   const expectedPorts = validateExpectedPorts(withDefault(file.expectedPorts, [22, 6969]));
   const workloads = validateWorkloads(withDefault(file.workloads, []));
 
-  const fileProvider =
-    fileAi.provider !== undefined
+  if (env.OPENCODE_SERVER_URL !== undefined && env.OPENCODE_SERVER_URL !== "") {
+    throw new Error(`OPENCODE_SERVER_URL: ${REMOVED_PROVIDER_MESSAGE}`);
+  }
+  if (env.OPENCODE_SERVER_PASSWORD !== undefined && env.OPENCODE_SERVER_PASSWORD !== "") {
+    throw new Error(`OPENCODE_SERVER_PASSWORD: ${REMOVED_PROVIDER_MESSAGE}`);
+  }
+  if (fileAi.serverUrl !== undefined) {
+    throw new Error(`ai.serverUrl: ${REMOVED_PROVIDER_MESSAGE}`);
+  }
+
+  const envProvider = env.BASHO_AI_PROVIDER?.trim();
+  if (envProvider === "opencode-harness") {
+    throw new Error(REMOVED_PROVIDER_MESSAGE);
+  }
+
+  const legacy = fileAi.provider === "opencode-harness";
+  if (legacy && fileAi.baseURL !== undefined && fileAi.baseURL !== "https://opencode.ai/zen/go/v1") {
+    throw new Error(REMOVED_PROVIDER_MESSAGE);
+  }
+  const fileProvider = legacy
+    ? "kerf"
+    : fileAi.provider !== undefined
       ? validateAiProvider(fileAi.provider, "ai.provider")
       : undefined;
-  const envProvider = env.BASHO_AI_PROVIDER;
-  const hasApiKey =
-    typeof env.OPENCODE_API_KEY === "string" && env.OPENCODE_API_KEY.trim() !== "";
-  const provider: AiProviderKind =
-    envProvider !== undefined && envProvider !== ""
-      ? validateAiProvider(envProvider.trim(), "BASHO_AI_PROVIDER")
-      : (fileProvider ?? (hasApiKey ? "openai-compatible" : "opencode-harness"));
-
-  const fileServerUrl =
-    fileAi.serverUrl !== undefined
-      ? validateUrl(fileAi.serverUrl, "ai.serverUrl")
-      : undefined;
-  const envServerUrl = env.OPENCODE_SERVER_URL;
-  const serverUrl =
-    envServerUrl !== undefined && envServerUrl !== ""
-      ? validateUrl(envServerUrl, "OPENCODE_SERVER_URL")
-      : fileServerUrl;
-
   const fileBaseURL =
-    fileAi.baseURL !== undefined ? validateUrl(fileAi.baseURL, "ai.baseURL") : undefined;
+    !legacy && fileAi.baseURL !== undefined
+      ? validateAiBaseURL(fileAi.baseURL, "ai.baseURL")
+      : undefined;
   const envBaseURL = env.OPENCODE_BASE_URL;
   const baseURL =
     envBaseURL !== undefined && envBaseURL !== ""
-      ? validateUrl(envBaseURL, "ai.baseURL")
-      : (fileBaseURL ?? "https://opencode.ai/zen/go/v1");
+      ? validateAiBaseURL(envBaseURL, "OPENCODE_BASE_URL")
+      : fileBaseURL;
 
-  const model = withDefault(fileAi.model, "opencode-go/deepseek-v4.1-flash");
-  if (typeof model !== "string" || model.trim() === "") {
-    throw new Error("Invalid ai.model: expected non-empty string");
+  const hasEnvProvider = env.BASHO_AI_PROVIDER !== undefined && env.BASHO_AI_PROVIDER !== "";
+  const provider: AiProviderKind = hasEnvProvider
+    ? validateAiProvider(envProvider, "BASHO_AI_PROVIDER")
+    : fileProvider ?? (baseURL !== undefined ? "openai-compatible" : "kerf");
+
+  if (provider === "kerf" && baseURL !== undefined) {
+    throw new Error("A custom AI base URL requires BASHO_AI_PROVIDER=openai-compatible");
   }
+  if (provider === "openai-compatible" && baseURL === undefined) {
+    throw new Error(
+      hasEnvProvider
+        ? "BASHO_AI_PROVIDER=openai-compatible requires an explicit OPENCODE_BASE_URL (or ai.baseURL); unset BASHO_AI_PROVIDER to use kerf with OpenCode Go"
+        : 'ai.provider="openai-compatible" requires an explicit ai.baseURL (or OPENCODE_BASE_URL); set ai.provider to "kerf" (or remove it) to use kerf with OpenCode Go',
+    );
+  }
+
+  const fileModel =
+    legacy && fileAi.model === "opencode-go/deepseek-v4.1-flash"
+      ? undefined
+      : fileAi.model;
+  const validatedFileModel =
+    fileModel !== undefined ? validateModel(fileModel, "ai.model") : undefined;
+  const model =
+    env.BASHO_AI_MODEL !== undefined && env.BASHO_AI_MODEL !== ""
+      ? validateModel(env.BASHO_AI_MODEL, "BASHO_AI_MODEL")
+      : validatedFileModel;
+  const opencodeGoAllow =
+    fileAi.opencodeGoAllow !== undefined
+      ? validateOpencodeGoAllow(fileAi.opencodeGoAllow)
+      : undefined;
 
   const sessionHeader = withDefault(fileAi.sessionHeader, true);
   if (typeof sessionHeader !== "boolean") {
@@ -554,8 +628,18 @@ export function loadSecurityConfig(
     throw new Error("Invalid lockdown.helperEnabled: expected boolean");
   }
 
+  let authFile: string | undefined;
+  if (provider !== "openai-compatible") {
+    const home =
+      nonEmptyCredential(env.HOME) ??
+      (input.env === undefined ? homedir() : undefined);
+    authFile =
+      input.authFile ??
+      (home ? join(home, ".local", "share", "opencode", "auth.json") : undefined);
+  }
+
   const processSettings = parseProcessSettings(env);
-  const secrets = extractSecrets(env);
+  const secrets = extractSecrets(env, authFile);
 
   const settings: SecuritySettings = {
     mode,
@@ -565,9 +649,9 @@ export function loadSecurityConfig(
     workloads,
     ai: {
       provider,
-      ...(serverUrl !== undefined ? { serverUrl } : {}),
-      baseURL,
-      model: model.trim(),
+      ...(baseURL !== undefined ? { baseURL } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(opencodeGoAllow !== undefined ? { opencodeGoAllow } : {}),
       sessionHeader,
       confidenceThreshold,
       triageCooldownMinutes,

@@ -5,9 +5,7 @@
   "expectedPorts": [22, 6969],
   "workloads": [],
   "ai": {
-    "provider": "opencode-harness",
-    "baseURL": "https://opencode.ai/zen/go/v1",
-    "model": "opencode-go/deepseek-v4.1-flash",
+    "provider": "kerf",
     "sessionHeader": true,
     "confidenceThreshold": 0.85,
     "triageCooldownMinutes": 10

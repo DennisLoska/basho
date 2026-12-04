@@ -105,8 +105,8 @@ The bounded AI investigation orchestrator that runs read-only evidence-tool turn
 _Avoid_: Autonomous agent, AI engine, chatbot
 
 **AiProviderClient**:
-The transport boundary that sends bounded investigation turns either to the local OpenCode 2.x harness (`opencode-harness`, default, session-less and tool-less via `generate.text`) or to a configured OpenAI-compatible endpoint (`openai-compatible`) under strict timeout, origin, redirect, and header controls, mapping provider failures without leaking secrets or raw upstream bodies.
-_Avoid_: Raw HTTP client, OpenAI SDK wrapper, LLM fetcher
+The non-streaming inference seam used by `AiAnalyst`. Its `kerf`-backed adapter (`src/security/ai-provider.ts`) translates bounded investigation turns into provider requests, enforces per-origin SSRF and redirect policy, delegates OpenCode Go (`opencode-go`) → OpenAI → Anthropic routing and cross-process cooldowns (`fileCooldownStore()`) to `kerf`, and maps provider failures without leaking secrets or raw upstream bodies.
+_Avoid_: Raw HTTP client, OpenAI SDK wrapper, LLM fetcher, OpenCode harness
 
 **EvidenceBroker**:
 The per-scan trust-boundary adapter that exposes closed-schema read-only `EvidenceTool` definitions, validates arguments locally, strips sensitive host fields, caps tool payloads, and tracks issued `Evidence` IDs eligible for citation.

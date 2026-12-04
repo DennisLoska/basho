@@ -16,7 +16,7 @@ export type Severity = "info" | "warning" | "critical" | "breach";
 export const lockdownModes = ["monitor", "approve", "auto-lockdown"] as const;
 export type LockdownMode = (typeof lockdownModes)[number];
 
-export const aiProviderKinds = ["opencode-harness", "openai-compatible"] as const;
+export const aiProviderKinds = ["kerf", "openai-compatible"] as const;
 export type AiProviderKind = (typeof aiProviderKinds)[number];
 
 export const alertChannels = [
@@ -255,9 +255,9 @@ export interface SecuritySettings {
   workloads: EnrolledWorkload[];
   ai: {
     provider: AiProviderKind;
-    serverUrl?: string;
-    baseURL: string;
-    model: string;
+    model?: string;
+    baseURL?: string;
+    opencodeGoAllow?: string[];
     sessionHeader: boolean;
     confidenceThreshold: number;
     triageCooldownMinutes: number;
@@ -278,7 +278,8 @@ export interface SecuritySettings {
 
 export interface SecuritySecrets {
   aiKey?: string;
-  opencodeServerPassword?: string;
+  openaiApiKey?: string;
+  anthropicApiKey?: string;
   authToken?: string;
   ntfyToken?: string;
   discordWebhook?: string;
