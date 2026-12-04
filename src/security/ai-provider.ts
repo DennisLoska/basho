@@ -250,10 +250,9 @@ function validateResponseEnvelope(body: Record<string, unknown>, pathname: strin
     }
     if (tool_calls !== undefined && tool_calls !== null &&
         !(Array.isArray(tool_calls) && tool_calls.every((call) =>
-          isPlainObject(call) && (call.type !== "function" || (
-            typeof call.id === "string" && isPlainObject(call.function) &&
-            typeof call.function.name === "string" && typeof call.function.arguments === "string"
-          )),
+          isPlainObject(call) && call.type === "function" &&
+          typeof call.id === "string" && isPlainObject(call.function) &&
+          typeof call.function.name === "string" && typeof call.function.arguments === "string",
         ))) {
       throw new KerfError("invalid_output");
     }

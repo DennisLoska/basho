@@ -1070,6 +1070,16 @@ for (const envelope of malformedEnvelopes) {
 for (const [name, malformed] of [
   ["nested envelope", '{"choices":[{}]}'],
   ["invalid JSON", "not JSON"],
+  [
+    "tool_calls missing type discriminator",
+    JSON.stringify({
+      choices: [{
+        index: 0,
+        message: { role: "assistant", content: null, tool_calls: [{}] },
+        finish_reason: "tool_calls",
+      }],
+    }),
+  ],
 ] as const) {
   test(`AiAnalyst stops after a malformed tool-turn ${name} even if the next response would be healthy`, async () => {
     const cooldowns = memoryCooldownStore();
