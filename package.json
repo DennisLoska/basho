@@ -19,7 +19,7 @@
     "@tailwindcss/cli": "^4.2.2",
     "daisyui": "^5.0.0",
     "hono": "^4.12.9",
-    "kerf": "https://github.com/DennisLoska/kerf/releases/download/v0.1.0/kerf-0.1.0.tgz",
+    "kerf": "https://github.com/DennisLoska/kerf/releases/download/v0.1.1/kerf-0.1.1.tgz",
     "openai": "^7.62.0",
     "systeminformation": "^5.31.7",
     "tailwindcss": "^4.2.2"
