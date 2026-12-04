@@ -1995,7 +1995,7 @@ type AiConfigExpectation =
       model?: string;
       opencodeGoAllow?: string[];
     }
-  | { kind: "error"; error: RegExp };
+  | { kind: "error"; error: RegExp; notError?: RegExp };
 
 const aiConfigMatrix: Array<{
   name: string;
@@ -2049,6 +2049,16 @@ const aiConfigMatrix: Array<{
     env: { BASHO_AI_PROVIDER: "openai-compatible" },
     fileConfig: { ai: { provider: "kerf" } },
     expected: { kind: "error", error: /base\s?url/i },
+  },
+  {
+    name: "explicit file compatible mode without a base URL guides ai.baseURL or changing ai.provider to kerf",
+    env: {},
+    fileConfig: { ai: { provider: "openai-compatible" } },
+    expected: {
+      kind: "error",
+      error: /ai\.provider="openai-compatible".*ai\.baseURL.*OPENCODE_BASE_URL.*ai\.provider.*"kerf"/i,
+      notError: /BASHO_AI_PROVIDER/i,
+    },
   },
   {
     name: "BASHO_AI_MODEL takes precedence over the file model",
@@ -2191,7 +2201,18 @@ const aiConfigMatrix: Array<{
 for (const { name, env, fileConfig, expected } of aiConfigMatrix) {
   test(`AI configuration matrix: ${name}`, () => {
     if (expected.kind === "error") {
-      expect(() => loadSecurityConfig({ env, fileConfig })).toThrow(expected.error);
+      let caught: unknown;
+      try {
+        loadSecurityConfig({ env, fileConfig });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const message = (caught as Error).message;
+      expect(message).toMatch(expected.error);
+      if (expected.notError) {
+        expect(message).not.toMatch(expected.notError);
+      }
       return;
     }
 

@@ -549,17 +549,19 @@ export function loadSecurityConfig(
       ? validateAiBaseURL(envBaseURL, "OPENCODE_BASE_URL")
       : fileBaseURL;
 
-  const provider: AiProviderKind =
-    env.BASHO_AI_PROVIDER !== undefined && env.BASHO_AI_PROVIDER !== ""
-      ? validateAiProvider(envProvider, "BASHO_AI_PROVIDER")
-      : fileProvider ?? (baseURL !== undefined ? "openai-compatible" : "kerf");
+  const hasEnvProvider = env.BASHO_AI_PROVIDER !== undefined && env.BASHO_AI_PROVIDER !== "";
+  const provider: AiProviderKind = hasEnvProvider
+    ? validateAiProvider(envProvider, "BASHO_AI_PROVIDER")
+    : fileProvider ?? (baseURL !== undefined ? "openai-compatible" : "kerf");
 
   if (provider === "kerf" && baseURL !== undefined) {
     throw new Error("A custom AI base URL requires BASHO_AI_PROVIDER=openai-compatible");
   }
   if (provider === "openai-compatible" && baseURL === undefined) {
     throw new Error(
-      "BASHO_AI_PROVIDER=openai-compatible requires an explicit OPENCODE_BASE_URL (or ai.baseURL); unset BASHO_AI_PROVIDER to use kerf with OpenCode Go",
+      hasEnvProvider
+        ? "BASHO_AI_PROVIDER=openai-compatible requires an explicit OPENCODE_BASE_URL (or ai.baseURL); unset BASHO_AI_PROVIDER to use kerf with OpenCode Go"
+        : 'ai.provider="openai-compatible" requires an explicit ai.baseURL (or OPENCODE_BASE_URL); set ai.provider to "kerf" (or remove it) to use kerf with OpenCode Go',
     );
   }
 
