@@ -981,6 +981,82 @@ test("preserves fallback after an explicit OpenAI preference receives 429", asyn
   ]);
 });
 
+test("injects no reasoning effort for OpenAI fallback tool turns only", async () => {
+  const { fetcher, requests } = recordingFetch(({ url, body }) => {
+    if (hostOf(url) === "opencode.ai") {
+      return Response.json(
+        { error: { message: "fixture rate limit" } },
+        { status: 429, headers: { "retry-after": "60" } },
+      );
+    }
+    if (body.tools !== undefined && body.model === "gpt-6-luna" &&
+        body.reasoning_effort !== "none") {
+      return Response.json({ error: { message: "reasoning_effort must be none with tools" } }, { status: 400 });
+    }
+    return openaiToolResponse([POSTURE_CALL]);
+  });
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  const result = await client.complete({ ...request(), tools: broker().getToolDefinitions() });
+
+  expect(result.calls).toEqual([POSTURE_CALL]);
+  expect(requests).toHaveLength(2);
+  expect(hostOf(requests[0]!.url)).toBe("opencode.ai");
+  expect(requests[0]!.body.reasoning_effort).toBeUndefined();
+  expect(hostOf(requests[1]!.url)).toBe("api.openai.com");
+  expect(requests[1]!.body.reasoning_effort).toBe("none");
+});
+
+test("injects no reasoning effort for explicit OpenAI GPT-6.2 tool turns", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiToolResponse([POSTURE_CALL]));
+  const client = createAiProviderClient(settings({ model: "openai/gpt-6.2-sol" }), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  const result = await client.complete({ ...request(), tools: broker().getToolDefinitions() });
+
+  expect(result.calls).toEqual([POSTURE_CALL]);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]!.body.model).toBe("gpt-6.2-sol");
+  expect(requests[0]!.body.reasoning_effort).toBe("none");
+});
+
+test("does not inject reasoning effort for an OpenAI final turn without tools", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse());
+  const client = createAiProviderClient(settings({ model: "openai/gpt-6-luna" }), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  await client.complete({ ...request(), tools: [] });
+
+  expect(requests).toHaveLength(1);
+  expect(requests[0]!.body.reasoning_effort).toBeUndefined();
+});
+
+test("does not inject reasoning effort for openai-compatible GPT-6 tool turns", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiToolResponse([POSTURE_CALL]));
+  const client = createAiProviderClient(settings({
+    provider: "openai-compatible",
+    baseURL: "https://gateway.example.test/v1",
+    model: "gpt-6-luna",
+  }), { aiKey: SECRETS.aiKey }, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  const result = await client.complete({ ...request(), tools: broker().getToolDefinitions() });
+
+  expect(result.calls).toEqual([POSTURE_CALL]);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]!.body.model).toBe("gpt-6-luna");
+  expect(requests[0]!.body.reasoning_effort).toBeUndefined();
+});
+
 // ---------------------------------------------------------------------------
 // Task 4 Step 3: structured output and native tool calling
 // ---------------------------------------------------------------------------
