@@ -204,6 +204,25 @@ function translateMessages(request: AiTurnRequest): Message[] {
   });
 }
 
+// Structured-output turns do not declare tools. Keep evidence in the history
+// without emitting native tool messages that require tool declarations.
+function translateFinalMessages(request: AiTurnRequest): Message[] {
+  return translateMessages(request).map((message): Message => {
+    if (message.role === "assistant" && message.toolCalls?.length) {
+      const content = serializeContent(message.content);
+      const summary = `[Tool calls requested: ${JSON.stringify(message.toolCalls)}]`;
+      return { role: "assistant", content: content ? `${content}\n${summary}` : summary };
+    }
+    if (message.role === "tool") {
+      return {
+        role: "user",
+        content: `[Tool result for ${message.toolCallId}]: ${serializeContent(message.content)}`,
+      };
+    }
+    return message;
+  });
+}
+
 function translateTools(request: AiTurnRequest): ToolDefinition[] {
   return request.tools.flatMap((tool) => {
     if (tool.type !== "function") return [];
@@ -325,9 +344,10 @@ async function normalizeError(
   const code = error instanceof KerfError ? error.code : undefined;
   const exhausted = error instanceof RoutesExhaustedError ? error : undefined;
   const failures = exhausted?.attempts.filter((attempt) => attempt.outcome === "failed") ?? [];
+  const realFailures = failures.filter((attempt) => attempt.code !== "unsupported_capability");
   if (
     code === "aborted" || code === "timeout" ||
-    (failures.length > 0 && failures.every((attempt) => attempt.code === "timeout"))
+    (realFailures.length > 0 && realFailures.every((attempt) => attempt.code === "timeout"))
   ) {
     return new AiProviderError("timeout", "AI provider request timed out");
   }
@@ -354,7 +374,8 @@ async function normalizeError(
         involved.has(entry.key) && Number.isFinite(entry.until) && entry.until > now,
       );
       rateLimited ||= active.some((entry) => skipped.has(entry.key) && entry.reason === "rate_limited");
-      if (active.length) {
+      const activeScopes = new Set(active.map((entry) => entry.key));
+      if (involved.size > 0 && [...involved].every((key) => activeScopes.has(key))) {
         hint = { kind: "date", epochMs: Math.min(...active.map((entry) => entry.until)) };
       }
     } catch {
@@ -442,7 +463,7 @@ export function createAiProviderClient(
           const preferredRoute = settings.ai.provider === "kerf" && settings.ai.model !== undefined
             ? resolveModel(settings.ai.model, catalog, providers) : {};
           const common = {
-            messages: translateMessages(request),
+            messages: request.tools.length > 0 ? translateMessages(request) : translateFinalMessages(request),
             maxTokens: PROVIDER_MAX_TOKENS,
             timeoutMs: PROVIDER_TIMEOUT_MS,
             signal: request.signal,

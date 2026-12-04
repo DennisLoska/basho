@@ -69,6 +69,16 @@ function recordingFetch(
         : {},
     };
     requests.push(entry);
+    if (hostOf(url) === "api.anthropic.com" && entry.body.tools === undefined &&
+        anthropicToolBlocks(entry.body).length > 0) {
+      return Response.json({
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          message: "Requests which include tool_use or tool_result blocks must define tools",
+        },
+      }, { status: 400 });
+    }
     return respond(entry);
   };
 
@@ -222,6 +232,31 @@ function bodyMessages(
   return (body.messages ?? []) as Array<Record<string, any>>;
 }
 
+function anthropicToolBlocks(body: Record<string, unknown>): Array<Record<string, any>> {
+  return bodyMessages(body).flatMap((entry) =>
+    Array.isArray(entry.content) ? entry.content : [],
+  ).filter((block) => block.type === "tool_use" || block.type === "tool_result");
+}
+
+function expectToolFreeAnthropicHistory(body: Record<string, unknown>): void {
+  expect(body.tools).toBeUndefined();
+  expect(anthropicToolBlocks(body)).toEqual([]);
+  const messages = bodyMessages(body);
+  const assistantText = messages.filter((entry) => entry.role === "assistant")
+    .flatMap((entry) => typeof entry.content === "string" ? [entry.content] :
+      entry.content.map((block: Record<string, any>) => block.text)).join("\n");
+  expect(assistantText).toContain(POSTURE_CALL.id);
+  expect(assistantText).toContain(POSTURE_CALL.name);
+  expect(assistantText).toContain("ssh_hardening");
+  const userText = messages.filter((entry) => entry.role === "user")
+    .flatMap((entry) => typeof entry.content === "string" ? [entry.content] :
+      entry.content.map((block: Record<string, any>) => block.text)).join("\n");
+  expect(userText).toContain(`[Tool result for ${POSTURE_CALL.id}]: ${JSON.stringify({
+    criterionId: "ssh_hardening",
+    evidence: postureEvidence().map(({ id, facts }) => ({ id, facts })),
+  })}`);
+}
+
 function toolSchemasFrom(
   body: Record<string, unknown>,
   shape: "openai" | "anthropic",
@@ -336,6 +371,42 @@ test("maps HTTP retry hints to the earliest exhausted-route cooldown", async () 
     expect(hint.epochMs).toBeLessThanOrEqual(Date.now() + 60_000);
     expect(requests).toHaveLength(2);
   }
+});
+
+test("does not expose a long cooldown hint when a fallback times out without cooling", async () => {
+  const cooldowns = memoryCooldownStore();
+  const { fetcher, requests } = recordingFetch(({ url }) =>
+    hostOf(url) === "opencode.ai"
+      ? Response.json({ error: { message: "fixture quota exhausted" } }, {
+        status: 429, headers: { "retry-after": "1800" },
+      })
+      : Response.json({ error: { message: "fixture timeout" } }, { status: 408 }),
+  );
+  const client = createAiProviderClient(settings(), {
+    aiKey: SECRETS.aiKey,
+    openaiApiKey: SECRETS.openaiApiKey,
+  }, { fetcher, cooldowns })!;
+
+  const error = await captureFailure(() => client.complete(request()));
+  expect(error).toBeInstanceOf(AiProviderError);
+  expect((error as AiProviderError).reason).toBe("rate_limited");
+  expect((error as AiProviderError).retryAfter).toBeUndefined();
+  expect(requests.map(({ url }) => hostOf(url))).toEqual(["opencode.ai", "api.openai.com"]);
+  expect((await cooldowns.list()).map((entry) => entry.key)).toEqual(["opencode-go"]);
+});
+
+test("classifies a fresh Anthropic structured-output timeout despite capability negotiation", async () => {
+  const { fetcher, requests } = recordingFetch(() => Response.json({
+    type: "error", error: { type: "timeout_error", message: "fixture timeout" },
+  }, { status: 408 }));
+  const client = createAiProviderClient(settings(), {
+    anthropicApiKey: SECRETS.anthropicApiKey,
+  }, { fetcher, cooldowns: memoryCooldownStore() })!;
+
+  const error = await captureFailure(() => client.complete(request()));
+  expect(error).toBeInstanceOf(AiProviderError);
+  expect((error as AiProviderError).reason).toBe("timeout");
+  expect(requests.map(({ url }) => hostOf(url))).toEqual(["api.anthropic.com"]);
 });
 
 test("propagates unexpected tool calls alongside JSON on tool-free turns so AiAnalyst rejects as invalid_response", async () => {
@@ -1382,7 +1453,7 @@ test("translates Anthropic native tool_use calls and preserves call ids across t
     }
     return anthropicResponse(healthy);
   });
-  const client = createAiProviderClient(settings(), {
+  const client = createAiProviderClient(settings({ model: "claude-haiku-5-5" }), {
     anthropicApiKey: SECRETS.anthropicApiKey,
   }, { fetcher, cooldowns: memoryCooldownStore() })!;
 
@@ -1422,6 +1493,8 @@ test("translates Anthropic native tool_use calls and preserves call ids across t
         },
       }],
     });
+    expect(requests).toHaveLength(3);
+    expectToolFreeAnthropicHistory(requests[2]!.body);
   } finally {
     dispatchSpy.mockRestore();
   }
@@ -1522,6 +1595,7 @@ test("AiAnalyst preserves evidence history when OpenAI falls back to Anthropic m
     criterionId: "ssh_hardening",
     evidence: postureEvidence().map(({ id, facts }) => ({ id, facts })),
   });
+  expectToolFreeAnthropicHistory(requests[3]!.body);
 });
 
 test("reserves final-turn budget for Kerf's structured output instruction", async () => {
