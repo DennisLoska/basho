@@ -153,6 +153,24 @@ test("README documents Kerf inference, fallback, and provider migration", async 
 
   expect(readme).toMatch(/disable.*Extra Usage/i);
   expect(readme).toMatch(/read-only.*evidence/i);
+
+  const migrationMatch = readme.match(/\*\*Migration:\*\*[\s\S]*?(?=\n\n|$)/);
+  expect(migrationMatch).not.toBeNull();
+  const migrationNote = migrationMatch![0];
+  const openaiCompatibleIdx = migrationNote.indexOf(
+    "BASHO_AI_PROVIDER=openai-compatible",
+  );
+  expect(openaiCompatibleIdx).toBeGreaterThanOrEqual(0);
+  const openaiCompatibleMigration = migrationNote.slice(openaiCompatibleIdx);
+  expect(openaiCompatibleMigration).toContain("OPENCODE_API_KEY");
+  expect(openaiCompatibleMigration).toContain("/zen/go/v1");
+  expect(openaiCompatibleMigration).toMatch(/without\s+`?OPENCODE_BASE_URL`?/i);
+  expect(openaiCompatibleMigration).toMatch(
+    /unset\s+`?BASHO_AI_PROVIDER`?[\s\S]*`?kerf`?/i,
+  );
+  expect(openaiCompatibleMigration).toMatch(
+    /explicit\s+non-Zen\s+`?OPENCODE_BASE_URL`?/i,
+  );
 });
 
 test("demo screenshot metadata leaks no local paths, secrets, or hostnames", async () => {
