@@ -164,7 +164,7 @@ for a private topic. Use Test Alert to verify delivery.
 | `OPENCODE_BASE_URL` | *(unset)* | Explicit custom URL for `openai-compatible` mode; Zen URLs are unsupported |
 | `BASHO_HOST` | `0.0.0.0` | Bind address for the HTTP server |
 | `BASHO_PORT` | `6969` | Listen port for the HTTP server |
-| `BASHO_AUTH_TOKEN` | *(unset)* | Operator bearer/login token protecting `/security` reads and mutations; when unset, `/security` reads are open to any peer that can reach `BASHO_HOST` (default `0.0.0.0`) while mutations fall back to direct loopback-only (`127.0.0.1` / `::1`) without proxy headers |
+| `BASHO_AUTH_TOKEN` | *(unset)* | Operator bearer/login token protecting `/security` reads and mutations; when unset, `/security` reads are open to any peer that can reach `BASHO_HOST` (default `0.0.0.0`) while mutations fall back to direct loopback (`127.0.0.1` / `::1`) or Tailscale (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) peers without proxy headers |
 | `BASHO_SECURITY_DB` | `data/basho-security.db` | SQLite database path for scans, events, alerts, proposals, and containment audit logs |
 | `BASHO_DEMO_SECURITY` | `0` | Set `BASHO_DEMO_SECURITY=1` to run in isolated demo mode using fictional `lab-node-01` fixtures |
 | `BASHO_NTFY_TOKEN` | *(unset)* | Bearer token sent in the `Authorization` header for private `ntfy` topics |
@@ -175,7 +175,7 @@ for a private topic. Use Test Alert to verify delivery.
 #### Session Login & Remote Mutations
 
 - **Same-origin session login:** When `BASHO_AUTH_TOKEN` is set, `/security` reads and mutations require a valid bearer token or an authenticated session via `POST /security/login`, which issues a signed `HttpOnly; SameSite=Lax` cookie (`Secure` over HTTPS). All state-changing forms require a matching CSRF token and same-origin `Origin`/`Referer` check.
-- **Unset `BASHO_AUTH_TOKEN` behavior:** When `BASHO_AUTH_TOKEN` is unset, `/security` reads are open to any peer that can reach `BASHO_HOST` (default `0.0.0.0`), while mutations fall back to direct loopback-only (`127.0.0.1` / `::1`) without proxy forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `X-Forwarded-Proto`). Set `BASHO_AUTH_TOKEN` (or bind `BASHO_HOST` to `127.0.0.1` or a Tailscale IP) before exposing Basho on a network.
+- **Unset `BASHO_AUTH_TOKEN` behavior:** When `BASHO_AUTH_TOKEN` is unset, `/security` reads are open to any peer that can reach `BASHO_HOST` (default `0.0.0.0`), while mutations fall back to direct loopback (`127.0.0.1` / `::1`) or Tailscale (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) peers without proxy forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `X-Forwarded-Proto`). Set `BASHO_AUTH_TOKEN` (or bind `BASHO_HOST` to `127.0.0.1` or a Tailscale IP) before exposing Basho on a network.
 
 #### AI Provider & Notification Channels
 
