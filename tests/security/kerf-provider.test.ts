@@ -955,12 +955,14 @@ const malformedOutputs: Array<{
   ai?: Partial<SecuritySettings["ai"]>;
   secrets: SecuritySecrets;
   expectedHost: string;
+  shape: "openai" | "anthropic";
   respond: () => Response;
 }> = [
   {
     name: "Go plain text",
     secrets: SECRETS,
     expectedHost: "opencode.ai",
+    shape: "openai",
     respond: () => openaiResponse("not valid JSON"),
   },
   {
@@ -970,6 +972,7 @@ const malformedOutputs: Array<{
       anthropicApiKey: SECRETS.anthropicApiKey,
     },
     expectedHost: "api.openai.com",
+    shape: "openai",
     respond: () => openaiResponse("[]"),
   },
   {
@@ -977,6 +980,7 @@ const malformedOutputs: Array<{
     ai: { model: "anthropic/claude-haiku-5-5" },
     secrets: SECRETS,
     expectedHost: "api.anthropic.com",
+    shape: "anthropic",
     respond: () => anthropicResponse('```json\n{"verdict":\n```'),
   },
 ];
@@ -996,6 +1000,15 @@ for (const entry of malformedOutputs) {
     });
     expect(requests).toHaveLength(1);
     expect(hostOf(requests[0]!.url)).toBe(entry.expectedHost);
+    if (entry.shape === "anthropic") {
+      expect(requests[0]!.body.response_format).toBeUndefined();
+      expect(bodyMessages(requests[0]!.body).at(-1)?.content)
+        .toContain("Return only valid JSON");
+    } else {
+      expect(requests[0]!.body.response_format).toEqual({
+        type: "json_object",
+      });
+    }
     expect(await cooldowns.list()).toHaveLength(0);
   });
 }
@@ -1796,39 +1809,68 @@ test("observes a persisted cooldown from a separate Bun process", async () => {
   }
 }, 30_000);
 
-test("maps the earliest exhausted-route cooldown across all providers", async () => {
-  const { fetcher, requests } = recordingFetch(({ url }) => Response.json(
-    { error: { message: "fixture quota exhausted" } },
-    {
-      status: 429,
-      headers: {
-        "retry-after": hostOf(url) === "opencode.ai" ? "60" : "120",
-      },
+const earliestCooldownCases: Array<{
+  name: string;
+  retryAfterByHost: Record<string, string>;
+}> = [
+  {
+    name: "first provider has the shortest cooldown",
+    retryAfterByHost: {
+      "opencode.ai": "60",
+      "api.openai.com": "120",
+      "api.anthropic.com": "120",
     },
-  ));
-  const client = createAiProviderClient(settings(), SECRETS, {
-    fetcher,
-    cooldowns: memoryCooldownStore(),
-  })!;
+  },
+  {
+    name: "second provider has the shortest cooldown",
+    retryAfterByHost: {
+      "opencode.ai": "120",
+      "api.openai.com": "60",
+      "api.anthropic.com": "120",
+    },
+  },
+];
 
-  const start = Date.now();
-  const error = await captureFailure(() => client.complete(request()));
+for (const entry of earliestCooldownCases) {
+  test(`maps the earliest exhausted-route cooldown when ${entry.name}`, async () => {
+    const { fetcher, requests } = recordingFetch(({ url }) => Response.json(
+      { error: { message: "fixture quota exhausted" } },
+      {
+        status: 429,
+        headers: {
+          "retry-after": entry.retryAfterByHost[hostOf(url)] ?? "120",
+        },
+      },
+    ));
+    const client = createAiProviderClient(settings(), SECRETS, {
+      fetcher,
+      cooldowns: memoryCooldownStore(),
+    })!;
 
-  expect(error).toBeInstanceOf(AiProviderError);
-  const providerError = error as AiProviderError;
-  expect(providerError.reason).toBe("rate_limited");
-  expect(providerError.retryAfter?.kind).toBe("date");
-  if (providerError.retryAfter?.kind !== "date") {
-    throw new Error("Expected a date retry hint");
-  }
-  expect(providerError.retryAfter.epochMs).toBeGreaterThanOrEqual(
-    start + 60_000,
-  );
-  expect(providerError.retryAfter.epochMs).toBeLessThanOrEqual(
-    Date.now() + 60_000,
-  );
-  expect(requests).toHaveLength(3);
-});
+    const start = Date.now();
+    const error = await captureFailure(() => client.complete(request()));
+
+    expect(error).toBeInstanceOf(AiProviderError);
+    const providerError = error as AiProviderError;
+    expect(providerError.reason).toBe("rate_limited");
+    expect(providerError.retryAfter?.kind).toBe("date");
+    if (providerError.retryAfter?.kind !== "date") {
+      throw new Error("Expected a date retry hint");
+    }
+    expect(providerError.retryAfter.epochMs).toBeGreaterThanOrEqual(
+      start + 60_000,
+    );
+    expect(providerError.retryAfter.epochMs).toBeLessThanOrEqual(
+      Date.now() + 60_000,
+    );
+    expect(providerError.retryAfter.epochMs).toBeLessThan(start + 90_000);
+    expect(requests.map((item) => hostOf(item.url))).toEqual([
+      "opencode.ai",
+      "api.openai.com",
+      "api.anthropic.com",
+    ]);
+  });
+}
 
 test("skips cooled providers for a freshly recreated router", async () => {
   const cooldowns = memoryCooldownStore();
