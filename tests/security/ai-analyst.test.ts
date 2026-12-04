@@ -7,6 +7,10 @@ import {
   AiAnalyst,
   AiProviderError,
   EvidenceBroker,
+  INVESTIGATION_DEADLINE_MS,
+  MAX_TOOL_ROUNDS,
+  PROVIDER_MAX_TOKENS,
+  PROVIDER_TIMEOUT_MS,
   createAiProviderClient,
 } from "../../src/security/ai-analyst";
 import { PostureCollector } from "../../src/security/collector";
@@ -315,7 +319,8 @@ describe("createAiProviderClient", () => {
       expect(sent.headers.get("user-agent")).toBe("basho-security-analyst/1.0");
       expect(sent.headers.get("x-opencode-session")).toBe("scan-42");
       expect(sent.body.model).toBe("deepseek-v4.1-flash");
-      expect(sent.body.max_tokens).toBe(1500);
+      expect(sent.body.max_tokens).toBe(4096);
+      expect(sent.body.max_tokens).toBe(PROVIDER_MAX_TOKENS);
       expect(sent.body.response_format).toEqual({ type: "json_object" });
       expect(sent.body.tools).toBeUndefined();
     } finally {
@@ -1594,7 +1599,7 @@ describe("AiAnalyst provider backoff and degradation", () => {
     expect(requests.length).toBeGreaterThan(baseline);
   });
 
-  test("the investigation deadline defaults to 45 seconds and aborts a hanging provider call as a timeout", async () => {
+  test("the investigation deadline defaults to the multi-turn provider budget and aborts a hanging provider call as a timeout", async () => {
     let sawAbort = false;
     const client: AiProviderClient = {
       complete({ signal }) {
@@ -1612,7 +1617,10 @@ describe("AiAnalyst provider backoff and degradation", () => {
     };
 
     const defaultAnalyst = new AiAnalyst({ client, clock: { now: () => Date.now() } });
-    expect(defaultAnalyst.deadlineMs).toBe(45 * SECOND);
+    expect(defaultAnalyst.deadlineMs).toBe(INVESTIGATION_DEADLINE_MS);
+    expect(INVESTIGATION_DEADLINE_MS).toBe(
+      (MAX_TOOL_ROUNDS + 1) * PROVIDER_TIMEOUT_MS + 10_000,
+    );
 
     const started = Date.now();
     const result = await new AiAnalyst({

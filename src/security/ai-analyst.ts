@@ -4,7 +4,7 @@ import type {
   ChatCompletionMessageToolCall,
   ChatCompletionTool,
 } from "openai/resources/chat/completions";
-import { AiProviderError } from "./ai-provider";
+import { AiProviderError, PROVIDER_TIMEOUT_MS } from "./ai-provider";
 import type { ProviderFailureReason } from "./ai-provider";
 import { isValidSystemdUnitName } from "./runner";
 import { criterionIds, evidenceTools } from "./types";
@@ -24,11 +24,16 @@ import type {
   Severity,
 } from "./types";
 
-export { AiProviderError, createAiProviderClient } from "./ai-provider";
+export {
+  AiProviderError,
+  PROVIDER_MAX_TOKENS,
+  PROVIDER_TIMEOUT_MS,
+  createAiProviderClient,
+} from "./ai-provider";
 export type { AiProviderClientOptions, ProviderFailureReason, RetryAfterHint } from "./ai-provider";
 
-const INVESTIGATION_DEADLINE_MS = 45_000;
 export const MAX_TOOL_ROUNDS = 3;
+export const INVESTIGATION_DEADLINE_MS = (MAX_TOOL_ROUNDS + 1) * PROVIDER_TIMEOUT_MS + 10_000;
 const MAX_TOOL_CALLS = 6;
 const MAX_INPUT_TOKENS = 12_000;
 // Kerf appends a JSON-schema instruction to tool-free completion messages.
