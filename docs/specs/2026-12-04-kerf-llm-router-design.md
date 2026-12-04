@@ -69,6 +69,7 @@ In `kerf` mode (`provider: "kerf"`, the new default):
   - Default model: `gpt-6-luna`.
   - Allowlist: `["gpt-6-luna", "gpt-6.2-sol"]`.
   - Credential: `secrets.openaiApiKey` (`OPENAI_API_KEY`).
+  - Tool-turn compatibility: the `openai` provider's guarded `fetch` wrapper sets `reasoning_effort: "none"` on `gpt-6*` `/v1/chat/completions` requests that include function `tools` (required by OpenAI's Chat Completions API), leaving non-tool turns and other providers untouched.
 - **Fallback 2 (`anthropic`):**
   - Endpoint: `https://api.anthropic.com/v1`.
   - Default model: `claude-haiku-5-5`.
@@ -172,6 +173,7 @@ Legacy migration & Zen URL rejection:
 ### Tool Turns vs. Final Structured JSON Turn
 - **With tools (`request.tools.length > 0`):**
   - Translates history with `translateMessages` and calls `router.complete({ messages, tools, toolChoice: "auto", maxTokens: 4096, timeoutMs: PROVIDER_TIMEOUT_MS, signal: request.signal, ...(session ? { session } : {}), ...preferredRoute })`.
+  - On the `openai` provider, the guarded `fetch` wrapper sets `reasoning_effort: "none"` on `gpt-6*` `/v1/chat/completions` tool turns (deleting any stale `content-length` header when rewriting), while leaving non-tool turns and all other providers (`opencode-go`, `anthropic`, `openai-compatible`) untouched.
   - If `router.complete` throws `KerfError("invalid_output")` (from malformed JSON or malformed nested 2xx response envelopes caught by `createSafeFetcher`), returns `{ content: "", calls: [], invalidResponse: true }` so `AiAnalyst` terminates immediately with `invalid_response` and resets provider backoff.
 - **Without tools (`request.tools.length === 0`, final verdict turn):**
   - Translates history with `translateFinalMessages` and calls `router.completeObject({ messages, maxTokens: 4096, timeoutMs: PROVIDER_TIMEOUT_MS, signal: request.signal, ...(session ? { session } : {}), ...preferredRoute, modes: ["json_object", "prompt"], schema: { name: "security_verdict", jsonSchema: { type: "object" }, validate: validateJsonObject } })`.

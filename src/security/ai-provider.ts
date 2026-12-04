@@ -61,6 +61,7 @@ export const PROVIDER_TIMEOUT_MS = 45_000;
 export const PROVIDER_MAX_TOKENS = 4_096;
 const USER_AGENT = "basho-security-analyst/1.0";
 const LEGACY_ZEN_PATH = /\/zen\/(?:go\/)?v1(?:\/|$)/i;
+const OPENAI_GPT6_MODEL = /^gpt-6(?:$|[.-])/i;
 const OPENAI_MODELS = ["gpt-6-luna", "gpt-6.2-sol"];
 const ANTHROPIC_MODELS = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"];
 const DEFAULT_GO_MODEL = "deepseek-v4.1-flash";
@@ -102,10 +103,44 @@ function isRedirectError(error: unknown): boolean {
   return false;
 }
 
+interface SafeFetcherOptions {
+  session?: AsyncLocalStorage<string>;
+  disableReasoningOnToolTurns?: boolean;
+}
+
+function normalizeOpenAiToolTurnBody(
+  body: RequestInit["body"],
+  pathname: string,
+): { body: RequestInit["body"]; rewritten: boolean } {
+  if (!pathname.endsWith("/chat/completions") || typeof body !== "string") {
+    return { body, rewritten: false };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return { body, rewritten: false };
+  }
+  if (
+    !isPlainObject(parsed) ||
+    typeof parsed.model !== "string" ||
+    !OPENAI_GPT6_MODEL.test(parsed.model) ||
+    !Array.isArray(parsed.tools) ||
+    parsed.tools.length === 0 ||
+    parsed.reasoning_effort !== undefined
+  ) {
+    return { body, rewritten: false };
+  }
+  return {
+    body: JSON.stringify({ ...parsed, reasoning_effort: "none" }),
+    rewritten: true,
+  };
+}
+
 function createSafeFetcher(
   expectedOrigin: string,
   fetcher?: HttpFetcher,
-  session?: AsyncLocalStorage<string>,
+  options?: SafeFetcherOptions,
 ): typeof globalThis.fetch {
   const transport: HttpFetcher = fetcher ?? ((url, init) => globalThis.fetch(url, init));
   const safeFetch = async (
@@ -118,11 +153,19 @@ function createSafeFetcher(
     const parsed = allowedUrl(url, expectedOrigin);
 
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-    const scanId = session?.getStore();
+    const scanId = options?.session?.getStore();
     if (scanId !== undefined) headers.set("x-opencode-session", scanId);
+    let nextInit: RequestInit = { ...init, headers, redirect: "error" };
+    if (options?.disableReasoningOnToolTurns) {
+      const normalized = normalizeOpenAiToolTurnBody(init?.body, parsed.pathname);
+      if (normalized.rewritten) {
+        headers.delete("content-length");
+        nextInit = { ...init, body: normalized.body, headers, redirect: "error" };
+      }
+    }
     let response: Response;
     try {
-      response = await transport(url, { ...init, headers, redirect: "error" });
+      response = await transport(url, nextInit);
     } catch (error) {
       if (isRedirectError(error)) throw new KerfError("policy");
       throw error;
@@ -426,7 +469,7 @@ export function createAiProviderClient(
     providers.push(openaiCompatible({
       id: "openai-compatible", baseURL, apiKey, defaultModel, headers,
       quotaScope: () => endpointScope,
-      fetch: createSafeFetcher(parsedUrl.origin, config.fetcher, session),
+      fetch: createSafeFetcher(parsedUrl.origin, config.fetcher, { session }),
     }));
   } else {
     if (secrets.aiKey?.trim()) {
@@ -440,7 +483,9 @@ export function createAiProviderClient(
       providers.push(openai({
         id: "openai", apiKey: secrets.openaiApiKey.trim(),
         defaultModel: "gpt-6-luna", allow: OPENAI_MODELS, headers,
-        fetch: createSafeFetcher("https://api.openai.com", config.fetcher),
+        fetch: createSafeFetcher("https://api.openai.com", config.fetcher, {
+          disableReasoningOnToolTurns: true,
+        }),
       }));
     }
     if (secrets.anthropicApiKey?.trim()) {
