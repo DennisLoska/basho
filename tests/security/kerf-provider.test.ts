@@ -952,12 +952,15 @@ test("returns clean structured JSON from Go, OpenAI, and Anthropic", async () =>
 
 const malformedOutputs: Array<{
   name: string;
+  ai?: Partial<SecuritySettings["ai"]>;
   secrets: SecuritySecrets;
+  expectedHost: string;
   respond: () => Response;
 }> = [
   {
     name: "Go plain text",
     secrets: SECRETS,
+    expectedHost: "opencode.ai",
     respond: () => openaiResponse("not valid JSON"),
   },
   {
@@ -966,11 +969,14 @@ const malformedOutputs: Array<{
       openaiApiKey: SECRETS.openaiApiKey,
       anthropicApiKey: SECRETS.anthropicApiKey,
     },
+    expectedHost: "api.openai.com",
     respond: () => openaiResponse("[]"),
   },
   {
     name: "Anthropic fenced JSON",
-    secrets: { anthropicApiKey: SECRETS.anthropicApiKey },
+    ai: { model: "anthropic/claude-haiku-5-5" },
+    secrets: SECRETS,
+    expectedHost: "api.anthropic.com",
     respond: () => anthropicResponse('```json\n{"verdict":\n```'),
   },
 ];
@@ -979,7 +985,7 @@ for (const entry of malformedOutputs) {
   test(`returns an empty turn for malformed ${entry.name} output without fallback`, async () => {
     const cooldowns = memoryCooldownStore();
     const { fetcher, requests } = recordingFetch(() => entry.respond());
-    const client = createAiProviderClient(settings(), entry.secrets, {
+    const client = createAiProviderClient(settings(entry.ai), entry.secrets, {
       fetcher,
       cooldowns,
     })!;
@@ -989,6 +995,7 @@ for (const entry of malformedOutputs) {
       calls: [],
     });
     expect(requests).toHaveLength(1);
+    expect(hostOf(requests[0]!.url)).toBe(entry.expectedHost);
     expect(await cooldowns.list()).toHaveLength(0);
   });
 }
@@ -1067,22 +1074,44 @@ test("translates OpenAI native function calls and preserves call ids across turn
     openaiApiKey: SECRETS.openaiApiKey,
   }, { fetcher, cooldowns: memoryCooldownStore() })!;
 
-  const result = await new AiAnalyst({ client }).investigate(
-    "scan-fixture",
-    broker(postureEvidence()),
-  );
-  expect(result.status).toBe("ready");
-  expect(result.trail.steps.some((step) =>
-    step.tool === "read_posture_detail" && step.outcome === "ok")).toBe(true);
+  const evidenceBroker = broker(postureEvidence());
+  const dispatchSpy = spyOn(evidenceBroker, "dispatch");
+  try {
+    const result = await new AiAnalyst({ client }).investigate(
+      "scan-fixture",
+      evidenceBroker,
+    );
+    expect(result.status).toBe("ready");
+    expect(result.trail.steps.some((step) =>
+      step.tool === "read_posture_detail" && step.outcome === "ok")).toBe(true);
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
+    expect(dispatchSpy).toHaveBeenCalledWith(
+      "read_posture_detail",
+      POSTURE_CALL.arguments,
+    );
 
-  const messages = bodyMessages(requests[1]!.body);
-  const assistant = messages.find((entry) =>
-    entry.role === "assistant" && Array.isArray(entry.tool_calls));
-  expect(assistant).toBeDefined();
-  expect(assistant!.tool_calls[0].id).toBe("fixture-call");
-  const toolMessage = messages.find((entry) => entry.role === "tool");
-  expect(toolMessage).toBeDefined();
-  expect(toolMessage!.tool_call_id).toBe("fixture-call");
+    const messages = bodyMessages(requests[1]!.body);
+    const assistant = messages.find((entry) =>
+      entry.role === "assistant" && Array.isArray(entry.tool_calls));
+    expect(assistant).toBeDefined();
+    expect(assistant!.tool_calls[0].id).toBe("fixture-call");
+    const toolMessage = messages.find((entry) => entry.role === "tool");
+    expect(toolMessage).toBeDefined();
+    expect(toolMessage!.tool_call_id).toBe("fixture-call");
+    expect(JSON.parse(toolMessage!.content as string)).toEqual({
+      criterionId: "ssh_hardening",
+      evidence: [{
+        id: "ev-1",
+        facts: {
+          criterionId: "ssh_hardening",
+          status: "warn",
+          detail: "PasswordAuthentication yes",
+        },
+      }],
+    });
+  } finally {
+    dispatchSpy.mockRestore();
+  }
 });
 
 test("translates Anthropic native tool_use calls and preserves call ids across turns", async () => {
@@ -1118,21 +1147,45 @@ test("translates Anthropic native tool_use calls and preserves call ids across t
     anthropicApiKey: SECRETS.anthropicApiKey,
   }, { fetcher, cooldowns: memoryCooldownStore() })!;
 
-  const result = await new AiAnalyst({ client }).investigate(
-    "scan-fixture",
-    broker(postureEvidence()),
-  );
-  expect(result.status).toBe("ready");
+  const evidenceBroker = broker(postureEvidence());
+  const dispatchSpy = spyOn(evidenceBroker, "dispatch");
+  try {
+    const result = await new AiAnalyst({ client }).investigate(
+      "scan-fixture",
+      evidenceBroker,
+    );
+    expect(result.status).toBe("ready");
+    expect(result.trail.steps.some((step) =>
+      step.tool === "read_posture_detail" && step.outcome === "ok")).toBe(true);
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
+    expect(dispatchSpy).toHaveBeenCalledWith(
+      "read_posture_detail",
+      POSTURE_CALL.arguments,
+    );
 
-  const messages = bodyMessages(requests[1]!.body);
-  const blocks = messages.flatMap((entry) =>
-    Array.isArray(entry.content) ? entry.content as Array<Record<string, any>> : []);
-  const toolUse = blocks.find((block) => block.type === "tool_use");
-  expect(toolUse).toBeDefined();
-  expect(toolUse!.id).toBe("fixture-call");
-  const toolResult = blocks.find((block) => block.type === "tool_result");
-  expect(toolResult).toBeDefined();
-  expect(toolResult!.tool_use_id).toBe("fixture-call");
+    const messages = bodyMessages(requests[1]!.body);
+    const blocks = messages.flatMap((entry) =>
+      Array.isArray(entry.content) ? entry.content as Array<Record<string, any>> : []);
+    const toolUse = blocks.find((block) => block.type === "tool_use");
+    expect(toolUse).toBeDefined();
+    expect(toolUse!.id).toBe("fixture-call");
+    const toolResult = blocks.find((block) => block.type === "tool_result");
+    expect(toolResult).toBeDefined();
+    expect(toolResult!.tool_use_id).toBe("fixture-call");
+    expect(JSON.parse(toolResult!.content as string)).toEqual({
+      criterionId: "ssh_hardening",
+      evidence: [{
+        id: "ev-1",
+        facts: {
+          criterionId: "ssh_hardening",
+          status: "warn",
+          detail: "PasswordAuthentication yes",
+        },
+      }],
+    });
+  } finally {
+    dispatchSpy.mockRestore();
+  }
 });
 
 test("AiAnalyst falls back to OpenAI without investigation backoff", async () => {
@@ -1169,16 +1222,25 @@ test("AiAnalyst falls back to OpenAI without investigation backoff", async () =>
   );
   expect(first.status).toBe("ready");
 
+  const openaiCountAfterFirst = requests.filter((entry) =>
+    hostOf(entry.url) === "api.openai.com"
+  ).length;
+  expect(openaiCountAfterFirst).toBeGreaterThanOrEqual(2);
+  expect(requests.filter((entry) => hostOf(entry.url) === "opencode.ai"))
+    .toHaveLength(1);
+
   const second = await analyst.investigate(
     "scan-fixture",
     broker(postureEvidence()),
   );
   expect(second.status).toBe("ready");
 
+  const openaiCountAfterSecond = requests.filter((entry) =>
+    hostOf(entry.url) === "api.openai.com"
+  ).length;
   expect(requests.filter((entry) => hostOf(entry.url) === "opencode.ai"))
     .toHaveLength(1);
-  expect(requests.filter((entry) => hostOf(entry.url) === "api.openai.com").length)
-    .toBeGreaterThanOrEqual(4);
+  expect(openaiCountAfterSecond).toBeGreaterThan(openaiCountAfterFirst);
 });
 
 test("AiAnalyst recovers from a malformed final verdict without backoff", async () => {
@@ -1345,6 +1407,68 @@ for (const [label, respond] of policyCases) {
   });
 }
 
+const rejectedBaseUrls: Array<[string, string, RegExp]> = [
+  ["ftp protocol", "ftp://custom.example.test/v1", /protocol must be http or https/],
+  ["file protocol", "file:///etc/passwd", /protocol must be http or https/],
+  [
+    "embedded credentials",
+    "https://user:pass@custom.example.test/v1",
+    /embedded URL credentials are not permitted/,
+  ],
+  ["OpenCode Zen v1 endpoint", "https://opencode.ai/zen/v1", /OpenCode Zen endpoints are unsupported/],
+  ["OpenCode Zen Go endpoint", "https://opencode.ai/zen/go/v1", /OpenCode Zen endpoints are unsupported/],
+  [
+    "public cleartext endpoint",
+    "http://public.example.test/v1",
+    /http is only permitted for local, private, or Tailscale endpoints/,
+  ],
+];
+
+for (const [label, baseURL, pattern] of rejectedBaseUrls) {
+  test(`rejects ${label} in loadSecurityConfig`, () => {
+    expect(() =>
+      loadSecurityConfig({
+        env: {},
+        fileConfig: {
+          ai: {
+            provider: "openai-compatible",
+            baseURL,
+            model: "fixture-model",
+          },
+        },
+      }),
+    ).toThrow(pattern);
+  });
+}
+
+test("accepts a local cleartext compatible endpoint in loadSecurityConfig", async () => {
+  const loaded = loadSecurityConfig({
+    env: {},
+    fileConfig: {
+      ai: {
+        provider: "openai-compatible",
+        baseURL: "http://127.0.0.1:8080/v1",
+        model: "fixture-model",
+      },
+    },
+  });
+
+  expect(loaded.settings.ai.provider).toBe("openai-compatible");
+  expect(loaded.settings.ai.baseURL).toBe("http://127.0.0.1:8080/v1");
+
+  const { fetcher, requests } = recordingFetch(() => openaiResponse());
+  const client = createAiProviderClient(loaded.settings, {
+    aiKey: SECRETS.aiKey,
+  }, { fetcher, cooldowns: memoryCooldownStore() })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]!.url).toBe("http://127.0.0.1:8080/v1/chat/completions");
+});
+
 test("redacts every provider credential and raw body from errors", async () => {
   const cases: Array<{
     name: string;
@@ -1409,6 +1533,13 @@ test("redacts every provider credential and raw body from errors", async () => {
       expect(surface).not.toContain(secret);
     }
     expect((error as { cause?: unknown }).cause).toBeUndefined();
+    const providerError = error as AiProviderError;
+    expect("response" in providerError).toBe(false);
+    expect((providerError as { response?: unknown }).response).toBeUndefined();
+    const ownKeys = Object.getOwnPropertyNames(providerError);
+    expect(ownKeys).not.toContain("response");
+    expect(ownKeys).not.toContain("body");
+    expect(ownKeys).not.toContain("headers");
   }
 });
 
