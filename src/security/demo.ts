@@ -997,6 +997,11 @@ export function getDemoSystemStats(): SystemStats {
         totalSize: 1000,
         used: 412.5,
         usePercent: 41,
+        io: {
+          totalIO_sec: 108,
+          readIO_sec: 66,
+          writeIO_sec: 42,
+        },
       },
       {
         device: "nvme1n1",
@@ -1005,6 +1010,11 @@ export function getDemoSystemStats(): SystemStats {
         totalSize: 2000,
         used: 780.2,
         usePercent: 39,
+        io: {
+          totalIO_sec: 34,
+          readIO_sec: 22,
+          writeIO_sec: 12,
+        },
       },
     ],
     diskIO: {

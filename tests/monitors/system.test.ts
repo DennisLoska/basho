@@ -2,13 +2,18 @@ import { describe, expect, test } from "bun:test";
 import {
   computeDiskStats,
   matchPhysicalDisk,
+  parseProcDiskstats,
+  PerDiskIOTracker,
   resolveMapperDevice,
 } from "../../src/monitors/system";
 import type {
+  DiskIOInfo,
   DiskLayoutEntry,
   FsSizeEntry,
   MapperResolverDeps,
 } from "../../src/monitors/system";
+
+const ZERO_IO: DiskIOInfo = { totalIO_sec: 0, readIO_sec: 0, writeIO_sec: 0 };
 
 const GiB = 1024 * 1024 * 1024;
 
@@ -207,6 +212,7 @@ describe("computeDiskStats", () => {
         totalSize: 1863,
         used: 745.9,
         usePercent: 40,
+        io: ZERO_IO,
       },
       {
         device: "sdb",
@@ -215,6 +221,7 @@ describe("computeDiskStats", () => {
         totalSize: 465.8,
         used: 14.1,
         usePercent: 3,
+        io: ZERO_IO,
       },
       {
         device: "nvme0n1",
@@ -223,6 +230,7 @@ describe("computeDiskStats", () => {
         totalSize: 1907.7,
         used: 1459.9,
         usePercent: 77,
+        io: ZERO_IO,
       },
     ]);
   });
@@ -260,6 +268,7 @@ describe("computeDiskStats", () => {
         totalSize: 1000,
         used: 300,
         usePercent: 30,
+        io: ZERO_IO,
       },
     ]);
   });
@@ -301,6 +310,7 @@ describe("computeDiskStats", () => {
         totalSize: 1000,
         used: 400,
         usePercent: 40,
+        io: ZERO_IO,
       },
       {
         device: "sda",
@@ -309,6 +319,7 @@ describe("computeDiskStats", () => {
         totalSize: 2000,
         used: 500,
         usePercent: 25,
+        io: ZERO_IO,
       },
       {
         device: "sdb",
@@ -317,6 +328,7 @@ describe("computeDiskStats", () => {
         totalSize: 500,
         used: 100,
         usePercent: 20,
+        io: ZERO_IO,
       },
     ]);
   });
@@ -356,6 +368,7 @@ describe("computeDiskStats", () => {
         totalSize: 1000,
         used: 500,
         usePercent: 50,
+        io: ZERO_IO,
       },
     ]);
   });
@@ -392,6 +405,7 @@ describe("computeDiskStats", () => {
         totalSize: 1000,
         used: 200,
         usePercent: 20,
+        io: ZERO_IO,
       },
       {
         device: "sdb",
@@ -400,6 +414,7 @@ describe("computeDiskStats", () => {
         totalSize: 3000,
         used: 600,
         usePercent: 20,
+        io: ZERO_IO,
       },
     ]);
   });
@@ -431,6 +446,7 @@ describe("computeDiskStats", () => {
         totalSize: 2000,
         used: 800,
         usePercent: 40,
+        io: ZERO_IO,
       },
       {
         device: "nvme0n1",
@@ -439,6 +455,7 @@ describe("computeDiskStats", () => {
         totalSize: 1000,
         used: 10,
         usePercent: 1,
+        io: ZERO_IO,
       },
     ]);
   });
@@ -469,6 +486,7 @@ describe("computeDiskStats", () => {
         totalSize: 1000,
         used: 601,
         usePercent: 60,
+        io: ZERO_IO,
       },
     ]);
   });
@@ -497,6 +515,7 @@ describe("computeDiskStats", () => {
         totalSize: 1000,
         used: 250,
         usePercent: 25,
+        io: ZERO_IO,
       },
     ]);
   });
@@ -541,5 +560,247 @@ describe("computeDiskStats", () => {
       readIO_sec: 0,
       writeIO_sec: 0,
     });
+  });
+
+  test("attaches independent per-disk I/O rates to each physical disk", () => {
+    const diskLayout: DiskLayoutEntry[] = [
+      { device: "/dev/nvme0n1", name: "Primary NVMe", type: "NVMe", size: 1000 * GiB },
+      { device: "/dev/sda", name: "Archive HDD", type: "HD", size: 2000 * GiB },
+      { device: "/dev/sdb", name: "Scratch SSD", type: "SSD", size: 500 * GiB },
+    ];
+    const perDiskIO = new Map<string, DiskIOInfo>([
+      ["nvme0n1", { totalIO_sec: 420, readIO_sec: 300, writeIO_sec: 120 }],
+      ["sda", { totalIO_sec: 0, readIO_sec: 0, writeIO_sec: 0 }],
+    ]);
+
+    const { disks } = computeDiskStats({
+      fsSize: [],
+      diskLayout,
+      disksIO: { tIO_sec: 420, rIO_sec: 300, wIO_sec: 120 },
+      perDiskIO,
+      resolverDeps: createResolverDeps(),
+    });
+
+    expect(disks.map((d) => ({ device: d.device, io: d.io }))).toEqual([
+      { device: "nvme0n1", io: { totalIO_sec: 420, readIO_sec: 300, writeIO_sec: 120 } },
+      { device: "sda", io: { totalIO_sec: 0, readIO_sec: 0, writeIO_sec: 0 } },
+      { device: "sdb", io: { totalIO_sec: 0, readIO_sec: 0, writeIO_sec: 0 } },
+    ]);
+  });
+});
+
+describe("parseProcDiskstats", () => {
+  test("parses completed read and write counters per block device", () => {
+    const sample = [
+      " 259       0 nvme0n1 1000 10 20000 500 2500 30 40000 800 0 100 1300 0 0 0 0 0 0",
+      "   8       0 sda 42 0 840 12 7 1 56 3 0 5 15",
+      "   8      16 sdb 0 0 0 0 0 0 0 0 0 0 0",
+      "malformed short line",
+      "",
+    ].join("\n");
+
+    const parsed = parseProcDiskstats(sample);
+    expect(parsed.get("nvme0n1")).toEqual({ readsCompleted: 1000, writesCompleted: 2500 });
+    expect(parsed.get("sda")).toEqual({ readsCompleted: 42, writesCompleted: 7 });
+    expect(parsed.get("sdb")).toEqual({ readsCompleted: 0, writesCompleted: 0 });
+    expect(parsed.size).toBe(3);
+  });
+});
+
+describe("PerDiskIOTracker", () => {
+  test("computes independent per-disk IOPS across samples and guards rapid calls and resets", () => {
+    const tracker = new PerDiskIOTracker(250);
+
+    const first = tracker.sample(
+      new Map([
+        ["nvme0n1", { readsCompleted: 1000, writesCompleted: 500 }],
+        ["sda", { readsCompleted: 200, writesCompleted: 100 }],
+      ]),
+      1_000,
+    );
+    expect(first.get("nvme0n1")).toEqual(ZERO_IO);
+    expect(first.get("sda")).toEqual(ZERO_IO);
+
+    const second = tracker.sample(
+      new Map([
+        ["nvme0n1", { readsCompleted: 1400, writesCompleted: 700 }],
+        ["sda", { readsCompleted: 200, writesCompleted: 100 }],
+        ["sdb", { readsCompleted: 50, writesCompleted: 20 }],
+      ]),
+      3_000,
+    );
+    expect(second.get("nvme0n1")).toEqual({ totalIO_sec: 300, readIO_sec: 200, writeIO_sec: 100 });
+    expect(second.get("sda")).toEqual(ZERO_IO);
+    expect(second.get("sdb")).toEqual(ZERO_IO);
+
+    // Rapid call within minIntervalMs reuses last computed rates without corrupting baseline.
+    const rapid = tracker.sample(
+      new Map([
+        ["nvme0n1", { readsCompleted: 1405, writesCompleted: 705 }],
+        ["sda", { readsCompleted: 200, writesCompleted: 100 }],
+        ["sdb", { readsCompleted: 50, writesCompleted: 20 }],
+      ]),
+      3_050,
+    );
+    expect(rapid.get("nvme0n1")).toEqual({ totalIO_sec: 300, readIO_sec: 200, writeIO_sec: 100 });
+
+    // Counter reset clamps negative deltas to zero instead of producing negative rates.
+    const wrapped = tracker.sample(
+      new Map([
+        ["nvme0n1", { readsCompleted: 10, writesCompleted: 5 }],
+        ["sda", { readsCompleted: 220, writesCompleted: 140 }],
+        ["sdb", { readsCompleted: 50, writesCompleted: 20 }],
+      ]),
+      5_000,
+    );
+    expect(wrapped.get("nvme0n1")).toEqual(ZERO_IO);
+    expect(wrapped.get("sda")).toEqual({ totalIO_sec: 30, readIO_sec: 10, writeIO_sec: 20 });
+  });
+});
+
+describe("handlers.js per-disk charts", () => {
+  test("renders independent SVG chart series and y-axis scales for each disk", async () => {
+    const source = await Bun.file("static/handlers.js").text();
+    const docListeners = new Map<string, Array<(evt: unknown) => void>>();
+    const elements = new Map<string, {
+      id: string;
+      textContent: string;
+      style: Record<string, string>;
+      attrs: Record<string, string>;
+      children: unknown[];
+      setAttribute: (k: string, v: string) => void;
+      getAttribute: (k: string) => string | null;
+      remove: () => void;
+    }>();
+
+    const makeEl = (id: string) => {
+      const el = {
+        id,
+        textContent: "",
+        style: {} as Record<string, string>,
+        attrs: {} as Record<string, string>,
+        children: [] as unknown[],
+        setAttribute(k: string, v: string) {
+          this.attrs[k] = v;
+        },
+        getAttribute(k: string) {
+          return k in this.attrs ? this.attrs[k]! : null;
+        },
+        remove() {
+          elements.delete(id);
+        },
+      };
+      elements.set(id, el);
+      return el;
+    };
+
+    const container = {
+      id: "disks-container",
+      children: [] as Array<{ id: string; remove: () => void }>,
+      appendChild(card: { id: string; innerHTML: string; remove: () => void }) {
+        this.children.push(card);
+        elements.set(card.id, makeEl(card.id));
+        const idMatches = card.innerHTML.matchAll(/id="([^"]+)"/g);
+        for (const match of idMatches) {
+          if (match[1]) makeEl(match[1]);
+        }
+      },
+    };
+    makeEl("quick-io");
+    makeEl("disk-read-iops");
+    makeEl("disk-write-iops");
+
+    const fakeDoc = {
+      readyState: "complete",
+      activeElement: null,
+      documentElement: {
+        getAttribute: () => "opencode",
+        setAttribute: () => {},
+      },
+      getElementById: (id: string) => {
+        if (id === "disks-container") return container;
+        return elements.get(id) ?? null;
+      },
+      createElement: () => ({
+        id: "",
+        className: "",
+        innerHTML: "",
+        remove() {},
+      }),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: (name: string, fn: (evt: unknown) => void) => {
+        const list = docListeners.get(name) ?? [];
+        list.push(fn);
+        docListeners.set(name, list);
+      },
+    };
+    const fakeWin = {
+      location: { pathname: "/", hostname: "localhost" },
+      addEventListener: () => {},
+    };
+
+    const run = new Function("document", "window", source);
+    run(fakeDoc, fakeWin);
+
+    const sseListeners = docListeners.get("htmx:sseBeforeMessage") ?? [];
+    expect(sseListeners.length).toBeGreaterThan(0);
+
+    const emitSample = (nvmeIo: number, sdaIo: number) => {
+      const payload = {
+        type: "system",
+        cpu: { cores: [{ usage: 10 }], average: 10, count: 1 },
+        ram: { used: 4, total: 16, percent: 25, cached: 1 },
+        gpu: null,
+        disks: [
+          {
+            device: "nvme0n1",
+            name: "Primary NVMe",
+            type: "NVMe",
+            totalSize: 1000,
+            used: 700,
+            usePercent: 70,
+            io: { totalIO_sec: nvmeIo, readIO_sec: nvmeIo, writeIO_sec: 0 },
+          },
+          {
+            device: "sda",
+            name: "Archive HDD",
+            type: "HD",
+            totalSize: 2000,
+            used: 800,
+            usePercent: 40,
+            io: { totalIO_sec: sdaIo, readIO_sec: sdaIo, writeIO_sec: 0 },
+          },
+        ],
+        diskIO: {
+          totalIO_sec: nvmeIo + sdaIo,
+          readIO_sec: nvmeIo + sdaIo,
+          writeIO_sec: 0,
+        },
+      };
+      for (const fn of sseListeners) {
+        fn({
+          preventDefault() {},
+          detail: { data: JSON.stringify(payload) },
+        });
+      }
+    };
+
+    emitSample(100, 0);
+    emitSample(300, 0);
+    emitSample(200, 0);
+
+    const nvmeLine = elements.get("disk-nvme0n1-line")?.getAttribute("d") ?? "";
+    const sdaLine = elements.get("disk-sda-line")?.getAttribute("d") ?? "";
+    const nvmeMaxLabel = elements.get("disk-nvme0n1-yl0")?.textContent ?? "";
+    const sdaMaxLabel = elements.get("disk-sda-yl0")?.textContent ?? "";
+
+    expect(nvmeLine).not.toBe("");
+    expect(sdaLine).not.toBe("");
+    expect(nvmeLine).not.toBe(sdaLine);
+    expect(nvmeMaxLabel).toBe("360");
+    expect(sdaMaxLabel).toBe("2");
+    expect(sdaLine).toBe("M16.0 40.0 L75.5 40.0 L135.0 40.0");
+    expect(String(elements.get("quick-io")?.textContent)).toBe("200");
   });
 });

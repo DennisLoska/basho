@@ -5,8 +5,7 @@
   var gpuData = [];
   var ramTotal = 0;
   var gpuTotal = 0;
-  var diskIOData = [];
-  var diskIOMax = 1;
+  var diskIOSeries = {};
 
   // Security tab state (SSE lifecycle + client filters preserved across swaps)
   var securityEventSource = null;
@@ -795,8 +794,7 @@
     cpuData = [];
     ramData = [];
     gpuData = [];
-    diskIOData = [];
-    diskIOMax = 1;
+    diskIOSeries = {};
     ramTotal = 0;
     gpuTotal = 0;
   });
@@ -926,6 +924,26 @@
           if (used) used.textContent = disk.used;
           if (size) size.textContent = disk.totalSize;
           if (bar) bar.style.width = disk.usePercent + '%';
+
+          var ioVal = (disk.io && typeof disk.io.totalIO_sec === 'number' && isFinite(disk.io.totalIO_sec))
+            ? Math.max(0, disk.io.totalIO_sec)
+            : 0;
+          if (!diskIOSeries[id]) diskIOSeries[id] = [];
+          var series = diskIOSeries[id];
+          pushData(series, ioVal);
+          var maxVal = 0;
+          for (var s = 0; s < series.length; s++) {
+            if (series[s] > maxVal) maxVal = series[s];
+          }
+          var chartMax = Math.max(2, Math.ceil(maxVal * 1.2));
+          var yl0 = document.getElementById(id + '-yl0');
+          var yl1 = document.getElementById(id + '-yl1');
+          if (yl0) yl0.textContent = String(chartMax);
+          if (yl1) yl1.textContent = String(Math.round(chartMax / 2));
+          updateChart(id, series, chartMax);
+        });
+        Object.keys(diskIOSeries).forEach(function(key) {
+          if (!seenDisks[key]) delete diskIOSeries[key];
         });
         var container = document.getElementById('disks-container');
         if (container) {
@@ -943,20 +961,6 @@
         if (quickIo) quickIo.textContent = data.diskIO.totalIO_sec;
         if (rIops) rIops.textContent = data.diskIO.readIO_sec;
         if (wIops) wIops.textContent = data.diskIO.writeIO_sec;
-
-        pushData(diskIOData, data.diskIO.totalIO_sec);
-        if (data.diskIO.totalIO_sec > diskIOMax) diskIOMax = data.diskIO.totalIO_sec;
-        var chartMax = Math.ceil(diskIOMax * 1.2) || 1;
-        if (data.disks) {
-          data.disks.forEach(function(disk) {
-            var id = createDiskId(disk.device);
-            var yl0 = document.getElementById(id + '-yl0');
-            var yl1 = document.getElementById(id + '-yl1');
-            if (yl0) yl0.textContent = chartMax;
-            if (yl1) yl1.textContent = Math.round(chartMax / 2);
-            updateChart(id, diskIOData, chartMax);
-          });
-        }
       }
 
       // GPU

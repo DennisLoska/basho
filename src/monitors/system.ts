@@ -16,12 +16,18 @@ export interface DiskInfo {
   totalSize: number;
   used: number;
   usePercent: number;
+  io: DiskIOInfo;
 }
 
 export interface DiskIOInfo {
   totalIO_sec: number;
   readIO_sec: number;
   writeIO_sec: number;
+}
+
+export interface DiskIOCounters {
+  readsCompleted: number;
+  writesCompleted: number;
 }
 
 export interface FsSizeEntry {
@@ -60,6 +66,7 @@ export interface ComputeDiskStatsParams {
   fsSize: FsSizeEntry[];
   diskLayout: DiskLayoutEntry[];
   disksIO: DisksIOEntry | null;
+  perDiskIO?: ReadonlyMap<string, DiskIOInfo>;
   resolverDeps?: MapperResolverDeps;
 }
 
@@ -299,6 +306,108 @@ function isRealModelName(name: string): boolean {
   return name.length > 1 && !genericDiskNames.has(name.trim().toLowerCase());
 }
 
+const ZERO_DISK_IO: DiskIOInfo = {
+  totalIO_sec: 0,
+  readIO_sec: 0,
+  writeIO_sec: 0,
+};
+
+export function parseProcDiskstats(content: string): Map<string, DiskIOCounters> {
+  const result = new Map<string, DiskIOCounters>();
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/);
+    if (parts.length < 8) continue;
+    const device = parts[2];
+    const readsCompleted = Number(parts[3]);
+    const writesCompleted = Number(parts[7]);
+    if (
+      !device ||
+      !Number.isFinite(readsCompleted) ||
+      readsCompleted < 0 ||
+      !Number.isFinite(writesCompleted) ||
+      writesCompleted < 0
+    ) {
+      continue;
+    }
+    result.set(device, { readsCompleted, writesCompleted });
+  }
+  return result;
+}
+
+export class PerDiskIOTracker {
+  private prevTimestampMs: number | null = null;
+  private prevCounters = new Map<string, DiskIOCounters>();
+  private lastRates = new Map<string, DiskIOInfo>();
+  private readonly minIntervalMs: number;
+
+  constructor(minIntervalMs = 250) {
+    this.minIntervalMs = minIntervalMs;
+  }
+
+  sample(
+    counters: ReadonlyMap<string, DiskIOCounters>,
+    nowMs: number = performance.now(),
+  ): Map<string, DiskIOInfo> {
+    if (this.prevTimestampMs === null) {
+      this.prevTimestampMs = nowMs;
+      this.prevCounters = new Map(counters);
+      const initial = new Map<string, DiskIOInfo>();
+      for (const device of counters.keys()) {
+        initial.set(device, { ...ZERO_DISK_IO });
+      }
+      this.lastRates = initial;
+      return new Map(initial);
+    }
+
+    const elapsedMs = nowMs - this.prevTimestampMs;
+    if (elapsedMs < 0) {
+      this.prevTimestampMs = nowMs;
+      this.prevCounters = new Map(counters);
+      return new Map(this.lastRates);
+    }
+
+    if (elapsedMs < this.minIntervalMs) {
+      return new Map(this.lastRates);
+    }
+
+    const elapsedSec = elapsedMs / 1000;
+    const nextRates = new Map<string, DiskIOInfo>();
+
+    for (const [device, curr] of counters) {
+      const prev = this.prevCounters.get(device);
+      if (!prev) {
+        nextRates.set(device, { ...ZERO_DISK_IO });
+        continue;
+      }
+      const readDelta = Math.max(0, curr.readsCompleted - prev.readsCompleted);
+      const writeDelta = Math.max(0, curr.writesCompleted - prev.writesCompleted);
+      nextRates.set(device, {
+        totalIO_sec: Math.round((readDelta + writeDelta) / elapsedSec),
+        readIO_sec: Math.round(readDelta / elapsedSec),
+        writeIO_sec: Math.round(writeDelta / elapsedSec),
+      });
+    }
+
+    this.prevTimestampMs = nowMs;
+    this.prevCounters = new Map(counters);
+    this.lastRates = nextRates;
+    return new Map(nextRates);
+  }
+}
+
+const perDiskIOTracker = new PerDiskIOTracker();
+
+function readPerDiskIO(): Map<string, DiskIOInfo> {
+  try {
+    const content = readFileSync("/proc/diskstats", "utf8");
+    return perDiskIOTracker.sample(parseProcDiskstats(content));
+  } catch {
+    return new Map();
+  }
+}
+
 export function computeDiskStats(
   params: ComputeDiskStatsParams,
 ): { disks: DiskInfo[]; diskIO: DiskIOInfo } {
@@ -437,6 +546,7 @@ export function computeDiskStats(
       .filter((d) => d.totalSize > 0 && layoutKeys.has(d.device))
       .map((d) => {
         const clampedUsed = Math.min(d.used, d.totalSize);
+        const io = params.perDiskIO?.get(d.device) ?? ZERO_DISK_IO;
         return {
           device: d.device,
           name: d.name,
@@ -444,6 +554,11 @@ export function computeDiskStats(
           totalSize: Math.round((d.totalSize / 1024 / 1024 / 1024) * 10) / 10,
           used: Math.round((clampedUsed / 1024 / 1024 / 1024) * 10) / 10,
           usePercent: Math.min(Math.round((clampedUsed / d.totalSize) * 100), 100),
+          io: {
+            totalIO_sec: io.totalIO_sec,
+            readIO_sec: io.readIO_sec,
+            writeIO_sec: io.writeIO_sec,
+          },
         };
       }),
     diskIO: params.disksIO
@@ -462,8 +577,9 @@ async function getDiskStats() {
     si.diskLayout().catch(() => []),
     si.disksIO().catch(() => null),
   ]);
+  const perDiskIO = readPerDiskIO();
 
-  return computeDiskStats({ fsSize, diskLayout, disksIO });
+  return computeDiskStats({ fsSize, diskLayout, disksIO, perDiskIO });
 }
 
 export async function getStats(): Promise<SystemStats> {
