@@ -730,16 +730,16 @@ export function createSecurityAiRouter(
     // Register all three providers with an isolated empty env so configured
     // providers run in canonical fallback order while unconfigured ones render
     // as "unconfigured" in AI Settings and are automatically skipped on fallback.
-    // Leave `allow` unset by default so live model discovery exposes every
-    // provider model without filtering; only apply `allow` on OpenCode Go when
-    // an operator explicitly configures `ai.opencodeGoAllow`.
+    // Leave `allow` and `models` unset by default so live model discovery exposes
+    // only the real models each provider serves (falling back to @pelen/kit's
+    // known catalog automatically when offline); only apply `allow` on OpenCode Go
+    // when an operator explicitly configures `ai.opencodeGoAllow`.
     providers.push(
       opencodeGo({
         id: "opencode-go",
         ...(goKey ? { apiKey: goKey } : {}),
         defaultModel: DEFAULT_GO_MODEL,
-        ...(explicitGoAllow ? { allow: explicitGoAllow } : {}),
-        models: modelDefs(goSeedModels),
+        ...(explicitGoAllow ? { allow: explicitGoAllow, models: modelDefs(explicitGoAllow) } : {}),
         headers,
         fetch: createSafeFetcher("https://opencode.ai", config.fetcher),
       }),
@@ -747,7 +747,6 @@ export function createSecurityAiRouter(
         id: "openai",
         ...(openaiKey ? { apiKey: openaiKey } : {}),
         defaultModel: "gpt-6-luna",
-        models: modelDefs(openAiSeedModels),
         headers,
         fetch: createSafeFetcher("https://api.openai.com", config.fetcher, {
           disableReasoningOnToolTurns: true,
@@ -757,7 +756,6 @@ export function createSecurityAiRouter(
         id: "anthropic",
         ...(anthropicKey ? { apiKey: anthropicKey } : {}),
         defaultModel: "claude-haiku-5-5",
-        models: modelDefs(anthropicSeedModels),
         headers,
         fetch: createSafeFetcher("https://api.anthropic.com", config.fetcher),
       }),
