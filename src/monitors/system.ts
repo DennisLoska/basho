@@ -688,6 +688,7 @@ export interface NativeGpuController {
   model?: string;
   name?: string;
   vendor?: string;
+  busAddress?: string;
   vram?: number | null;
   memoryTotal?: number | null;
   memoryUsed?: number | null;
@@ -703,6 +704,11 @@ export interface ReadNativeGpusDeps {
   runNvidiaSmi?: () => string | null;
 }
 
+interface NvidiaSmiRow {
+  gpu: GpuTelemetry;
+  busId: string | null;
+}
+
 function hasValidUtilization(ctrl: NativeGpuController): boolean {
   return typeof ctrl.utilizationGpu === "number" && Number.isFinite(ctrl.utilizationGpu);
 }
@@ -713,6 +719,33 @@ function controllerVendor(ctrl: NativeGpuController): GpuVendor {
 
 function isNvidiaController(ctrl: NativeGpuController): boolean {
   return controllerVendor(ctrl) === "nvidia";
+}
+
+function normalizePciBusId(raw: string | undefined): string | null {
+  const cleaned = (raw ?? "").trim().toLowerCase().replace(/^pci:/, "");
+  if (!cleaned || cleaned === "n/a" || cleaned === "[n/a]" || cleaned === "[not supported]") {
+    return null;
+  }
+  const parts = cleaned.split(":");
+  if (parts.length === 3) {
+    const domain = parts[0]!.replace(/^0+/, "") || "0";
+    const bus = parts[1]!.padStart(2, "0");
+    return `${domain}:${bus}:${parts[2]!}`;
+  }
+  if (parts.length === 2) {
+    const bus = parts[0]!.padStart(2, "0");
+    return `0:${bus}:${parts[1]!}`;
+  }
+  return cleaned;
+}
+
+function normalizeGpuName(raw: string | undefined): string | null {
+  const normalized = (raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^nvidia\s+(?:corporation\s+)?/, "")
+    .replace(/\s+/g, " ");
+  return normalized.length > 0 ? normalized : null;
 }
 
 function mapGraphicsController(ctrl: NativeGpuController, index: number): GpuTelemetry {
@@ -742,7 +775,7 @@ function mapGraphicsController(ctrl: NativeGpuController, index: number): GpuTel
   return entry;
 }
 
-function probeNvidiaSmi(runNvidiaSmi?: () => string | null): GpuTelemetry[] {
+function probeNvidiaSmi(runNvidiaSmi?: () => string | null): NvidiaSmiRow[] {
   try {
     let stdout: string | null;
     if (runNvidiaSmi) {
@@ -750,7 +783,7 @@ function probeNvidiaSmi(runNvidiaSmi?: () => string | null): GpuTelemetry[] {
     } else {
       const proc = Bun.spawnSync([
         "nvidia-smi",
-        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed",
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,pci.bus_id",
         "--format=csv,noheader,nounits",
       ]);
       stdout = proc.exitCode === 0 ? proc.stdout.toString() : null;
@@ -762,7 +795,7 @@ function probeNvidiaSmi(runNvidiaSmi?: () => string | null): GpuTelemetry[] {
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
 
-    const gpus: GpuTelemetry[] = [];
+    const rows: NvidiaSmiRow[] = [];
     for (let i = 0; i < lines.length; i += 1) {
       const parts = lines[i]!.split(",").map((p) => p.trim());
       if (parts.length < 5) continue;
@@ -773,7 +806,7 @@ function probeNvidiaSmi(runNvidiaSmi?: () => string | null): GpuTelemetry[] {
       const util = num(1) ?? 0;
       const usedMiB = num(2) ?? 0;
       const totalMiB = num(3) ?? 0;
-      const gpuIndex = gpus.length;
+      const gpuIndex = rows.length;
       const gpu: GpuTelemetry = {
         index: gpuIndex,
         name: parts[0] || `NVIDIA GPU ${gpuIndex}`,
@@ -790,12 +823,120 @@ function probeNvidiaSmi(runNvidiaSmi?: () => string | null): GpuTelemetry[] {
       if (powerLimit !== undefined) gpu.powerLimitWatts = round1(powerLimit);
       const fan = num(7);
       if (fan !== undefined) gpu.fanPercent = Math.max(0, Math.min(100, round1(fan)));
-      gpus.push(gpu);
+      rows.push({
+        gpu,
+        busId: normalizePciBusId(parts[8]),
+      });
     }
-    return gpus;
+    return rows;
   } catch {
     return [];
   }
+}
+
+function mergeNvidiaSmiRows(
+  controllers: NativeGpuController[],
+  smiRows: NvidiaSmiRow[],
+): GpuTelemetry[] {
+  if (controllers.length === 0) {
+    return smiRows.map((row, index) => ({ ...row.gpu, index }));
+  }
+
+  const nvidiaIndices: number[] = [];
+  for (let i = 0; i < controllers.length; i += 1) {
+    if (isNvidiaController(controllers[i]!)) {
+      nvidiaIndices.push(i);
+    }
+  }
+
+  const matchedRowByController = new Map<number, NvidiaSmiRow>();
+  const usedRowIndices = new Set<number>();
+
+  // Priority 1: Match by normalized PCI bus ID.
+  for (const cIdx of nvidiaIndices) {
+    const ctrlBusId = normalizePciBusId(controllers[cIdx]!.busAddress);
+    if (!ctrlBusId) continue;
+    for (let rIdx = 0; rIdx < smiRows.length; rIdx += 1) {
+      if (usedRowIndices.has(rIdx)) continue;
+      if (smiRows[rIdx]!.busId === ctrlBusId) {
+        matchedRowByController.set(cIdx, smiRows[rIdx]!);
+        usedRowIndices.add(rIdx);
+        break;
+      }
+    }
+  }
+
+  // Priority 2: Match by normalized GPU model name, prioritizing controllers missing utilization.
+  const unmatchedByPriority = [
+    ...nvidiaIndices.filter(
+      (cIdx) => !matchedRowByController.has(cIdx) && !hasValidUtilization(controllers[cIdx]!),
+    ),
+    ...nvidiaIndices.filter(
+      (cIdx) => !matchedRowByController.has(cIdx) && hasValidUtilization(controllers[cIdx]!),
+    ),
+  ];
+
+  for (const cIdx of unmatchedByPriority) {
+    const ctrl = controllers[cIdx]!;
+    const ctrlName = normalizeGpuName(ctrl.model || ctrl.name);
+    if (!ctrlName) continue;
+    const ctrlBusId = normalizePciBusId(ctrl.busAddress);
+    for (let rIdx = 0; rIdx < smiRows.length; rIdx += 1) {
+      if (usedRowIndices.has(rIdx)) continue;
+      const row = smiRows[rIdx]!;
+      if (ctrlBusId !== null && row.busId !== null && ctrlBusId !== row.busId) continue;
+      if (normalizeGpuName(row.gpu.name) === ctrlName) {
+        matchedRowByController.set(cIdx, row);
+        usedRowIndices.add(rIdx);
+        break;
+      }
+    }
+  }
+
+  // Priority 3: Positional fallback only for NVIDIA controllers still missing utilization.
+  const remainingMissing = nvidiaIndices.filter(
+    (cIdx) => !matchedRowByController.has(cIdx) && !hasValidUtilization(controllers[cIdx]!),
+  );
+  const unusedRowIndices: number[] = [];
+  for (let rIdx = 0; rIdx < smiRows.length; rIdx += 1) {
+    if (!usedRowIndices.has(rIdx)) {
+      unusedRowIndices.push(rIdx);
+    }
+  }
+  if (remainingMissing.length > 0 && unusedRowIndices.length >= remainingMissing.length) {
+    for (const cIdx of remainingMissing) {
+      const ctrlBusId = normalizePciBusId(controllers[cIdx]!.busAddress);
+      const matchIdx = unusedRowIndices.find((rIdx) => {
+        if (usedRowIndices.has(rIdx)) return false;
+        const rowBusId = smiRows[rIdx]!.busId;
+        return !(ctrlBusId !== null && rowBusId !== null && ctrlBusId !== rowBusId);
+      });
+      if (matchIdx !== undefined) {
+        matchedRowByController.set(cIdx, smiRows[matchIdx]!);
+        usedRowIndices.add(matchIdx);
+      }
+    }
+  }
+
+  const merged: GpuTelemetry[] = [];
+  for (let i = 0; i < controllers.length; i += 1) {
+    const matched = matchedRowByController.get(i);
+    if (matched) {
+      merged.push({ ...matched.gpu, index: merged.length });
+    } else {
+      merged.push(mapGraphicsController(controllers[i]!, merged.length));
+    }
+  }
+
+  const extraRowsAllowed = Math.max(0, smiRows.length - nvidiaIndices.length);
+  let extraAppended = 0;
+  for (let rIdx = 0; rIdx < smiRows.length && extraAppended < extraRowsAllowed; rIdx += 1) {
+    if (usedRowIndices.has(rIdx)) continue;
+    merged.push({ ...smiRows[rIdx]!.gpu, index: merged.length });
+    extraAppended += 1;
+  }
+
+  return merged;
 }
 
 export async function readNativeGpus(deps: ReadNativeGpusDeps = {}): Promise<GpuTelemetry[]> {
@@ -818,29 +959,9 @@ export async function readNativeGpus(deps: ReadNativeGpusDeps = {}): Promise<Gpu
     rawControllers.some((ctrl) => isNvidiaController(ctrl) && !hasValidUtilization(ctrl));
 
   if (needsNvidiaSmi) {
-    const nvidiaGpus = probeNvidiaSmi(deps.runNvidiaSmi);
-    if (nvidiaGpus.length > 0) {
-      if (controllers.length === 0) {
-        return nvidiaGpus.map((gpu, index) => ({ ...gpu, index }));
-      }
-      const merged: GpuTelemetry[] = [];
-      let nvidiaCursor = 0;
-      for (const ctrl of controllers) {
-        if (isNvidiaController(ctrl)) {
-          const replacement = nvidiaGpus[nvidiaCursor];
-          if (replacement) {
-            merged.push({ ...replacement, index: merged.length });
-            nvidiaCursor += 1;
-          }
-        } else {
-          merged.push(mapGraphicsController(ctrl, merged.length));
-        }
-      }
-      while (nvidiaCursor < nvidiaGpus.length) {
-        merged.push({ ...nvidiaGpus[nvidiaCursor]!, index: merged.length });
-        nvidiaCursor += 1;
-      }
-      return merged;
+    const nvidiaRows = probeNvidiaSmi(deps.runNvidiaSmi);
+    if (nvidiaRows.length > 0) {
+      return mergeNvidiaSmiRows(controllers, nvidiaRows);
     }
   }
 

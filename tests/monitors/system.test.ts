@@ -1056,4 +1056,219 @@ describe("readNativeGpus", () => {
       utilizationPercent: 42,
     });
   });
+
+  test("preserves unmatched NVIDIA controllers with valid telemetry when nvidia-smi returns partial output", async () => {
+    const gpus = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            model: "NVIDIA GeForce RTX 4090",
+            vendor: "NVIDIA Corporation",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 6144,
+            utilizationGpu: 38,
+            temperatureGpu: 61,
+            powerDraw: 195,
+            powerLimit: 450,
+            fanSpeed: 40,
+          },
+          {
+            model: "NVIDIA GeForce RTX 3090",
+            vendor: "NVIDIA Corporation",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 2048,
+            utilizationGpu: undefined,
+          },
+        ],
+      }),
+      runNvidiaSmi: () =>
+        "NVIDIA GeForce RTX 3090, 72, 10240, 24576, 69, 285.5, 350.0, 64\n",
+    });
+
+    expect(gpus).toEqual([
+      {
+        index: 0,
+        name: "NVIDIA GeForce RTX 4090",
+        vendor: "nvidia",
+        utilizationPercent: 38,
+        vramUsedBytes: 6144 * 1024 * 1024,
+        vramTotalBytes: 24576 * 1024 * 1024,
+        temperatureC: 61,
+        powerWatts: 195,
+        powerLimitWatts: 450,
+        fanPercent: 40,
+      },
+      {
+        index: 1,
+        name: "NVIDIA GeForce RTX 3090",
+        vendor: "nvidia",
+        utilizationPercent: 72,
+        vramUsedBytes: 10240 * 1024 * 1024,
+        vramTotalBytes: 24576 * 1024 * 1024,
+        temperatureC: 69,
+        powerWatts: 285.5,
+        powerLimitWatts: 350,
+        fanPercent: 64,
+      },
+    ]);
+  });
+
+  test("matches identical NVIDIA GPU models by normalized PCI bus ID", async () => {
+    const partialBusMatch = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            model: "NVIDIA GeForce RTX 4090",
+            vendor: "NVIDIA Corporation",
+            busAddress: "0000:01:00.0",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 4096,
+            utilizationGpu: 27,
+            temperatureGpu: 54,
+          },
+          {
+            model: "NVIDIA GeForce RTX 4090",
+            vendor: "NVIDIA Corporation",
+            busAddress: "0000:0A:00.0",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 1024,
+            utilizationGpu: undefined,
+          },
+        ],
+      }),
+      runNvidiaSmi: () =>
+        "NVIDIA GeForce RTX 4090, 84, 16384, 24576, 73, 360.0, 450.0, 71, 00000000:0a:00.0\n",
+    });
+
+    expect(partialBusMatch).toEqual([
+      {
+        index: 0,
+        name: "NVIDIA GeForce RTX 4090",
+        vendor: "nvidia",
+        utilizationPercent: 27,
+        vramUsedBytes: 4096 * 1024 * 1024,
+        vramTotalBytes: 24576 * 1024 * 1024,
+        temperatureC: 54,
+      },
+      {
+        index: 1,
+        name: "NVIDIA GeForce RTX 4090",
+        vendor: "nvidia",
+        utilizationPercent: 84,
+        vramUsedBytes: 16384 * 1024 * 1024,
+        vramTotalBytes: 24576 * 1024 * 1024,
+        temperatureC: 73,
+        powerWatts: 360,
+        powerLimitWatts: 450,
+        fanPercent: 71,
+      },
+    ]);
+
+    const reversedBusMatch = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            model: "NVIDIA GeForce RTX 4090",
+            vendor: "NVIDIA Corporation",
+            busAddress: "01:00.0",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 2048,
+            utilizationGpu: undefined,
+          },
+          {
+            model: "NVIDIA GeForce RTX 4090",
+            vendor: "NVIDIA Corporation",
+            busAddress: "0000:02:00.0",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 8192,
+            utilizationGpu: undefined,
+          },
+        ],
+      }),
+      runNvidiaSmi: () =>
+        [
+          "NVIDIA GeForce RTX 4090, 91, 20480, 24576, 76, 390.0, 450.0, 80, 00000000:02:00.0",
+          "NVIDIA GeForce RTX 4090, 15, 2048, 24576, 48, 95.0, 450.0, 30, 00000000:01:00.0",
+        ].join("\n"),
+    });
+
+    expect(reversedBusMatch.map((g) => ({ index: g.index, util: g.utilizationPercent, temp: g.temperatureC }))).toEqual([
+      { index: 0, util: 15, temp: 48 },
+      { index: 1, util: 91, temp: 76 },
+    ]);
+  });
+
+  test("falls back by order only for missing-utilization NVIDIA controllers and appends extra nvidia-smi rows when nvidia-smi has more GPUs", async () => {
+    const positionalForMissingOnly = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            model: "NVIDIA GeForce RTX 4090",
+            vendor: "NVIDIA Corporation",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 4096,
+            utilizationGpu: 33,
+            temperatureGpu: 58,
+          },
+          {
+            model: "NVIDIA Device 2204",
+            vendor: "NVIDIA Corporation",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 1024,
+            utilizationGpu: undefined,
+          },
+        ],
+      }),
+      runNvidiaSmi: () =>
+        "NVIDIA GeForce RTX 3090, 66, 8192, 24576, 65, 250.0, 350.0, 55\n",
+    });
+
+    expect(positionalForMissingOnly).toHaveLength(2);
+    expect(positionalForMissingOnly[0]).toMatchObject({
+      index: 0,
+      name: "NVIDIA GeForce RTX 4090",
+      utilizationPercent: 33,
+      temperatureC: 58,
+    });
+    expect(positionalForMissingOnly[1]).toMatchObject({
+      index: 1,
+      name: "NVIDIA GeForce RTX 3090",
+      utilizationPercent: 66,
+      temperatureC: 65,
+    });
+
+    const extraSmiGpu = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            model: "NVIDIA GeForce RTX 4090",
+            vendor: "NVIDIA Corporation",
+            busAddress: "0000:01:00.0",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 4096,
+            utilizationGpu: undefined,
+          },
+        ],
+      }),
+      runNvidiaSmi: () =>
+        [
+          "NVIDIA GeForce RTX 4090, 44, 6144, 24576, 62, 210.0, 450.0, 45, 00000000:01:00.0",
+          "NVIDIA GeForce RTX 3090, 77, 12288, 24576, 70, 300.0, 350.0, 68, 00000000:02:00.0",
+        ].join("\n"),
+    });
+
+    expect(extraSmiGpu.map((g) => ({ index: g.index, name: g.name, util: g.utilizationPercent }))).toEqual([
+      { index: 0, name: "NVIDIA GeForce RTX 4090", util: 44 },
+      { index: 1, name: "NVIDIA GeForce RTX 3090", util: 77 },
+    ]);
+  });
 });
