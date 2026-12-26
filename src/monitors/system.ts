@@ -713,6 +713,10 @@ function hasValidUtilization(ctrl: NativeGpuController): boolean {
   return typeof ctrl.utilizationGpu === "number" && Number.isFinite(ctrl.utilizationGpu);
 }
 
+function isUsableGraphicsController(ctrl: NativeGpuController): boolean {
+  return (ctrl.vram ?? 0) > 0 || (ctrl.memoryTotal ?? 0) > 0 || hasValidUtilization(ctrl);
+}
+
 function controllerVendor(ctrl: NativeGpuController): GpuVendor {
   return inferGpuVendor(`${ctrl.vendor ?? ""} ${ctrl.model ?? ""} ${ctrl.name ?? ""}`);
 }
@@ -746,6 +750,37 @@ function normalizeGpuName(raw: string | undefined): string | null {
     .replace(/^nvidia\s+(?:corporation\s+)?/, "")
     .replace(/\s+/g, " ");
   return normalized.length > 0 ? normalized : null;
+}
+
+const GENERIC_GPU_NAME_PATTERN =
+  /^(?:nvidia|nvidia corporation|nvidia gpu(?:\s+\d+)?|gpu(?:\s+\d+)?|(?:nvidia(?:\s+corporation)?\s+)?device\s+[0-9a-f]+)$/i;
+
+function isGenericGpuName(name: string): boolean {
+  return name.length === 0 || GENERIC_GPU_NAME_PATTERN.test(name);
+}
+
+function containsTokenSubstring(haystack: string, needle: string): boolean {
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`).test(haystack);
+}
+
+function isCompatibleGpuModel(ctrlName: string, rowName: string): boolean {
+  const cleanCtrl = ctrlName.trim().toLowerCase().replace(/\s+/g, " ");
+  const cleanRow = rowName.trim().toLowerCase().replace(/\s+/g, " ");
+  if (isGenericGpuName(cleanCtrl) || isGenericGpuName(cleanRow)) {
+    return true;
+  }
+
+  const normCtrl = normalizeGpuName(cleanCtrl);
+  const normRow = normalizeGpuName(cleanRow);
+  if (!normCtrl || !normRow) {
+    return true;
+  }
+  if (normCtrl === normRow) {
+    return true;
+  }
+
+  return containsTokenSubstring(normCtrl, normRow) || containsTokenSubstring(normRow, normCtrl);
 }
 
 function mapGraphicsController(ctrl: NativeGpuController, index: number): GpuTelemetry {
@@ -905,11 +940,15 @@ function mergeNvidiaSmiRows(
   }
   if (remainingMissing.length > 0 && unusedRowIndices.length >= remainingMissing.length) {
     for (const cIdx of remainingMissing) {
-      const ctrlBusId = normalizePciBusId(controllers[cIdx]!.busAddress);
+      const ctrl = controllers[cIdx]!;
+      const ctrlBusId = normalizePciBusId(ctrl.busAddress);
+      const ctrlName = ctrl.model || ctrl.name || "";
       const matchIdx = unusedRowIndices.find((rIdx) => {
         if (usedRowIndices.has(rIdx)) return false;
-        const rowBusId = smiRows[rIdx]!.busId;
-        return !(ctrlBusId !== null && rowBusId !== null && ctrlBusId !== rowBusId);
+        const row = smiRows[rIdx]!;
+        const rowBusId = row.busId;
+        if (ctrlBusId !== null && rowBusId !== null && ctrlBusId !== rowBusId) return false;
+        return isCompatibleGpuModel(ctrlName, row.gpu.name);
       });
       if (matchIdx !== undefined) {
         matchedRowByController.set(cIdx, smiRows[matchIdx]!);
@@ -918,22 +957,27 @@ function mergeNvidiaSmiRows(
     }
   }
 
+  const matchedBusIds = new Set<string>();
   const merged: GpuTelemetry[] = [];
   for (let i = 0; i < controllers.length; i += 1) {
+    const ctrl = controllers[i]!;
     const matched = matchedRowByController.get(i);
     if (matched) {
       merged.push({ ...matched.gpu, index: merged.length });
-    } else {
-      merged.push(mapGraphicsController(controllers[i]!, merged.length));
+      if (matched.busId !== null) matchedBusIds.add(matched.busId);
+      const ctrlBusId = normalizePciBusId(ctrl.busAddress);
+      if (ctrlBusId !== null) matchedBusIds.add(ctrlBusId);
+    } else if (isUsableGraphicsController(ctrl)) {
+      merged.push(mapGraphicsController(ctrl, merged.length));
     }
   }
 
-  const extraRowsAllowed = Math.max(0, smiRows.length - nvidiaIndices.length);
-  let extraAppended = 0;
-  for (let rIdx = 0; rIdx < smiRows.length && extraAppended < extraRowsAllowed; rIdx += 1) {
+  for (let rIdx = 0; rIdx < smiRows.length; rIdx += 1) {
     if (usedRowIndices.has(rIdx)) continue;
-    merged.push({ ...smiRows[rIdx]!.gpu, index: merged.length });
-    extraAppended += 1;
+    const row = smiRows[rIdx]!;
+    if (row.busId !== null && matchedBusIds.has(row.busId)) continue;
+    merged.push({ ...row.gpu, index: merged.length });
+    if (row.busId !== null) matchedBusIds.add(row.busId);
   }
 
   return merged;
@@ -945,10 +989,7 @@ export async function readNativeGpus(deps: ReadNativeGpusDeps = {}): Promise<Gpu
   try {
     const graphics = await (deps.readGraphics ? deps.readGraphics() : si.graphics());
     rawControllers = graphics.controllers;
-    controllers = rawControllers.filter(
-      (ctrl) =>
-        (ctrl.vram ?? 0) > 0 || (ctrl.memoryTotal ?? 0) > 0 || hasValidUtilization(ctrl),
-    );
+    controllers = rawControllers.filter(isUsableGraphicsController);
   } catch {
     rawControllers = [];
     controllers = [];
@@ -961,7 +1002,7 @@ export async function readNativeGpus(deps: ReadNativeGpusDeps = {}): Promise<Gpu
   if (needsNvidiaSmi) {
     const nvidiaRows = probeNvidiaSmi(deps.runNvidiaSmi);
     if (nvidiaRows.length > 0) {
-      return mergeNvidiaSmiRows(controllers, nvidiaRows);
+      return mergeNvidiaSmiRows(rawControllers, nvidiaRows);
     }
   }
 
