@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Accessor } from "solid-js";
+import { createAuthorizedPelenFetch } from "../../web/src/lib/pelen-fetch";
 import type {
   AlertChannel,
   CriterionId,
@@ -59,6 +60,8 @@ interface SecurityStoreLike {
   triggerScan: () => Promise<ActionResultLike>;
   updateMode: (mode: LockdownMode) => Promise<ActionResultLike>;
   saveSettings: () => Promise<ActionResultLike>;
+  saveAuditSystemPrompt: (systemPrompt: string | null) => Promise<ActionResultLike>;
+  resetAuditSystemPrompt: () => Promise<ActionResultLike>;
   sendTestAlert: (channel?: AlertChannel) => Promise<ActionResultLike>;
   approveProposal: (id: string, revision: number) => Promise<ActionResultLike>;
   dismissAlert: (id: string) => Promise<ActionResultLike>;
@@ -121,6 +124,8 @@ function makeView(overrides: Partial<SecurityViewDto> = {}): SecurityViewDto {
         systemd_health: true,
         process_and_timers: true,
       },
+      aiSystemPrompt: null,
+      defaultAiSystemPrompt: "Default security audit prompt.",
     },
     aiStatus: "ready",
     scanRunning: false,
@@ -581,6 +586,8 @@ describe("web/src/stores/security hardening", () => {
               systemd_health: true,
               process_and_timers: true,
             },
+            aiSystemPrompt: null,
+            defaultAiSystemPrompt: "Default security audit prompt.",
           },
         }),
       }),
@@ -1803,5 +1810,112 @@ describe("web/src/stores/security hardening", () => {
   test("AppShell brand uses the /favicon.svg app icon instead of generic IconMonitor", () => {
     const appSource = readFileSync(join(process.cwd(), "web/src/App.tsx"), "utf8");
     expect(appSource).toContain('src="/favicon.svg"');
+  });
+
+  test("navigating to /settings hydrates status and saves/resets the audit system prompt with CSRF", async () => {
+    installMockBrowser();
+    const recorded: Array<{ url: string; method: string; csrf: string | null; body?: string }> = [];
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      recorded.push({
+        url,
+        method,
+        csrf: headers.get("x-csrf-token"),
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+
+      if (url === "/api/security/session") {
+        return jsonResponse(makeSession({ csrfToken: "csrf-prompt-1" }));
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView());
+      }
+      if (url === "/api/security/prompt" && method === "PUT") {
+        return jsonResponse({
+          ok: true,
+          message: "Audit system prompt saved.",
+          systemPrompt: "Custom prompt text",
+          defaultSystemPrompt: "Default security audit prompt.",
+          csrfToken: "csrf-prompt-2",
+          view: makeView({
+            settings: {
+              ...makeView().settings,
+              aiSystemPrompt: "Custom prompt text",
+            },
+          }),
+        });
+      }
+      if (url === "/api/security/prompt" && method === "DELETE") {
+        return jsonResponse({
+          ok: true,
+          message: "Audit system prompt reset to default.",
+          systemPrompt: null,
+          defaultSystemPrompt: "Default security audit prompt.",
+          csrfToken: "csrf-prompt-3",
+          view: makeView({
+            settings: {
+              ...makeView().settings,
+              aiSystemPrompt: null,
+            },
+          }),
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const { store } = createTestStore("/settings");
+    await flushMicrotasks();
+
+    expect(store.view()?.settings.aiSystemPrompt).toBeNull();
+    expect(store.view()?.settings.defaultAiSystemPrompt).toBe("Default security audit prompt.");
+
+    const saveRes = await store.saveAuditSystemPrompt("Custom prompt text");
+    expect(saveRes.ok).toBe(true);
+    expect(store.view()?.settings.aiSystemPrompt).toBe("Custom prompt text");
+    expect(store.csrfToken()).toBe("csrf-prompt-2");
+    expect(recorded.find((r) => r.method === "PUT")?.csrf).toBe("csrf-prompt-1");
+
+    const resetRes = await store.resetAuditSystemPrompt();
+    expect(resetRes.ok).toBe(true);
+    expect(store.view()?.settings.aiSystemPrompt).toBeNull();
+    expect(store.csrfToken()).toBe("csrf-prompt-3");
+    expect(recorded.find((r) => r.method === "DELETE")?.csrf).toBe("csrf-prompt-2");
+  });
+
+  test("createAuthorizedPelenFetch attaches X-CSRF-Token on unsafe methods and omits it on GET", async () => {
+    installMockBrowser();
+    const seen: Array<{ url: string; method: string; csrf: string | null; credentials?: RequestInit["credentials"] }> = [];
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      seen.push({ url, method, csrf: headers.get("x-csrf-token"), credentials: init?.credentials });
+      if (url === "/api/security/session") {
+        return jsonResponse(makeSession({ csrfToken: "csrf-pelen-42" }));
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const { store } = createTestStore("/");
+    await flushMicrotasks();
+
+    const authorizedFetch = createAuthorizedPelenFetch(store);
+    await authorizedFetch("/api/ai/settings", { method: "GET" });
+    await authorizedFetch("/api/ai/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "openai", model: "gpt-6.2-sol" }),
+    });
+
+    const getCall = seen.find((entry) => entry.url === "/api/ai/settings" && entry.method === "GET");
+    const putCall = seen.find((entry) => entry.url === "/api/ai/settings" && entry.method === "PUT");
+    expect(getCall?.csrf).toBeNull();
+    expect(getCall?.credentials).toBe("same-origin");
+    expect(putCall?.csrf).toBe("csrf-pelen-42");
+    expect(putCall?.credentials).toBe("same-origin");
   });
 });

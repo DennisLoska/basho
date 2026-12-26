@@ -1,6 +1,7 @@
 import type {
   SecurityLoginResponseDto,
   SecurityMutationResponseDto,
+  SecurityPromptResponseDto,
   SecuritySessionDto,
   SecurityViewDto,
   ServicesResponseDto,
@@ -120,4 +121,47 @@ export async function postSecurityMutation(
     data,
     ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
   };
+}
+
+export async function saveSecurityPrompt(
+  systemPrompt: string | null,
+  csrfToken: string | null,
+  signal?: AbortSignal,
+): Promise<ApiResult<SecurityPromptResponseDto>> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  if (csrfToken) {
+    headers["X-CSRF-Token"] = csrfToken;
+  }
+  const res = await fetch("/api/security/prompt", {
+    method: "PUT",
+    credentials: "same-origin",
+    headers,
+    body: JSON.stringify({ systemPrompt }),
+    ...(signal ? { signal } : {}),
+  });
+  const data = await parseJsonSafe<SecurityPromptResponseDto>(res);
+  return { status: res.status, ok: res.ok, data };
+}
+
+export async function resetSecurityPrompt(
+  csrfToken: string | null,
+  signal?: AbortSignal,
+): Promise<ApiResult<SecurityPromptResponseDto>> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+  };
+  if (csrfToken) {
+    headers["X-CSRF-Token"] = csrfToken;
+  }
+  const res = await fetch("/api/security/prompt", {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers,
+    ...(signal ? { signal } : {}),
+  });
+  const data = await parseJsonSafe<SecurityPromptResponseDto>(res);
+  return { status: res.status, ok: res.ok, data };
 }

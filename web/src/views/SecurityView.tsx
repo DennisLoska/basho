@@ -5,7 +5,9 @@ import {
   AlertTitle,
   Badge,
   Button,
+  IconMessage,
   IconRefresh,
+  IconSliders,
   MetricCard,
   PageHeader,
   Skeleton,
@@ -27,10 +29,12 @@ import {
   formatUtcShort,
   isLanBoundExposure,
 } from "../lib/format";
+import { navigate } from "../lib/router";
 import type { SecurityStore } from "../stores/security";
 
 export interface SecurityViewProps {
   security: SecurityStore;
+  onOpenAuditorChat?: () => void;
 }
 
 type SecurityTabId = "containment" | "exposure" | "audit" | "activity";
@@ -167,6 +171,28 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
               <Badge variant="info">Demo mode</Badge>
             </Show>
           </span>
+        }
+        actions={
+          <div class="flex flex-wrap items-center gap-2">
+            <Show when={props.onOpenAuditorChat}>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => props.onOpenAuditorChat?.()}
+              >
+                <IconMessage size={14} />
+                <span>Ask Auditor</span>
+              </Button>
+            </Show>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => navigate("/settings")}
+            >
+              <IconSliders size={14} />
+              <span>AI Settings</span>
+            </Button>
+          </div>
         }
       />
 

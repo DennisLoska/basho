@@ -1,0 +1,286 @@
+import { createEffect, createMemo, createSignal, Show, type JSX } from "solid-js";
+import {
+  AiSettingsPanel,
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+  Field,
+  IconRefresh,
+  IconShield,
+  IconSliders,
+  PageHeader,
+  Skeleton,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+  Textarea,
+  toast,
+} from "@pelen/kit/ui";
+import type { SecurityStore } from "../stores/security";
+
+const MAX_PROMPT_CHARS = 8_000;
+
+export interface SettingsViewProps {
+  security: SecurityStore;
+  authorizedFetch: typeof fetch;
+}
+
+export function SettingsView(props: SettingsViewProps): JSX.Element {
+  const [activeTab, setActiveTab] = createSignal<"ai" | "prompt">("ai");
+  const [draftPrompt, setDraftPrompt] = createSignal("");
+  const [promptDirty, setPromptDirty] = createSignal(false);
+
+  const view = () => props.security.view();
+  const canMutate = () => props.security.canMutate();
+  const isSavingPrompt = () => props.security.isActionBusy("prompt");
+
+  const defaultPrompt = createMemo(() => view()?.settings.defaultAiSystemPrompt ?? "");
+  const savedCustomPrompt = createMemo(() => view()?.settings.aiSystemPrompt ?? null);
+  const effectiveSavedPrompt = createMemo(() => savedCustomPrompt() ?? defaultPrompt());
+  const isCustomized = createMemo(() => savedCustomPrompt() !== null);
+
+  createEffect(() => {
+    const saved = effectiveSavedPrompt();
+    if (!promptDirty() && saved.length > 0) {
+      setDraftPrompt(saved);
+    }
+  });
+
+  const promptValidationError = createMemo(() => {
+    const text = draftPrompt();
+    if (text.length > MAX_PROMPT_CHARS) {
+      return `System prompt must be at most ${MAX_PROMPT_CHARS} characters.`;
+    }
+    if (text.includes("\0")) {
+      return "System prompt must not contain NUL bytes.";
+    }
+    return undefined;
+  });
+
+  const hasUnsavedPromptChanges = createMemo(() => {
+    if (!promptDirty()) return false;
+    return draftPrompt().trim() !== effectiveSavedPrompt().trim();
+  });
+
+  const handlePromptInput = (value: string): void => {
+    setPromptDirty(true);
+    setDraftPrompt(value);
+  };
+
+  const handleDiscardPrompt = (): void => {
+    setPromptDirty(false);
+    setDraftPrompt(effectiveSavedPrompt());
+  };
+
+  const handleSavePrompt = async (event: SubmitEvent): Promise<void> => {
+    event.preventDefault();
+    if (!canMutate() || promptValidationError()) return;
+    const trimmed = draftPrompt().trim();
+    const isDefaultMatch = trimmed.length === 0 || trimmed === defaultPrompt().trim();
+    const result = await props.security.saveAuditSystemPrompt(
+      isDefaultMatch ? null : trimmed,
+    );
+    if (result.ok) {
+      setPromptDirty(false);
+      setDraftPrompt(isDefaultMatch ? defaultPrompt() : trimmed);
+    }
+  };
+
+  const handleResetPrompt = async (): Promise<void> => {
+    if (!canMutate()) return;
+    const result = await props.security.resetAuditSystemPrompt();
+    if (result.ok) {
+      setPromptDirty(false);
+      setDraftPrompt(defaultPrompt());
+    }
+  };
+
+  return (
+    <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6">
+      <PageHeader
+        title="Settings"
+        description="Configure the default AI model, fallback ladder, and security audit system prompt."
+      />
+
+      <Show when={props.security.session()?.authenticated && !canMutate()}>
+        <Alert variant="warning">
+          <IconShield size={16} />
+          <AlertTitle>Read-only session</AlertTitle>
+          <AlertDescription>
+            Settings changes require a direct loopback/Tailscale connection or an authenticated operator token.
+          </AlertDescription>
+        </Alert>
+      </Show>
+
+      <Tabs
+        value={activeTab()}
+        onChange={(value) => setActiveTab(value as "ai" | "prompt")}
+        class="gap-5"
+      >
+        <TabsList class="grid w-full grid-cols-2 sm:inline-flex sm:w-fit">
+          <TabsTrigger value="ai" class="justify-center gap-2 px-3">
+            <IconSliders size={14} />
+            <span>AI Model &amp; Providers</span>
+          </TabsTrigger>
+          <TabsTrigger value="prompt" class="justify-center gap-2 px-3">
+            <IconShield size={14} />
+            <span>Audit System Prompt</span>
+            <Show when={isCustomized()}>
+              <Badge variant="default" class="px-1.5 py-0 text-[10px]">
+                Custom
+              </Badge>
+            </Show>
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="ai">
+          <AiSettingsPanel
+            apiBase="/api"
+            fetch={props.authorizedFetch}
+            onSaveOverride={(override) => {
+              toast({
+                title: "Default AI model updated",
+                description: `Security audits and auditor chat now prefer ${override.provider}/${override.model}.`,
+                variant: "success",
+              });
+            }}
+            onResetOverride={() => {
+              toast({
+                title: "AI model reset",
+                description: "Reverted to deployment fallback defaults.",
+                variant: "success",
+              });
+            }}
+          />
+        </TabsContent>
+
+        <TabsContent value="prompt">
+          <Show
+            when={view()}
+            fallback={
+              <Show
+                when={props.security.loading()}
+                fallback={
+                  <Alert variant="destructive" class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex flex-col gap-1">
+                      <AlertTitle>Unable to load security audit prompt</AlertTitle>
+                      <AlertDescription>
+                        {props.security.error() ?? "Security status is currently unavailable."}
+                      </AlertDescription>
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void props.security.retry()}
+                    >
+                      <IconRefresh size={14} />
+                      <span>Retry</span>
+                    </Button>
+                  </Alert>
+                }
+              >
+                <Card>
+                  <CardHeader>
+                    <Skeleton class="h-5 w-52" />
+                    <Skeleton class="h-4 w-80" />
+                  </CardHeader>
+                  <CardContent>
+                    <Skeleton class="h-56 w-full rounded-lg" />
+                  </CardContent>
+                </Card>
+              </Show>
+            }
+          >
+            <Card>
+              <form onSubmit={handleSavePrompt}>
+                <CardHeader>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <CardTitle>Security Audit System Prompt</CardTitle>
+                    <div class="flex items-center gap-2">
+                      <Badge variant={isCustomized() ? "default" : "secondary"}>
+                        {isCustomized() ? "Customized" : "Default"}
+                      </Badge>
+                      <Show when={hasUnsavedPromptChanges()}>
+                        <Badge variant="warning">Unsaved changes</Badge>
+                      </Show>
+                    </div>
+                  </div>
+                  <CardDescription>
+                    Instructions sent to the read-only AI security analyst during scheduled, manual, and event-triggered scans.
+                  </CardDescription>
+                </CardHeader>
+
+                <CardContent class="flex flex-col gap-4">
+                  <Field
+                    label="Analyst System Prompt"
+                    description={`${draftPrompt().length} / ${MAX_PROMPT_CHARS} characters. Applies immediately on the next security scan.`}
+                    error={promptValidationError()}
+                  >
+                    {(field) => (
+                      <Textarea
+                        id={field.id}
+                        name="aiSystemPrompt"
+                        rows={11}
+                        disabled={!canMutate()}
+                        aria-describedby={field.describedBy}
+                        invalid={field.invalid}
+                        class="min-h-56 font-mono text-xs leading-relaxed"
+                        value={draftPrompt()}
+                        onInput={(e) => handlePromptInput(e.currentTarget.value)}
+                      />
+                    )}
+                  </Field>
+
+                  <Alert variant="info">
+                    <IconShield size={16} />
+                    <AlertTitle>Keep JSON verdict &amp; evidence citation instructions</AlertTitle>
+                    <AlertDescription>
+                      Preserve the structured JSON verdict format and evidence ID citation guidance so scan verdicts validate cleanly. Read-only evidence tool allowlists, evidence verification, and DeadMansSwitch containment guardrails remain enforced in code.
+                    </AlertDescription>
+                  </Alert>
+                </CardContent>
+
+                <CardFooter class="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={!canMutate() || (!isCustomized() && !hasUnsavedPromptChanges()) || isSavingPrompt()}
+                    onClick={() => void handleResetPrompt()}
+                  >
+                    Reset to Default
+                  </Button>
+                  <div class="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      disabled={!hasUnsavedPromptChanges() || isSavingPrompt()}
+                      onClick={handleDiscardPrompt}
+                    >
+                      Discard
+                    </Button>
+                    <Button
+                      type="submit"
+                      disabled={!canMutate() || Boolean(promptValidationError()) || !hasUnsavedPromptChanges()}
+                      loading={isSavingPrompt()}
+                    >
+                      Save Prompt
+                    </Button>
+                  </div>
+                </CardFooter>
+              </form>
+            </Card>
+          </Show>
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}

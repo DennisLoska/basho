@@ -1,31 +1,42 @@
 import { createEffect, createSignal, Match, Show, Switch, type JSX } from "solid-js";
+import { sseTransport } from "@pelen/kit/chat";
 import {
   AppShell,
   Badge,
   Button,
+  ChatLauncher,
+  ChatPanel,
+  ChatSidebar,
+  createPelenChat,
   createSystemTelemetry,
   EmptyState,
   IconCpu,
+  IconMessage,
   IconMonitor,
   IconServer,
   IconShield,
+  IconSliders,
   PelenApiProvider,
   SystemStatusStrip,
   ThemeSwitcher,
+  toast,
   Toaster,
   type NavSection,
 } from "@pelen/kit/ui";
 import { severityBadgeVariant } from "./lib/format";
+import { createAuthorizedPelenFetch } from "./lib/pelen-fetch";
 import { AppLink, currentPath, navigate, useHistorySync } from "./lib/router";
 import {
   createReconnectingTelemetryClient,
   type ReconnectingTelemetryState,
 } from "./lib/telemetry";
 import { createSecurityStore } from "./stores/security";
+import { AUDITOR_CHAT_SUGGESTIONS, ChatView } from "./views/ChatView";
 import { ResourcesView } from "./views/ResourcesView";
 import { SecurityLoginView } from "./views/SecurityLoginView";
 import { SecurityView } from "./views/SecurityView";
 import { ServicesView } from "./views/ServicesView";
+import { SettingsView } from "./views/SettingsView";
 
 function titleForPath(path: string): string {
   switch (path) {
@@ -35,6 +46,10 @@ function titleForPath(path: string): string {
       return "Services · Basho";
     case "/security":
       return "Security · Basho";
+    case "/chat":
+      return "Auditor Chat · Basho";
+    case "/settings":
+      return "Settings · Basho";
     case "/security/login":
       return "Security Login · Basho";
     default:
@@ -50,6 +65,7 @@ function AppContent(): JSX.Element {
       reconnecting: false,
       error: null,
     });
+  const [chatOpen, setChatOpen] = createSignal(false);
 
   const telemetry = createSystemTelemetry({
     client: createReconnectingTelemetryClient({
@@ -65,6 +81,32 @@ function AppContent(): JSX.Element {
   });
 
   const security = createSecurityStore(currentPath);
+  const authorizedFetch = createAuthorizedPelenFetch(security);
+
+  const auditorChat = createPelenChat({
+    transport: sseTransport({
+      apiBase: "/api",
+      fetch: authorizedFetch,
+    }),
+    onError: (err) => {
+      toast({
+        title: "Auditor chat error",
+        description: err.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const hideChatDrawer = () =>
+    currentPath() === "/chat" ||
+    currentPath() === "/security/login" ||
+    security.session()?.authenticated === false;
+
+  createEffect(() => {
+    if (hideChatDrawer() && chatOpen()) {
+      setChatOpen(false);
+    }
+  });
 
   createEffect(() => {
     if (typeof document !== "undefined") {
@@ -93,6 +135,8 @@ function AppContent(): JSX.Element {
             </Show>
           ),
         },
+        { href: "/chat", label: "Auditor Chat", icon: IconMessage },
+        { href: "/settings", label: "Settings", icon: IconSliders },
       ],
     },
   ];
@@ -160,11 +204,67 @@ function AppContent(): JSX.Element {
           </Match>
           <Match when={currentPath() === "/security"}>
             <Show when={security.session()?.authenticated !== false}>
-              <SecurityView security={security} />
+              <SecurityView
+                security={security}
+                onOpenAuditorChat={() => setChatOpen(true)}
+              />
+            </Show>
+          </Match>
+          <Match when={currentPath() === "/chat"}>
+            <Show when={security.session()?.authenticated !== false}>
+              <ChatView
+                chat={auditorChat}
+                authorizedFetch={authorizedFetch}
+                hostLabel={security.view()?.hostLabel}
+              />
+            </Show>
+          </Match>
+          <Match when={currentPath() === "/settings"}>
+            <Show when={security.session()?.authenticated !== false}>
+              <SettingsView
+                security={security}
+                authorizedFetch={authorizedFetch}
+              />
             </Show>
           </Match>
         </Switch>
       </AppShell>
+
+      <ChatLauncher
+        hidden={hideChatDrawer()}
+        open={chatOpen()}
+        onOpen={() => setChatOpen(true)}
+        label="Open Security Auditor"
+      />
+      <ChatSidebar
+        open={chatOpen() && !hideChatDrawer()}
+        onClose={() => setChatOpen(false)}
+        title="Security Auditor"
+        expandHref="/chat"
+        link={AppLink}
+        onNewChat={() => auditorChat.reset()}
+      >
+        <ChatPanel
+          chat={auditorChat}
+          variant="drawer"
+          showUsage
+          suggestions={AUDITOR_CHAT_SUGGESTIONS}
+          emptyState={
+            <div class="grid max-w-xs justify-items-center gap-2">
+              <IconShield size={24} class="text-primary" />
+              <p class="text-sm font-semibold text-foreground">
+                Ask the Security Auditor
+              </p>
+              <p class="text-xs text-muted-foreground">
+                Ask about findings, warnings, exposed ports, processes, or containment proposals.
+              </p>
+            </div>
+          }
+          composer={{
+            placeholder: "Ask about findings, processes, warnings...",
+          }}
+        />
+      </ChatSidebar>
       <Toaster placement="bottom-right" />
     </>
   );

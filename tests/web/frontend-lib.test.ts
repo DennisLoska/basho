@@ -49,6 +49,8 @@ function makeBaseView(overrides: Partial<SecurityViewDto> = {}): SecurityViewDto
         systemd_health: true,
         process_and_timers: true,
       },
+      aiSystemPrompt: null,
+      defaultAiSystemPrompt: "Default security audit prompt.",
     },
     aiStatus: "ready",
     scanRunning: false,

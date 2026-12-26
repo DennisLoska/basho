@@ -3,6 +3,7 @@ import { serveStatic } from "hono/bun";
 import type { SystemProbe } from "@pelen/kit/system/server";
 import { createBashoSystemProbe } from "./monitors/system";
 import { createPagesRouter } from "./routes/pages";
+import { createBashoPelenRouter } from "./routes/pelen";
 import { createSecurityRouter } from "./routes/security";
 import { createSseRouter } from "./routes/sse";
 import { createSystemRouter } from "./routes/system";
@@ -51,7 +52,9 @@ export function createServeOptions(params: {
       try {
         const url = new URL(request.url);
         if (
-          (url.pathname.startsWith("/sse/") || url.pathname === "/api/system/stream") &&
+          (url.pathname.startsWith("/sse/") ||
+            url.pathname === "/api/system/stream" ||
+            url.pathname === "/api/chat") &&
           typeof server.timeout === "function"
         ) {
           server.timeout(request, 0);
@@ -80,6 +83,15 @@ export function createApp(options: CreateAppOptions): BashoApp {
     createSystemRouter({
       probe: systemProbe,
       shutdownSignal: options.shutdownSignal,
+    }),
+  );
+
+  app.route(
+    "/api",
+    createBashoPelenRouter({
+      runtime: options.runtime,
+      auth: options.auth,
+      peer: resolvePeer,
     }),
   );
 

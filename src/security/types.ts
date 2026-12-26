@@ -234,10 +234,13 @@ export interface EnrolledWorkload {
   ports?: number[];
 }
 
+export const MAX_AI_SYSTEM_PROMPT_CHARS = 8_000;
+
 export interface RuntimeOverrides {
   mode?: LockdownMode;
   scanIntervalMinutes?: number;
   criteria?: Partial<Record<CriterionId, boolean>>;
+  aiSystemPrompt?: string | null;
 }
 
 export interface ProcessSettings {
@@ -258,6 +261,7 @@ export interface SecuritySettings {
     model?: string;
     baseURL?: string;
     opencodeGoAllow?: string[];
+    systemPrompt?: string;
     sessionHeader: boolean;
     confidenceThreshold: number;
     triageCooldownMinutes: number;

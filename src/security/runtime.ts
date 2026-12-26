@@ -1,12 +1,23 @@
 import { accessSync, constants as fsConstants } from "node:fs";
 import { hostname } from "node:os";
 import {
+  createAiSettingsService,
+  type AiDisabledModelStore,
+  type AiLadderStore,
+  type AiSettingsService,
+  type ChatSessionStore,
+} from "@pelen/kit/chat/server";
+import type { AiModelOverride, AiQuickPick } from "@pelen/kit/chat";
+import type { Router } from "@pelen/kit/ai";
+import {
   AiAnalyst,
   createAiProviderClient,
+  DEFAULT_AUDIT_SYSTEM_PROMPT,
   EvidenceBroker,
   type InvestigationResult,
   type ProposalDraft,
 } from "./ai-analyst";
+import { createSecurityAiRouter } from "./ai-provider";
 import {
   classifyListeners,
   createPostureFiles,
@@ -14,7 +25,7 @@ import {
   type PostureFiles,
   type PostureResult,
 } from "./collector";
-import { loadSecurityConfig } from "./config";
+import { loadSecurityConfig, validateAiSystemPrompt } from "./config";
 import { EventMonitor, type MonitorResult } from "./events";
 import {
   createCompositeLockdownAdapter,
@@ -24,6 +35,10 @@ import {
   type ConsiderResult,
 } from "./lockdown";
 import { NotificationDispatcher } from "./notifications";
+import {
+  createBashoAiSettingsStores,
+  createBashoChatSessionStore,
+} from "./pelen-stores";
 import { createCommandRunner } from "./runner";
 import { SecurityStore, type SecurityStoreContract } from "./store";
 import {
@@ -63,11 +78,23 @@ const DEFAULT_HELPER_PATH = "/usr/local/libexec/basho-lockdown-helper";
 
 const CRITERION_SET = new Set<string>(criterionIds);
 const MODE_SET = new Set<string>(lockdownModes);
-const OVERRIDE_KEYS = new Set(["mode", "scanIntervalMinutes", "criteria"]);
+const OVERRIDE_KEYS = new Set(["mode", "scanIntervalMinutes", "criteria", "aiSystemPrompt"]);
 
 export type SecurityUpdate = {
   kind: "scan" | "events" | "alert" | "containment" | "settings" | "status";
 };
+
+export interface SecurityPelenContext {
+  router: Router;
+  aiSettingsService: AiSettingsService<string>;
+  getOverride(ctx: string): AiModelOverride | null | Promise<AiModelOverride | null>;
+  setOverride(ctx: string, override: AiModelOverride | null): void | Promise<void>;
+  ladderStore: AiLadderStore<string>;
+  disabledModelStore: AiDisabledModelStore<string>;
+  quickPicks: readonly AiQuickPick[];
+  defaultRoute?: AiModelOverride;
+  chatSessionStore: ChatSessionStore<string>;
+}
 
 export interface SecurityView {
   hostLabel: string;
@@ -79,7 +106,10 @@ export interface SecurityView {
   actions: LockdownAction[];
   alerts: SecurityAlert[];
   channelHealth: ReturnType<SecurityStore["channelHealth"]>;
-  settings: Pick<SecuritySettings, "mode" | "criteria" | "scanIntervalMinutes">;
+  settings: Pick<SecuritySettings, "mode" | "criteria" | "scanIntervalMinutes"> & {
+    aiSystemPrompt: string | null;
+    defaultAiSystemPrompt: string;
+  };
   aiStatus: SecurityScan["aiStatus"];
   scanRunning: boolean;
   nextScanAt: number | null;
@@ -98,6 +128,7 @@ export interface SecurityRuntime {
   unlock(id: string): Promise<boolean>;
   dismissAlert(id: string): boolean;
   sendTestAlert(channel?: AlertChannel): string;
+  readonly pelen?: SecurityPelenContext;
 }
 
 export interface Scheduler {
@@ -167,6 +198,7 @@ export interface SecurityRuntimeOptions {
   classifySockets?: (listeners: Listener[]) => Promise<ExposureEntry[]> | ExposureEntry[];
   stopTimeoutMs?: number;
   onStop?: () => void | Promise<void>;
+  pelen?: SecurityPelenContext;
 }
 
 export function createSystemScheduler(): Scheduler {
@@ -253,17 +285,40 @@ export function validateAndMergeOverrides(
     overrideCriteria = mergedOverrideCriteria;
   }
 
+  let nextAiSystemPrompt: string | undefined = currentSettings.ai.systemPrompt;
+  let overrideAiSystemPrompt: string | undefined =
+    typeof currentOverrides.aiSystemPrompt === "string"
+      ? currentOverrides.aiSystemPrompt
+      : undefined;
+  if (incoming.aiSystemPrompt !== undefined) {
+    const validated = validateAiSystemPrompt(
+      incoming.aiSystemPrompt,
+      "overrides.aiSystemPrompt",
+    );
+    nextAiSystemPrompt = validated;
+    overrideAiSystemPrompt = validated;
+  }
+
   const nextOverrides: RuntimeOverrides = {
     ...(overrideMode !== undefined ? { mode: overrideMode } : {}),
     ...(overrideScanInterval !== undefined ? { scanIntervalMinutes: overrideScanInterval } : {}),
     ...(overrideCriteria !== undefined ? { criteria: overrideCriteria } : {}),
+    ...(overrideAiSystemPrompt !== undefined ? { aiSystemPrompt: overrideAiSystemPrompt } : {}),
   };
+
+  const nextAi: SecuritySettings["ai"] = { ...currentSettings.ai };
+  if (nextAiSystemPrompt !== undefined) {
+    nextAi.systemPrompt = nextAiSystemPrompt;
+  } else {
+    delete nextAi.systemPrompt;
+  }
 
   const nextSettings: SecuritySettings = {
     ...currentSettings,
     mode: nextMode,
     scanIntervalMinutes: nextScanInterval,
     criteria: nextCriteria,
+    ai: nextAi,
   };
 
   return { nextSettings, nextOverrides };
@@ -485,6 +540,8 @@ export function createSecurityRuntime(options: SecurityRuntimeOptions): Security
         mode: currentSettings.mode,
         criteria: { ...currentSettings.criteria },
         scanIntervalMinutes: currentSettings.scanIntervalMinutes,
+        aiSystemPrompt: currentSettings.ai.systemPrompt ?? null,
+        defaultAiSystemPrompt: DEFAULT_AUDIT_SYSTEM_PROMPT,
       },
       aiStatus: latestScan?.aiStatus ?? lastAiStatus,
       scanRunning,
@@ -517,6 +574,8 @@ export function createSecurityRuntime(options: SecurityRuntimeOptions): Security
       mode: currentSettings.mode,
       criteria: { ...currentSettings.criteria },
       scanIntervalMinutes: currentSettings.scanIntervalMinutes,
+      aiSystemPrompt: currentSettings.ai.systemPrompt ?? null,
+      defaultAiSystemPrompt: DEFAULT_AUDIT_SYSTEM_PROMPT,
     },
     aiStatus: lastAiStatus,
     scanRunning: false,
@@ -1149,6 +1208,8 @@ export function createSecurityRuntime(options: SecurityRuntimeOptions): Security
       void trackTask(dispatcher.drain().catch(() => {}));
       return id;
     },
+
+    ...(options.pelen ? { pelen: options.pelen } : {}),
   };
 }
 
@@ -1212,10 +1273,39 @@ export function createLiveSecurityRuntime(
       workloads: effectiveSettings.workloads,
     });
 
-    aiClient = createAiProviderClient(effectiveSettings, loaded.secrets);
+    const aiRouterBundle = createSecurityAiRouter(effectiveSettings, loaded.secrets);
+    const aiSettingsStores = createBashoAiSettingsStores<string>(store);
+    const chatSessionStore = createBashoChatSessionStore<string>(store, {
+      secrets: loaded.secrets,
+    });
+    const aiSettingsService = createAiSettingsService<string>({
+      router: aiRouterBundle.router,
+      getOverride: aiSettingsStores.getOverride,
+      setOverride: aiSettingsStores.setOverride,
+      ladderStore: aiSettingsStores.ladderStore,
+      disabledModelStore: aiSettingsStores.disabledModelStore,
+      quickPicks: aiRouterBundle.quickPicks,
+      ...(aiRouterBundle.defaultRoute ? { defaults: aiRouterBundle.defaultRoute } : {}),
+    });
+
+    aiClient = createAiProviderClient(effectiveSettings, loaded.secrets, {
+      router: aiRouterBundle,
+      resolveRouting: () =>
+        aiSettingsService.ladder
+          ? aiSettingsService.ladder.resolveRouting("operator")
+          : Promise.resolve({}),
+    });
+
+    let runtimeRef: SecurityRuntime | null = null;
     const analyst = new AiAnalyst({
       client: aiClient,
       clock,
+      getSystemPrompt: () => {
+        if (runtimeRef) {
+          return runtimeRef.view().settings.aiSystemPrompt ?? undefined;
+        }
+        return effectiveSettings.ai.systemPrompt;
+      },
     });
 
     const resolveProcess = createProcProcessResolver();
@@ -1275,7 +1365,19 @@ export function createLiveSecurityRuntime(
         collector.classifySockets(listeners, mergedExpectedPorts),
       stopTimeoutMs: options.stopTimeoutMs,
       ...(aiClient?.dispose ? { onStop: () => aiClient?.dispose?.() } : {}),
+      pelen: {
+        router: aiRouterBundle.router,
+        aiSettingsService,
+        getOverride: aiSettingsStores.getOverride,
+        setOverride: aiSettingsStores.setOverride,
+        ladderStore: aiSettingsStores.ladderStore,
+        disabledModelStore: aiSettingsStores.disabledModelStore,
+        quickPicks: aiRouterBundle.quickPicks,
+        ...(aiRouterBundle.defaultRoute ? { defaultRoute: aiRouterBundle.defaultRoute } : {}),
+        chatSessionStore,
+      },
     });
+    runtimeRef = runtime;
 
     emitInApp = () => {
       // In-app alerts are persisted in SQLite before delivery; runtime already emits on publish.

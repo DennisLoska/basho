@@ -105,7 +105,7 @@ The bounded AI investigation orchestrator that runs read-only evidence-tool turn
 _Avoid_: Autonomous agent, AI engine, chatbot
 
 **AiProviderClient**:
-The non-streaming inference seam used by `AiAnalyst`. Its `kerf`-backed adapter (`src/security/ai-provider.ts`) translates bounded investigation turns into provider requests, enforces per-origin SSRF and redirect policy, delegates OpenCode Go (`opencode-go`) → OpenAI → Anthropic routing and cross-process cooldowns (`fileCooldownStore()`) to `kerf`, and maps provider failures without leaking secrets or raw upstream bodies.
+The non-streaming inference seam used by `AiAnalyst`. Its `@pelen/kit/ai`-backed adapter (`src/security/ai-provider.ts`) translates bounded investigation turns into provider requests, enforces per-origin SSRF and redirect policy, delegates OpenCode Go (`opencode-go`) -> OpenAI -> Anthropic routing, dynamic AI settings overrides, and cross-process cooldowns (`fileCooldownStore()`) to the shared `@pelen/kit/ai` router, and maps provider failures without leaking secrets or raw upstream bodies.
 _Avoid_: Raw HTTP client, OpenAI SDK wrapper, LLM fetcher, OpenCode harness
 
 **EvidenceBroker**:
