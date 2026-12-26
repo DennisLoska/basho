@@ -1,5 +1,15 @@
 import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import {
+  hostname as osHostname,
+  loadavg as osLoadavg,
+  platform as osPlatform,
+  uptime as osUptime,
+} from "node:os";
+import type { DiskTelemetry, GpuTelemetry, GpuVendor, SystemSnapshot } from "@pelen/kit/system";
+import type { SystemProbe, SystemProbeOptions } from "@pelen/kit/system/server";
 import si from "systeminformation";
+
+const SECTOR_SIZE_BYTES = 512;
 
 export interface GpuInfo {
   utilization: number;
@@ -23,11 +33,15 @@ export interface DiskIOInfo {
   totalIO_sec: number;
   readIO_sec: number;
   writeIO_sec: number;
+  readBytes_sec?: number;
+  writeBytes_sec?: number;
 }
 
 export interface DiskIOCounters {
   readsCompleted: number;
   writesCompleted: number;
+  sectorsRead?: number;
+  sectorsWritten?: number;
 }
 
 export interface FsSizeEntry {
@@ -331,7 +345,16 @@ export function parseProcDiskstats(content: string): Map<string, DiskIOCounters>
     ) {
       continue;
     }
-    result.set(device, { readsCompleted, writesCompleted });
+    const sectorsRead = parts.length >= 10 ? Number(parts[5]) : Number.NaN;
+    const sectorsWritten = parts.length >= 10 ? Number(parts[9]) : Number.NaN;
+    const entry: DiskIOCounters = { readsCompleted, writesCompleted };
+    if (Number.isFinite(sectorsRead) && sectorsRead >= 0) {
+      entry.sectorsRead = sectorsRead;
+    }
+    if (Number.isFinite(sectorsWritten) && sectorsWritten >= 0) {
+      entry.sectorsWritten = sectorsWritten;
+    }
+    result.set(device, entry);
   }
   return result;
 }
@@ -354,8 +377,13 @@ export class PerDiskIOTracker {
       this.prevTimestampMs = nowMs;
       this.prevCounters = new Map(counters);
       const initial = new Map<string, DiskIOInfo>();
-      for (const device of counters.keys()) {
-        initial.set(device, { ...ZERO_DISK_IO });
+      for (const [device, curr] of counters) {
+        initial.set(
+          device,
+          curr.sectorsRead !== undefined || curr.sectorsWritten !== undefined
+            ? { ...ZERO_DISK_IO, readBytes_sec: 0, writeBytes_sec: 0 }
+            : { ...ZERO_DISK_IO },
+        );
       }
       this.lastRates = initial;
       return new Map(initial);
@@ -378,16 +406,33 @@ export class PerDiskIOTracker {
     for (const [device, curr] of counters) {
       const prev = this.prevCounters.get(device);
       if (!prev) {
-        nextRates.set(device, { ...ZERO_DISK_IO });
+        nextRates.set(
+          device,
+          curr.sectorsRead !== undefined || curr.sectorsWritten !== undefined
+            ? { ...ZERO_DISK_IO, readBytes_sec: 0, writeBytes_sec: 0 }
+            : { ...ZERO_DISK_IO },
+        );
         continue;
       }
+      const hasSectors =
+        curr.sectorsRead !== undefined &&
+        curr.sectorsWritten !== undefined &&
+        prev.sectorsRead !== undefined &&
+        prev.sectorsWritten !== undefined;
       const readDelta = Math.max(0, curr.readsCompleted - prev.readsCompleted);
       const writeDelta = Math.max(0, curr.writesCompleted - prev.writesCompleted);
-      nextRates.set(device, {
+      const info: DiskIOInfo = {
         totalIO_sec: Math.round((readDelta + writeDelta) / elapsedSec),
         readIO_sec: Math.round(readDelta / elapsedSec),
         writeIO_sec: Math.round(writeDelta / elapsedSec),
-      });
+      };
+      if (hasSectors) {
+        const readSectorDelta = Math.max(0, curr.sectorsRead! - prev.sectorsRead!);
+        const writeSectorDelta = Math.max(0, curr.sectorsWritten! - prev.sectorsWritten!);
+        info.readBytes_sec = Math.round((readSectorDelta * SECTOR_SIZE_BYTES) / elapsedSec);
+        info.writeBytes_sec = Math.round((writeSectorDelta * SECTOR_SIZE_BYTES) / elapsedSec);
+      }
+      nextRates.set(device, info);
     }
 
     this.prevTimestampMs = nowMs;
@@ -408,9 +453,16 @@ function readPerDiskIO(): Map<string, DiskIOInfo> {
   }
 }
 
-export function computeDiskStats(
-  params: ComputeDiskStatsParams,
-): { disks: DiskInfo[]; diskIO: DiskIOInfo } {
+interface PhysicalDiskEntry {
+  device: string;
+  name: string;
+  type: string;
+  totalBytes: number;
+  usedBytes: number;
+  io: DiskIOInfo;
+}
+
+function computePhysicalDiskEntries(params: ComputeDiskStatsParams): PhysicalDiskEntry[] {
   const diskMap = new Map<string, {
     device: string;
     name: string;
@@ -541,26 +593,48 @@ export function computeDiskStats(
     }
   }
 
+  return Array.from(diskMap.values())
+    .filter((d) => d.totalSize > 0 && layoutKeys.has(d.device))
+    .map((d) => {
+      const clampedUsed = Math.min(d.used, d.totalSize);
+      const rawIo = params.perDiskIO?.get(d.device) ?? ZERO_DISK_IO;
+      const io: DiskIOInfo = {
+        totalIO_sec: rawIo.totalIO_sec,
+        readIO_sec: rawIo.readIO_sec,
+        writeIO_sec: rawIo.writeIO_sec,
+      };
+      if (rawIo.readBytes_sec !== undefined) {
+        io.readBytes_sec = rawIo.readBytes_sec;
+      }
+      if (rawIo.writeBytes_sec !== undefined) {
+        io.writeBytes_sec = rawIo.writeBytes_sec;
+      }
+      return {
+        device: d.device,
+        name: d.name,
+        type: d.type,
+        totalBytes: d.totalSize,
+        usedBytes: clampedUsed,
+        io,
+      };
+    });
+}
+
+export function computeDiskStats(
+  params: ComputeDiskStatsParams,
+): { disks: DiskInfo[]; diskIO: DiskIOInfo } {
+  const entries = computePhysicalDiskEntries(params);
+
   return {
-    disks: Array.from(diskMap.values())
-      .filter((d) => d.totalSize > 0 && layoutKeys.has(d.device))
-      .map((d) => {
-        const clampedUsed = Math.min(d.used, d.totalSize);
-        const io = params.perDiskIO?.get(d.device) ?? ZERO_DISK_IO;
-        return {
-          device: d.device,
-          name: d.name,
-          type: d.type,
-          totalSize: Math.round((d.totalSize / 1024 / 1024 / 1024) * 10) / 10,
-          used: Math.round((clampedUsed / 1024 / 1024 / 1024) * 10) / 10,
-          usePercent: Math.min(Math.round((clampedUsed / d.totalSize) * 100), 100),
-          io: {
-            totalIO_sec: io.totalIO_sec,
-            readIO_sec: io.readIO_sec,
-            writeIO_sec: io.writeIO_sec,
-          },
-        };
-      }),
+    disks: entries.map((d) => ({
+      device: d.device,
+      name: d.name,
+      type: d.type,
+      totalSize: Math.round((d.totalBytes / 1024 / 1024 / 1024) * 10) / 10,
+      used: Math.round((d.usedBytes / 1024 / 1024 / 1024) * 10) / 10,
+      usePercent: Math.min(Math.round((d.usedBytes / d.totalBytes) * 100), 100),
+      io: d.io,
+    })),
     diskIO: params.disksIO
       ? {
           totalIO_sec: Math.round(params.disksIO.tIO_sec ?? 0),
@@ -568,6 +642,479 @@ export function computeDiskStats(
           writeIO_sec: Math.round(params.disksIO.wIO_sec ?? 0),
         }
       : { totalIO_sec: 0, readIO_sec: 0, writeIO_sec: 0 },
+  };
+}
+
+export interface BashoSystemProbeDeps {
+  now?: () => number;
+  platform?: () => string;
+  uptime?: () => number;
+  loadavg?: () => [number, number, number];
+  hostname?: () => string;
+  readCurrentLoad?: () => Promise<{ currentLoad: number; cpus: { load: number }[] }>;
+  readCpuModel?: () => Promise<string | undefined>;
+  readCpuTemp?: () => Promise<number | undefined>;
+  readMem?: () => Promise<{
+    total: number;
+    available: number;
+    free: number;
+    cached: number;
+    buffers: number;
+    swaptotal: number;
+    swapused: number;
+  }>;
+  readGpus?: () => Promise<GpuTelemetry[]>;
+  readDiskInputs?: () => Promise<ComputeDiskStatsParams>;
+}
+
+export function inferGpuVendor(raw: string | undefined): GpuVendor {
+  const lower = (raw ?? "").toLowerCase();
+  if (lower.includes("nvidia")) return "nvidia";
+  if (lower.includes("amd") || lower.includes("radeon") || /\bati\b/.test(lower)) return "amd";
+  if (lower.includes("intel")) return "intel";
+  if (lower.includes("apple")) return "apple";
+  return "unknown";
+}
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+export interface NativeGpuController {
+  model?: string;
+  name?: string;
+  vendor?: string;
+  busAddress?: string;
+  vram?: number | null;
+  memoryTotal?: number | null;
+  memoryUsed?: number | null;
+  utilizationGpu?: number | null;
+  temperatureGpu?: number | null;
+  powerDraw?: number | null;
+  powerLimit?: number | null;
+  fanSpeed?: number | null;
+}
+
+export interface ReadNativeGpusDeps {
+  readGraphics?: () => Promise<{ controllers: NativeGpuController[] }>;
+  runNvidiaSmi?: () => string | null;
+}
+
+interface NvidiaSmiRow {
+  gpu: GpuTelemetry;
+  busId: string | null;
+}
+
+function hasValidUtilization(ctrl: NativeGpuController): boolean {
+  return typeof ctrl.utilizationGpu === "number" && Number.isFinite(ctrl.utilizationGpu);
+}
+
+function isUsableGraphicsController(ctrl: NativeGpuController): boolean {
+  return (ctrl.vram ?? 0) > 0 || (ctrl.memoryTotal ?? 0) > 0 || hasValidUtilization(ctrl);
+}
+
+function controllerVendor(ctrl: NativeGpuController): GpuVendor {
+  return inferGpuVendor(`${ctrl.vendor ?? ""} ${ctrl.model ?? ""} ${ctrl.name ?? ""}`);
+}
+
+function isNvidiaController(ctrl: NativeGpuController): boolean {
+  return controllerVendor(ctrl) === "nvidia";
+}
+
+function normalizePciBusId(raw: string | undefined): string | null {
+  const cleaned = (raw ?? "").trim().toLowerCase().replace(/^pci:/, "");
+  if (!cleaned || cleaned === "n/a" || cleaned === "[n/a]" || cleaned === "[not supported]") {
+    return null;
+  }
+  const parts = cleaned.split(":");
+  if (parts.length === 3) {
+    const domain = parts[0]!.replace(/^0+/, "") || "0";
+    const bus = parts[1]!.padStart(2, "0");
+    return `${domain}:${bus}:${parts[2]!}`;
+  }
+  if (parts.length === 2) {
+    const bus = parts[0]!.padStart(2, "0");
+    return `0:${bus}:${parts[1]!}`;
+  }
+  return cleaned;
+}
+
+const LEADING_GPU_BRAND_PREFIX =
+  /^(?:(?:nvidia|corporation|corp|geforce|amd|ati|intel)(?:\s+|$))+/;
+
+const GENERIC_GPU_MODEL_PATTERN = /^(?:gpu(?:\s+\d+)?|device\s+[0-9a-f]+)$/;
+
+export function canonicalGpuModel(raw: string | undefined): string {
+  const normalized = (raw ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  if (!normalized) return "";
+  return normalized.replace(LEADING_GPU_BRAND_PREFIX, "").trim();
+}
+
+function isGenericGpuName(raw: string | undefined): boolean {
+  const canonical = canonicalGpuModel(raw);
+  return canonical.length === 0 || GENERIC_GPU_MODEL_PATTERN.test(canonical);
+}
+
+function mapGraphicsController(ctrl: NativeGpuController, index: number): GpuTelemetry {
+  const totalMiB = ctrl.memoryTotal ?? ctrl.vram ?? 0;
+  const usedMiB = ctrl.memoryUsed ?? 0;
+  const util = hasValidUtilization(ctrl) ? (ctrl.utilizationGpu as number) : 0;
+  const entry: GpuTelemetry = {
+    index,
+    name: ctrl.model || ctrl.name || `GPU ${index}`,
+    vendor: controllerVendor(ctrl),
+    utilizationPercent: Math.max(0, Math.min(100, round1(util))),
+    vramUsedBytes: Math.round(usedMiB * 1024 * 1024),
+    vramTotalBytes: Math.round(totalMiB * 1024 * 1024),
+  };
+  if (typeof ctrl.temperatureGpu === "number" && Number.isFinite(ctrl.temperatureGpu)) {
+    entry.temperatureC = round1(ctrl.temperatureGpu);
+  }
+  if (typeof ctrl.powerDraw === "number" && Number.isFinite(ctrl.powerDraw)) {
+    entry.powerWatts = round1(ctrl.powerDraw);
+  }
+  if (typeof ctrl.powerLimit === "number" && Number.isFinite(ctrl.powerLimit)) {
+    entry.powerLimitWatts = round1(ctrl.powerLimit);
+  }
+  if (typeof ctrl.fanSpeed === "number" && Number.isFinite(ctrl.fanSpeed)) {
+    entry.fanPercent = Math.max(0, Math.min(100, round1(ctrl.fanSpeed)));
+  }
+  return entry;
+}
+
+function probeNvidiaSmi(runNvidiaSmi?: () => string | null): NvidiaSmiRow[] {
+  try {
+    let stdout: string | null;
+    if (runNvidiaSmi) {
+      stdout = runNvidiaSmi();
+    } else {
+      const proc = Bun.spawnSync([
+        "nvidia-smi",
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,pci.bus_id",
+        "--format=csv,noheader,nounits",
+      ]);
+      stdout = proc.exitCode === 0 ? proc.stdout.toString() : null;
+    }
+    if (!stdout) return [];
+
+    const lines = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+
+    const rows: NvidiaSmiRow[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const parts = lines[i]!.split(",").map((p) => p.trim());
+      if (parts.length < 5) continue;
+      const num = (idx: number): number | undefined => {
+        const val = Number.parseFloat(parts[idx] ?? "");
+        return Number.isFinite(val) ? val : undefined;
+      };
+      const util = num(1) ?? 0;
+      const usedMiB = num(2) ?? 0;
+      const totalMiB = num(3) ?? 0;
+      const gpuIndex = rows.length;
+      const gpu: GpuTelemetry = {
+        index: gpuIndex,
+        name: parts[0] || `NVIDIA GPU ${gpuIndex}`,
+        vendor: "nvidia",
+        utilizationPercent: Math.max(0, Math.min(100, round1(util))),
+        vramUsedBytes: Math.round(usedMiB * 1024 * 1024),
+        vramTotalBytes: Math.round(totalMiB * 1024 * 1024),
+      };
+      const temp = num(4);
+      if (temp !== undefined) gpu.temperatureC = round1(temp);
+      const power = num(5);
+      if (power !== undefined) gpu.powerWatts = round1(power);
+      const powerLimit = num(6);
+      if (powerLimit !== undefined) gpu.powerLimitWatts = round1(powerLimit);
+      const fan = num(7);
+      if (fan !== undefined) gpu.fanPercent = Math.max(0, Math.min(100, round1(fan)));
+      rows.push({
+        gpu,
+        busId: normalizePciBusId(parts[8]),
+      });
+    }
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+function mergeNvidiaSmiRows(
+  controllers: NativeGpuController[],
+  smiRows: NvidiaSmiRow[],
+): GpuTelemetry[] {
+  if (controllers.length === 0) {
+    return smiRows.map((row, index) => ({ ...row.gpu, index }));
+  }
+
+  const nvidiaIndices: number[] = [];
+  for (let i = 0; i < controllers.length; i += 1) {
+    if (isNvidiaController(controllers[i]!)) {
+      nvidiaIndices.push(i);
+    }
+  }
+
+  const matchedRowByController = new Map<number, NvidiaSmiRow>();
+  const usedRowIndices = new Set<number>();
+
+  // Priority 1: Match by normalized PCI bus ID.
+  for (const cIdx of nvidiaIndices) {
+    const ctrlBusId = normalizePciBusId(controllers[cIdx]!.busAddress);
+    if (!ctrlBusId) continue;
+    for (let rIdx = 0; rIdx < smiRows.length; rIdx += 1) {
+      if (usedRowIndices.has(rIdx)) continue;
+      if (smiRows[rIdx]!.busId === ctrlBusId) {
+        matchedRowByController.set(cIdx, smiRows[rIdx]!);
+        usedRowIndices.add(rIdx);
+        break;
+      }
+    }
+  }
+
+  // Priority 2: Match by canonical GPU model name, prioritizing controllers missing utilization.
+  const unmatchedByPriority = [
+    ...nvidiaIndices.filter(
+      (cIdx) => !matchedRowByController.has(cIdx) && !hasValidUtilization(controllers[cIdx]!),
+    ),
+    ...nvidiaIndices.filter(
+      (cIdx) => !matchedRowByController.has(cIdx) && hasValidUtilization(controllers[cIdx]!),
+    ),
+  ];
+
+  for (const cIdx of unmatchedByPriority) {
+    const ctrl = controllers[cIdx]!;
+    const ctrlRawName = ctrl.model || ctrl.name || "";
+    if (isGenericGpuName(ctrlRawName)) continue;
+    const ctrlModel = canonicalGpuModel(ctrlRawName);
+    if (!ctrlModel) continue;
+    const ctrlBusId = normalizePciBusId(ctrl.busAddress);
+    for (let rIdx = 0; rIdx < smiRows.length; rIdx += 1) {
+      if (usedRowIndices.has(rIdx)) continue;
+      const row = smiRows[rIdx]!;
+      if (ctrlBusId !== null && row.busId !== null && ctrlBusId !== row.busId) continue;
+      if (isGenericGpuName(row.gpu.name)) continue;
+      if (canonicalGpuModel(row.gpu.name) === ctrlModel) {
+        matchedRowByController.set(cIdx, row);
+        usedRowIndices.add(rIdx);
+        break;
+      }
+    }
+  }
+
+  // Priority 3: Positional fallback only for NVIDIA controllers still missing utilization.
+  const remainingMissing = nvidiaIndices.filter(
+    (cIdx) => !matchedRowByController.has(cIdx) && !hasValidUtilization(controllers[cIdx]!),
+  );
+  const unusedRowIndices: number[] = [];
+  for (let rIdx = 0; rIdx < smiRows.length; rIdx += 1) {
+    if (!usedRowIndices.has(rIdx)) {
+      unusedRowIndices.push(rIdx);
+    }
+  }
+  if (remainingMissing.length > 0 && unusedRowIndices.length >= remainingMissing.length) {
+    for (const cIdx of remainingMissing) {
+      const ctrl = controllers[cIdx]!;
+      const ctrlBusId = normalizePciBusId(ctrl.busAddress);
+      const ctrlName = ctrl.model || ctrl.name || "";
+      const ctrlGeneric = isGenericGpuName(ctrlName);
+      const matchIdx = unusedRowIndices.find((rIdx) => {
+        if (usedRowIndices.has(rIdx)) return false;
+        const row = smiRows[rIdx]!;
+        const rowBusId = row.busId;
+        if (ctrlBusId !== null && rowBusId !== null && ctrlBusId !== rowBusId) return false;
+        return ctrlGeneric || isGenericGpuName(row.gpu.name);
+      });
+      if (matchIdx !== undefined) {
+        matchedRowByController.set(cIdx, smiRows[matchIdx]!);
+        usedRowIndices.add(matchIdx);
+      }
+    }
+  }
+
+  const emittedBusIds = new Set<string>();
+  const merged: GpuTelemetry[] = [];
+  for (let i = 0; i < controllers.length; i += 1) {
+    const ctrl = controllers[i]!;
+    const ctrlBusId = normalizePciBusId(ctrl.busAddress);
+    const matched = matchedRowByController.get(i);
+    if (matched) {
+      merged.push({ ...matched.gpu, index: merged.length });
+      if (matched.busId !== null) emittedBusIds.add(matched.busId);
+      if (ctrlBusId !== null) emittedBusIds.add(ctrlBusId);
+    } else if (isUsableGraphicsController(ctrl)) {
+      merged.push(mapGraphicsController(ctrl, merged.length));
+      if (ctrlBusId !== null) emittedBusIds.add(ctrlBusId);
+    }
+  }
+
+  for (let rIdx = 0; rIdx < smiRows.length; rIdx += 1) {
+    if (usedRowIndices.has(rIdx)) continue;
+    const row = smiRows[rIdx]!;
+    if (row.busId !== null && emittedBusIds.has(row.busId)) continue;
+    merged.push({ ...row.gpu, index: merged.length });
+    if (row.busId !== null) emittedBusIds.add(row.busId);
+  }
+
+  return merged;
+}
+
+export async function readNativeGpus(deps: ReadNativeGpusDeps = {}): Promise<GpuTelemetry[]> {
+  let rawControllers: NativeGpuController[] = [];
+  let controllers: NativeGpuController[] = [];
+  try {
+    const graphics = await (deps.readGraphics ? deps.readGraphics() : si.graphics());
+    rawControllers = graphics.controllers;
+    controllers = rawControllers.filter(isUsableGraphicsController);
+  } catch {
+    rawControllers = [];
+    controllers = [];
+  }
+
+  const needsNvidiaSmi =
+    controllers.length === 0 ||
+    rawControllers.some((ctrl) => isNvidiaController(ctrl) && !hasValidUtilization(ctrl));
+
+  if (needsNvidiaSmi) {
+    const nvidiaRows = probeNvidiaSmi(deps.runNvidiaSmi);
+    if (nvidiaRows.length > 0) {
+      return mergeNvidiaSmiRows(rawControllers, nvidiaRows);
+    }
+  }
+
+  if (controllers.length > 0) {
+    return controllers.map(mapGraphicsController);
+  }
+
+  return [];
+}
+
+export function createBashoSystemProbe(deps: BashoSystemProbeDeps = {}): SystemProbe {
+  let cachedCpuModelPromise: Promise<string | undefined> | null = null;
+  const getCpuModel = (): Promise<string | undefined> => {
+    if (deps.readCpuModel) return deps.readCpuModel();
+    if (!cachedCpuModelPromise) {
+      cachedCpuModelPromise = si
+        .cpu()
+        .then((info) => {
+          const model = [info.manufacturer, info.brand].filter(Boolean).join(" ").trim();
+          return model.length > 0 ? model : undefined;
+        })
+        .catch(() => undefined);
+    }
+    return cachedCpuModelPromise;
+  };
+
+  return {
+    async sample(options?: SystemProbeOptions): Promise<SystemSnapshot> {
+      if (options?.signal?.aborted) {
+        throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
+
+      const [load, cpuModel, cpuTemp, mem, gpus, diskInputs] = await Promise.all([
+        deps.readCurrentLoad ? deps.readCurrentLoad() : si.currentLoad(),
+        getCpuModel(),
+        deps.readCpuTemp
+          ? deps.readCpuTemp()
+          : si
+              .cpuTemperature()
+              .then((t) =>
+                typeof t.main === "number" && Number.isFinite(t.main) && t.main > 0
+                  ? round1(t.main)
+                  : undefined,
+              )
+              .catch(() => undefined),
+        deps.readMem ? deps.readMem() : si.mem(),
+        options?.enableGpu === false
+          ? Promise.resolve([] as GpuTelemetry[])
+          : deps.readGpus
+            ? deps.readGpus()
+            : readNativeGpus(),
+        deps.readDiskInputs
+          ? deps.readDiskInputs()
+          : Promise.all([
+              si.fsSize().catch(() => []),
+              si.diskLayout().catch(() => []),
+              si.disksIO().catch(() => null),
+            ]).then(([fsSize, diskLayout, disksIO]) => ({
+              fsSize,
+              diskLayout,
+              disksIO,
+              perDiskIO: readPerDiskIO(),
+            })),
+      ]);
+
+      if (options?.signal?.aborted) {
+        throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
+
+      const rawDisks = computePhysicalDiskEntries(diskInputs);
+      const disks: DiskTelemetry[] = rawDisks.map((d) => {
+        const devicePath = `/dev/${d.device}`;
+        const entry: DiskTelemetry = {
+          mount: d.name !== d.device ? `${d.name} (${devicePath})` : devicePath,
+          device: devicePath,
+          fsType: d.type,
+          totalBytes: Math.round(d.totalBytes),
+          usedBytes: Math.round(d.usedBytes),
+          availableBytes: Math.max(0, Math.round(d.totalBytes - d.usedBytes)),
+          iops: d.io.totalIO_sec,
+        };
+        if (d.io.readBytes_sec !== undefined) {
+          entry.readBytesPerSec = d.io.readBytes_sec;
+        }
+        if (d.io.writeBytes_sec !== undefined) {
+          entry.writeBytesPerSec = d.io.writeBytes_sec;
+        }
+        return entry;
+      });
+
+      const loadRaw = deps.loadavg ? deps.loadavg() : osLoadavg();
+      const loadAvg: [number, number, number] = [
+        round2(loadRaw[0] ?? 0),
+        round2(loadRaw[1] ?? 0),
+        round2(loadRaw[2] ?? 0),
+      ];
+      const usedBytes = Math.max(0, mem.total - mem.available);
+      const cachedBytes = Math.max(0, (mem.cached ?? 0) + (mem.buffers ?? 0));
+
+      const snapshot: SystemSnapshot = {
+        timestamp: (deps.now ?? Date.now)(),
+        platform: (deps.platform ?? osPlatform)(),
+        uptimeSec: Math.max(0, Math.floor((deps.uptime ?? osUptime)())),
+        cpu: {
+          usagePercent: Math.max(0, Math.min(100, round1(load.currentLoad))),
+          cores: load.cpus.map((c) => Math.max(0, Math.min(100, round1(c.load)))),
+          loadAvg,
+          ...(cpuTemp !== undefined ? { temperatureC: cpuTemp } : {}),
+          ...(cpuModel !== undefined ? { model: cpuModel } : {}),
+        },
+        memory: {
+          totalBytes: Math.max(0, Math.round(mem.total)),
+          usedBytes: Math.round(usedBytes),
+          freeBytes: Math.max(0, Math.round(mem.free)),
+          cachedBytes: Math.round(cachedBytes),
+          swapTotalBytes: Math.max(0, Math.round(mem.swaptotal ?? 0)),
+          swapUsedBytes: Math.max(0, Math.round(mem.swapused ?? 0)),
+        },
+        gpus,
+        disks,
+      };
+
+      if (options?.includeHostname) {
+        snapshot.hostname = (deps.hostname ?? osHostname)();
+      }
+
+      return snapshot;
+    },
   };
 }
 

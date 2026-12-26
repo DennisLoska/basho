@@ -1,0 +1,4 @@
+@import "tailwindcss";
+@import "@pelen/kit/themes/tailwind.css";
+@import "@pelen/kit/ui/tailwind.css";
+@source "./";

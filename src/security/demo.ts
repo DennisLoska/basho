@@ -1,3 +1,5 @@
+import type { SystemSnapshot } from "@pelen/kit/system";
+import type { SystemProbe, SystemProbeOptions } from "@pelen/kit/system/server";
 import type { SystemStats } from "../monitors/system";
 import type { ServiceEntry } from "../services/registry";
 import { loadSecurityConfig } from "./config";
@@ -25,6 +27,8 @@ import type {
 const HOUR_MS = 3_600_000;
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
+const GiB = 1024 * 1024 * 1024;
+const MiB = 1024 * 1024;
 const DEMO_HOST_LABEL = "lab-node-01";
 const DEMO_START_MS = 1_764_000_000_000;
 const DEMO_NEXT_SCAN_OFFSET_MS = 55 * MINUTE_MS;
@@ -1021,6 +1025,91 @@ export function getDemoSystemStats(): SystemStats {
       totalIO_sec: 142,
       readIO_sec: 88,
       writeIO_sec: 54,
+    },
+  };
+}
+
+export function createDemoSystemProbe(): SystemProbe {
+  let tick = 0;
+  return {
+    async sample(options?: SystemProbeOptions): Promise<SystemSnapshot> {
+      if (options?.signal?.aborted) {
+        throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      const step = tick++;
+      const wave = Math.sin(step * 0.65);
+      const baseCores = [24, 31, 18, 42, 27, 15, 36, 22];
+      const cores = baseCores.map((v, idx) =>
+        Math.max(4, Math.min(95, Math.round(v + Math.sin(step * 0.7 + idx) * 6))),
+      );
+      const avg = Math.round((cores.reduce((a, b) => a + b, 0) / cores.length) * 10) / 10;
+      const ramUsedBytes = Math.round((14.2 + wave * 0.4) * GiB);
+      const ramTotalBytes = 32 * GiB;
+      const gpuUtil = Math.max(8, Math.min(92, Math.round(34 + wave * 7)));
+
+      const snapshot: SystemSnapshot = {
+        timestamp: Date.now(),
+        platform: "linux",
+        ...(options?.includeHostname ? { hostname: DEMO_HOST_LABEL } : {}),
+        uptimeSec: 14 * 86_400 + 6 * 3_600 + step * 2,
+        cpu: {
+          usagePercent: avg,
+          cores,
+          loadAvg: [1.42, 1.18, 0.96],
+          temperatureC: Math.round((52 + wave * 2) * 10) / 10,
+          model: "AMD Ryzen 7 7800X3D (Demo)",
+        },
+        memory: {
+          totalBytes: ramTotalBytes,
+          usedBytes: ramUsedBytes,
+          freeBytes: Math.max(0, ramTotalBytes - ramUsedBytes - Math.round(6.4 * GiB)),
+          cachedBytes: Math.round(6.4 * GiB),
+          swapTotalBytes: 8 * GiB,
+          swapUsedBytes: Math.round(0.6 * GiB),
+        },
+        gpus:
+          options?.enableGpu === false
+            ? []
+            : [
+                {
+                  index: 0,
+                  name: "NVIDIA RTX 4080 Lab",
+                  vendor: "nvidia",
+                  utilizationPercent: gpuUtil,
+                  vramUsedBytes: 4608 * MiB,
+                  vramTotalBytes: 16384 * MiB,
+                  temperatureC: Math.round(54 + wave * 2),
+                  powerWatts: Math.round(142 + wave * 14),
+                  powerLimitWatts: 320,
+                  fanPercent: 41,
+                },
+              ],
+        disks: [
+          {
+            mount: "Lab-NVMe-Root (/dev/nvme0n1)",
+            device: "/dev/nvme0n1",
+            fsType: "NVMe",
+            totalBytes: 1000 * GiB,
+            usedBytes: Math.round(412.5 * GiB),
+            availableBytes: Math.round(587.5 * GiB),
+            readBytesPerSec: Math.round(18.4 * MiB + Math.abs(wave) * 6 * MiB),
+            writeBytesPerSec: Math.round(7.2 * MiB + Math.abs(wave) * 3 * MiB),
+            iops: Math.round(108 + Math.abs(wave) * 24),
+          },
+          {
+            mount: "Lab-NVMe-Data (/dev/nvme1n1)",
+            device: "/dev/nvme1n1",
+            fsType: "NVMe",
+            totalBytes: 2000 * GiB,
+            usedBytes: Math.round(780.2 * GiB),
+            availableBytes: Math.round(1219.8 * GiB),
+            readBytesPerSec: Math.round(4.1 * MiB + Math.abs(wave) * 2 * MiB),
+            writeBytesPerSec: Math.round(1.9 * MiB + Math.abs(wave) * MiB),
+            iops: Math.round(34 + Math.abs(wave) * 10),
+          },
+        ],
+      };
+      return snapshot;
     },
   };
 }

@@ -24,31 +24,30 @@ Local-first server dashboard for monitoring system resources, discovering local 
 
 ## Features
 
-- **Resource Telemetry** — Real-time CPU (average + per-core load matrix), RAM (usage + cache), GPU (utilization, VRAM allocation, temperature, fan speed), and Storage / Block I/O (per-physical-disk LVM-aware usage + live IOPS sparklines)
-- **Quick Telemetry Strip** — At-a-glance summary cards for CPU load, memory usage, GPU utilization/temp, and block I/O ops/s with anchor jump links
-- **Service Discovery** — Automatic TCP scanning of `localhost:1-9999` (excluding port 22) with HTML `<title>` extraction, live client-side online/offline health checks, instant search/port filtering, and LAN hostname rewriting for mobile access
-- **Security Posture & Network Exposure** — Continuous host hardening checks across 8 criteria, socket-to-firewall reachability matrix, journald/socket event triage, and SQLite audit history
-- **AI Investigation & Triage** — Bounded, read-only evidence investigation using `kerf`, with OpenCode Go subscription inference by default and credential-gated OpenAI and Anthropic fallback. Posture monitoring continues when AI is unconfigured or unavailable.
-- **Tailscale-First Alerts & Guardrailed Containment** — Multi-channel alerting (`in-app`, `desktop`, `ntfy`, `discord`, `telegram`) and time-bounded containment (`monitor`, `approve`, `auto-lockdown`) protected by a `DeadMansSwitch` and independent rollback timers
-- **Live SSE Streaming** — Server-Sent Events push unified system telemetry every 2 seconds (plus live security status updates) with zero-dependency SVG sparkline charts (60-point rolling window)
-- **OpenCode Theme System** — High-contrast **OpenCode Dark** (`opencode`, default) and **OpenCode Light** (`opencode-light`) themes with `localStorage` persistence
-- **Mobile-First Navigation** — Sticky top status header and fixed bottom navigation bar with safe-area inset support and HTMX partial page swaps
+- **Resource Telemetry** - Real-time CPU (average + per-core load matrix), RAM (usage + cache + swap), GPU (utilization, VRAM allocation, temperature, power, fan speed), and Storage / Block I/O (per-physical-disk LVM-aware usage, read/write byte throughput, and live IOPS) powered by `/api/system` and `/api/system/stream`
+- **@pelen/kit v0.4.0 SolidJS UI** - Built with `AppShell`, `SystemStatusStrip`, `CpuCard`, `RamCard`, `GpuCard`, `DiskCard`, `DataTable`, `BarChart`, `SequenceCard`, `MetricCard`, `ThemeSwitcher`, and `Toaster`
+- **Service Discovery** - Automatic TCP scanning of `localhost:1-9999` (excluding port 22) with HTML `<title>` extraction, live client-side online/offline health checks, instant `DataTable` search and status filtering, and LAN hostname rewriting for mobile access
+- **Security Posture & Network Exposure** - Continuous host hardening checks across 8 criteria, socket-to-firewall reachability matrix, journald/socket event triage with 24h `BarChart` activity feed, and SQLite audit history
+- **AI Investigation & Triage** - Bounded, read-only evidence investigation using `kerf`, with OpenCode Go subscription inference by default and credential-gated OpenAI and Anthropic fallback, rendered as a `SequenceCard` audit trail. Posture monitoring continues when AI is unconfigured or unavailable.
+- **Tailscale-First Alerts & Guardrailed Containment** - Multi-channel alerting (`in-app`, `desktop`, `ntfy`, `discord`, `telegram`) and time-bounded containment (`monitor`, `approve`, `auto-lockdown`) protected by a `DeadMansSwitch` and independent rollback timers
+- **Live SSE Streaming** - Server-Sent Events push unified system telemetry every 2 seconds via `/api/system/stream` (60-point rolling sparkline history) plus live security status updates via `/sse/security`
+- **20 Built-in Pelen Themes** - Powered by `ThemeSwitcher` with 20 curated themes (`matte-black` default plus `"system"` OS preference) and `localStorage` persistence
+- **Responsive Navigation** - Desktop sidebar with compact telemetry strip and mobile drawer navigation via `@pelen/kit` `AppShell`
 
 ## Stack
 
 | Layer | Technology |
 |-------|------------|
 | Runtime | [Bun](https://bun.sh) |
-| Framework | [Hono](https://hono.dev) |
-| Frontend | [HTMX](https://htmx.org) + Server-Sent Events |
-| Styling | [Tailwind CSS v4](https://tailwindcss.com) + [DaisyUI 5](https://daisyui.com) |
-| Templates | Hono JSX |
+| Backend Framework | [Hono](https://hono.dev) |
+| Frontend | [SolidJS](https://www.solidjs.com) + [`@pelen/kit`](https://github.com/DennisLoska/pelen) v0.4.0 |
+| Build & Styling | [Vite](https://vite.dev) + [Tailwind CSS v4](https://tailwindcss.com) |
+| Real-Time Transport | Server-Sent Events (`/api/system/stream`, `/sse/security`) |
 | Monitoring | [systeminformation](https://systeminformation.io) + `nvidia-smi` fallback |
 | Persistence | SQLite via `bun:sqlite` |
 | AI Investigation | [`kerf`](https://github.com/DennisLoska/kerf) LLM router (OpenCode Go default, credential-gated OpenAI & Anthropic fallback, optional `openai-compatible`) with native tool calling & structured output |
 | Alerting | In-app, `notify-send`, Tailscale-first `ntfy`, Discord, Telegram |
 | Containment | User-space systemd workloads + optional root-owned `ufw`/`systemd-run` helper |
-| Bundler | Bun (native) |
 
 ## Setup
 
@@ -79,7 +78,7 @@ Edit `config/services.json` to define static service entries:
 ]
 ```
 
-Service scanning is automatic — any service listening on `localhost:1-9999` (excluding port 22 so SSH logs stay clean) is auto-discovered (with a 30s scan cache TTL and automatic `<title>` detection) and merged with the static list. When opening Basho from another device on your LAN, `localhost` service links automatically rewrite to the current host IP.
+Service scanning is automatic: any service listening on `localhost:1-9999` (excluding port 22 so SSH logs stay clean) is auto-discovered (with a 30s scan cache TTL and automatic `<title>` detection) and merged with the static list. When opening Basho from another device on your LAN, `localhost` service links automatically rewrite to the current host IP.
 
 ### Security
 
@@ -232,23 +231,27 @@ basho ALL=(root) NOPASSWD: /usr/local/libexec/basho-lockdown-helper status, \
 - **Preserved management paths:** Both `DeadMansSwitch` and the helper refuse to modify protected paths (`lo`, `127.0.0.0/8`, `::1`, `tailscale0`, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `UDP/41641`), and the helper verifies those inbound Tailscale allow rules already exist rather than adding them itself.
 - **Disabling helper access:** Set `"helperEnabled": false` under `lockdown` in `config/security.json` and remove `/etc/sudoers.d/basho-lockdown` and `/usr/local/libexec/basho-lockdown-helper`.
 
-### Building CSS
+### Building the UI
 
-The project uses Tailwind CSS v4 with DaisyUI 5. Build the stylesheet before running:
+The frontend is a SolidJS + `@pelen/kit` v0.4.0 + Tailwind CSS v4 SPA bundled with Vite. Build the client bundle before running in production:
 
 ```bash
-bun run build:css
+bun run build
 ```
 
-This compiles `src/templates/app.css` → `static/style.css`.
+This compiles `web/` into `dist/client/` so `bun run start` serves the compiled SPA and static assets.
 
 ### Running
 
 ```bash
-# Development (hot reload)
+# Backend development (hot reload)
 bun run dev
 
-# Production
+# Frontend Vite dev server (proxies API/SSE to backend)
+bun run dev:web
+
+# Production (build UI first, then start server)
+bun run build
 bun run start
 ```
 
@@ -258,71 +261,92 @@ The server starts at **http://0.0.0.0:6969** by default (override with `BASHO_HO
 
 | Script | Command | Description |
 |--------|---------|-------------|
-| `dev` | `bun run dev` | Hot-reload development server |
-| `start` | `bun run start` | Production server |
-| `build:css` | `bun run build:css` | Compile Tailwind + DaisyUI into `static/style.css` |
-| `test` | `bun test` | Run unit, security, route, and documentation tests |
+| `dev` | `bun run dev` | Hot-reload Hono backend development server |
+| `dev:web` | `bun run dev:web` | Vite development server for the SolidJS SPA |
+| `build` | `bun run build` | Compile `web/` into `dist/client/` via Vite |
+| `typecheck` | `bun run typecheck` | Type-check backend (`tsconfig.json`) and frontend (`tsconfig.web.json`) |
+| `start` | `bun run start` | Production server serving API, SSE, and `dist/client/` |
+| `test` | `bun test` | Run unit, monitor, frontend, security, route, and documentation tests |
 
 ## Environment
 
 - **Port:** `6969` default (`BASHO_PORT`)
 - **Host:** `0.0.0.0` default (`BASHO_HOST`)
-- **Telemetry interval:** `2s` unified SSE push (`15s` keep-alive heartbeat)
+- **Telemetry interval:** `2s` unified SSE push via `/api/system/stream` (`15s` keep-alive heartbeat)
 - **GPU monitoring:** `systeminformation` with `nvidia-smi` CLI fallback
-- **Disk monitoring:** Per-physical-disk aggregation with LVM (`/dev/mapper`, `/dev/dm-*`) awareness and real-time read/write IOPS
+- **Disk monitoring:** Per-physical-disk aggregation with LVM (`/dev/mapper`, `/dev/dm-*`) awareness, read/write byte throughput, and real-time read/write IOPS
 - **Service scan:** Concurrent TCP probes (`200` concurrency, `150ms` timeout) across ports `1-9999` on `localhost` with port 22 excluded
 - **Security store:** SQLite database at `BASHO_SECURITY_DB` (`data/basho-security.db`, `0700` dir / `0600` file)
 
 ## Architecture
 
-The security runtime lives in `src/security/`, wired through `src/routes/security.tsx` and rendered by `src/templates/security.tsx` (with defaults in `config/security.json`, optional helper `scripts/basho-lockdown-helper.sh`, and suites under `tests/security/`).
+The security runtime lives in `src/security/`, wired through `src/routes/security.ts` and rendered by the SolidJS + `@pelen/kit` v0.4.0 frontend in `web/src/views/SecurityView.tsx` (with defaults in `config/security.json`, optional helper `scripts/basho-lockdown-helper.sh`, and suites under `tests/security/`).
 
 ```
 src/
-  main.ts                 — Entry point, Hono app bootstrap, security runtime & static file server
+  main.ts                 - Entry point, Hono app bootstrap, security runtime & dist/client static server
   monitors/
-    system.ts             — CPU, RAM, GPU, physical disk, and block I/O stats collection
+    system.ts             - CPU, RAM, GPU, physical disk byte throughput, and block I/O stats collection
   routes/
-    pages.tsx             — Full-page and HTMX partial route handlers (/ and /services)
-    security.tsx          — Security tab routes, session login, CSRF-protected controls & proposals
-    sse.ts                — SSE endpoints (/sse/system-stats, /sse/security) for live telemetry
+    pages.ts              - SPA shell helpers, /, /services, and /api/services
+    security.ts           - /security, /security/login, security JSON/API routes, session login, CSRF-protected controls & proposals
+    system.ts             - /api/system JSON snapshot and /api/system/stream SSE telemetry endpoint
+    sse.ts                - /sse/security SSE endpoint for live security status updates
   security/
-    ai-analyst.ts         — Bounded read-only AI investigation and verdict validation
-    ai-provider.ts        — Kerf routing, model policy, guarded transport, and cooldowns
-    auth.ts               — Signed HttpOnly session cookies, CSRF tokens & loopback/remote auth guards
-    collector.ts          — 8-criterion posture checks and socket/UFW/Tailscale exposure collector
-    config.ts             — Validated config/security.json + environment loader
-    demo.ts               — Isolated lab-node-01 fixture runtime for BASHO_DEMO_SECURITY=1
-    events.ts             — Bounded journald & socket burst triage and corroboration rules
-    lockdown.ts           — DeadMansSwitch, mode policy, workload & privileged helper adapters
-    notifications.ts      — Queued multi-channel alert dispatcher (in-app, desktop, ntfy, Discord, Telegram)
-    runner.ts             — Fixed-argument subprocess runner with output and timeout bounds
-    runtime.ts            — Scheduled scan loop, event triage cooldown, state orchestration & SSE bridge
-    store.ts              — bun:sqlite persistence, private file permissions & bounded retention
-    types.ts              — Domain types (SecurityScan, LockdownMode, SecurityAlert, AlertChannel)
+    ai-analyst.ts         - Bounded read-only AI investigation and verdict validation
+    ai-provider.ts        - Kerf routing, model policy, guarded transport, and cooldowns
+    auth.ts               - Signed HttpOnly session cookies, CSRF tokens & loopback/remote auth guards
+    collector.ts          - 8-criterion posture checks and socket/UFW/Tailscale exposure collector
+    config.ts             - Validated config/security.json + environment loader
+    demo.ts               - Isolated lab-node-01 fixture runtime for BASHO_DEMO_SECURITY=1
+    events.ts             - Bounded journald & socket burst triage and corroboration rules
+    lockdown.ts           - DeadMansSwitch, mode policy, workload & privileged helper adapters
+    notifications.ts      - Queued multi-channel alert dispatcher (in-app, desktop, ntfy, Discord, Telegram)
+    runner.ts             - Fixed-argument subprocess runner with output and timeout bounds
+    runtime.ts            - Scheduled scan loop, event triage cooldown, state orchestration & SSE bridge
+    store.ts              - bun:sqlite persistence, private file permissions & bounded retention
+    types.ts              - Domain types (SecurityScan, LockdownMode, SecurityAlert, AlertChannel)
   services/
-    registry.ts           — Static service config loader (config/services.json)
-    scanner.ts            — Local TCP port scanner (port 22 excluded) with HTTP title detection & 30s TTL cache
-  templates/
-    app.css               — Tailwind CSS v4 source, DaisyUI plugin & OpenCode dark/light themes
-    app.tsx               — App shell (sticky top status bar + fixed mobile bottom navbar)
-    dashboard.tsx         — Resource monitor dashboard (quick telemetry strip, CPU/RAM/GPU/Disk cards)
-    layout.tsx            — HTML document wrapper, theme initialization & script includes
-    security.tsx          — Security posture, exposure matrix, containment & event feed UI
-    services.tsx          — Service discovery view (search filter, online counter, endpoint cards)
+    registry.ts           - Static service config loader (config/services.json)
+    scanner.ts            - Local TCP port scanner (port 22 excluded) with HTTP title detection & 30s TTL cache
+web/
+  index.html              - SPA entry HTML with pre-paint Pelen theme boot script
+  public/
+    favicon.svg           - Bar-chart monitoring SVG favicon
+  src/
+    App.tsx               - PelenApiProvider, AppShell, navigation, ThemeSwitcher & Toaster
+    index.tsx             - SolidJS mount entry point
+    styles.css            - Tailwind CSS v4 + @pelen/kit theme and UI stylesheet imports
+    views/
+      ResourcesView.tsx   - SystemStatusStrip, CpuCard, RamCard, GpuCard & DiskCard telemetry view
+      ServicesView.tsx    - MetricCard KPIs & searchable/filterable service DataTable
+      SecurityView.tsx    - Security posture KPIs, alert banner, controls, 4-tab layout & policy drawer
+      SecurityLoginView.tsx - Same-origin operator token login view
+    components/security/
+      SecurityActivityTab.tsx    - 24h signal/noise BarChart & filterable event DataTable
+      SecurityAlertsBanner.tsx   - Active breach/warning alert banners with jump & dismiss actions
+      SecurityAuditTab.tsx       - 8-criterion posture checks & AI investigation SequenceCard trail
+      SecurityContainmentTab.tsx - Pending proposals, approve confirmation Dialog, active leases & audit log
+      SecurityControlsBar.tsx    - Scan Now, Lockdown Mode selector, Test Alert & channel health badges
+      SecurityExposureTab.tsx    - Listening sockets & UFW/Tailscale reachability DataTable
+      SecuritySettingsPanel.tsx  - Collapsible scan cadence (scanIntervalMinutes) & 8-criterion posture toggle controls
+    lib/
+      format.ts           - Duration, UTC, severity, URL safety & LAN hostname rewrite helpers
+      router.ts           - History API client router & AppLink component
+      security-api.ts     - Typed fetch wrappers for /api/services and /security/* endpoints
+      telemetry.ts        - Reconnecting SSE client adapter for createSystemTelemetry
+      types.ts            - Shared frontend DTO types
+    stores/
+      security.ts         - Security reactive store, SSE subscription, clock-skew timers & mutations
 config/
-  security.json           — Default security posture, AI, notification, and lockdown settings
-  services.json           — Static service definitions
+  security.json           - Default security posture, AI, notification, and lockdown settings
+  services.json           - Static service definitions
 scripts/
-  basho-lockdown-helper.sh — Optional root-owned UFW + systemd-run rollback containment helper
-static/
-  favicon.svg             — Bar-chart monitoring SVG favicon
-  style.css               — Built CSS (generated)
-  handlers.js             — HTMX SSE handlers, SVG chart rendering, dynamic disk cards, service health checks & theme toggle
-  htmx.min.js             — HTMX runtime
-  htmx-ext-sse.min.js     — HTMX SSE extension
+  basho-lockdown-helper.sh - Optional root-owned UFW + systemd-run rollback containment helper
 tests/
-  security/               — Unit, integration, helper, route/UI, and docs verification suites
+  monitors/               - System telemetry & physical disk aggregation tests
+  security/               - Unit, integration, helper, route/UI, and docs verification suites
+  web/                    - Frontend formatting, telemetry, and security store tests
 docs/
-  screenshots/            — Desktop and mobile UI screenshots
+  screenshots/            - Desktop and mobile UI screenshots
 ```

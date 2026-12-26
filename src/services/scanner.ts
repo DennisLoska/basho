@@ -43,6 +43,7 @@ export interface ScanOptions {
   ports?: number[];
   probe?: (host: string, port: number) => Promise<boolean>;
   title?: (host: string, port: number) => Promise<string | null>;
+  forceRefresh?: boolean;
 }
 
 interface OpenPort {
@@ -52,6 +53,8 @@ interface OpenPort {
 
 let cachedResult: ServiceEntry[] | null = null;
 let lastScan = 0;
+let scanGeneration = 0;
+let cachedGeneration = 0;
 const SCAN_TTL = 30_000;
 
 function guessName(port: number, title?: string): string {
@@ -160,11 +163,18 @@ async function fetchAllTitles(
 }
 
 export async function scan(options?: ScanOptions): Promise<ServiceEntry[]> {
-  const useCache = options === undefined;
+  const isDefaultScan =
+    options === undefined ||
+    (options.ports === undefined &&
+      options.probe === undefined &&
+      options.title === undefined);
+  const bypassCache = options?.forceRefresh === true;
   const now = Date.now();
-  if (useCache && cachedResult && now - lastScan < SCAN_TTL) {
+  if (isDefaultScan && !bypassCache && cachedResult && now - lastScan < SCAN_TTL) {
     return cachedResult;
   }
+
+  const gen = isDefaultScan ? ++scanGeneration : 0;
 
   const ports = (options?.ports ?? Array.from({ length: 9999 }, (_, i) => i + 1))
     .filter((port) => port !== 22);
@@ -178,14 +188,15 @@ export async function scan(options?: ScanOptions): Promise<ServiceEntry[]> {
     entries.push({
       name: guessName(port, title ?? undefined),
       url: `http://localhost:${port}`,
-      description: `${hostLabel(host)} port ${port}${title ? ` — ${title}` : ""}`,
+      description: `${hostLabel(host)} port ${port}${title ? ` - ${title}` : ""}`,
       icon: guessIcon(port),
     });
   }
 
-  if (useCache) {
+  if (isDefaultScan && gen >= cachedGeneration) {
     cachedResult = entries;
-    lastScan = now;
+    lastScan = Date.now();
+    cachedGeneration = gen;
   }
   return entries;
 }
