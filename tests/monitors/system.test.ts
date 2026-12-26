@@ -1372,4 +1372,100 @@ describe("readNativeGpus", () => {
       },
     ]);
   });
+
+  test("preserves distinguishing GPU model suffixes and does not match RTX 4070 with RTX 4070 Ti", async () => {
+    const gpus = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            model: "RTX 4070",
+            vendor: "NVIDIA Corporation",
+            vram: 12288,
+            memoryTotal: 12288,
+            memoryUsed: 2048,
+            utilizationGpu: undefined,
+          },
+        ],
+      }),
+      runNvidiaSmi: () =>
+        "NVIDIA GeForce RTX 4070 Ti, 68, 4096, 12288, 66, 190.0, 285.0, 55\n",
+    });
+
+    expect(gpus).toEqual([
+      {
+        index: 0,
+        name: "RTX 4070",
+        vendor: "nvidia",
+        utilizationPercent: 0,
+        vramUsedBytes: 2048 * 1024 * 1024,
+        vramTotalBytes: 12288 * 1024 * 1024,
+      },
+      {
+        index: 1,
+        name: "NVIDIA GeForce RTX 4070 Ti",
+        vendor: "nvidia",
+        utilizationPercent: 68,
+        vramUsedBytes: 4096 * 1024 * 1024,
+        vramTotalBytes: 12288 * 1024 * 1024,
+        temperatureC: 66,
+        powerWatts: 190,
+        powerLimitWatts: 285,
+        fanPercent: 55,
+      },
+    ]);
+  });
+
+  test("deduplicates equivalent GPU model aliases when bus IDs are unavailable", async () => {
+    const gpus = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            model: "RTX 4090",
+            vendor: "NVIDIA Corporation",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 6144,
+            utilizationGpu: 38,
+            temperatureGpu: 61,
+            powerDraw: 195,
+            powerLimit: 450,
+            fanSpeed: 40,
+          },
+          {
+            model: "NVIDIA GeForce RTX 3090",
+            vendor: "NVIDIA Corporation",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 2048,
+            utilizationGpu: undefined,
+          },
+        ],
+      }),
+      runNvidiaSmi: () =>
+        "NVIDIA GeForce RTX 4090, 42, 6144, 24576, 63, 210.0, 450.0, 44\n",
+    });
+
+    expect(gpus).toEqual([
+      {
+        index: 0,
+        name: "NVIDIA GeForce RTX 4090",
+        vendor: "nvidia",
+        utilizationPercent: 42,
+        vramUsedBytes: 6144 * 1024 * 1024,
+        vramTotalBytes: 24576 * 1024 * 1024,
+        temperatureC: 63,
+        powerWatts: 210,
+        powerLimitWatts: 450,
+        fanPercent: 44,
+      },
+      {
+        index: 1,
+        name: "NVIDIA GeForce RTX 3090",
+        vendor: "nvidia",
+        utilizationPercent: 0,
+        vramUsedBytes: 2048 * 1024 * 1024,
+        vramTotalBytes: 24576 * 1024 * 1024,
+      },
+    ]);
+  });
 });

@@ -743,44 +743,23 @@ function normalizePciBusId(raw: string | undefined): string | null {
   return cleaned;
 }
 
-function normalizeGpuName(raw: string | undefined): string | null {
+const LEADING_GPU_BRAND_PREFIX =
+  /^(?:(?:nvidia|corporation|corp|geforce|amd|ati|intel)(?:\s+|$))+/;
+
+const GENERIC_GPU_MODEL_PATTERN = /^(?:gpu(?:\s+\d+)?|device\s+[0-9a-f]+)$/;
+
+export function canonicalGpuModel(raw: string | undefined): string {
   const normalized = (raw ?? "")
-    .trim()
     .toLowerCase()
-    .replace(/^nvidia\s+(?:corporation\s+)?/, "")
-    .replace(/\s+/g, " ");
-  return normalized.length > 0 ? normalized : null;
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  if (!normalized) return "";
+  return normalized.replace(LEADING_GPU_BRAND_PREFIX, "").trim();
 }
 
-const GENERIC_GPU_NAME_PATTERN =
-  /^(?:nvidia|nvidia corporation|nvidia gpu(?:\s+\d+)?|gpu(?:\s+\d+)?|(?:nvidia(?:\s+corporation)?\s+)?device\s+[0-9a-f]+)$/i;
-
-function isGenericGpuName(name: string): boolean {
-  return name.length === 0 || GENERIC_GPU_NAME_PATTERN.test(name);
-}
-
-function containsTokenSubstring(haystack: string, needle: string): boolean {
-  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`).test(haystack);
-}
-
-function isCompatibleGpuModel(ctrlName: string, rowName: string): boolean {
-  const cleanCtrl = ctrlName.trim().toLowerCase().replace(/\s+/g, " ");
-  const cleanRow = rowName.trim().toLowerCase().replace(/\s+/g, " ");
-  if (isGenericGpuName(cleanCtrl) || isGenericGpuName(cleanRow)) {
-    return true;
-  }
-
-  const normCtrl = normalizeGpuName(cleanCtrl);
-  const normRow = normalizeGpuName(cleanRow);
-  if (!normCtrl || !normRow) {
-    return true;
-  }
-  if (normCtrl === normRow) {
-    return true;
-  }
-
-  return containsTokenSubstring(normCtrl, normRow) || containsTokenSubstring(normRow, normCtrl);
+function isGenericGpuName(raw: string | undefined): boolean {
+  const canonical = canonicalGpuModel(raw);
+  return canonical.length === 0 || GENERIC_GPU_MODEL_PATTERN.test(canonical);
 }
 
 function mapGraphicsController(ctrl: NativeGpuController, index: number): GpuTelemetry {
@@ -901,7 +880,7 @@ function mergeNvidiaSmiRows(
     }
   }
 
-  // Priority 2: Match by normalized GPU model name, prioritizing controllers missing utilization.
+  // Priority 2: Match by canonical GPU model name, prioritizing controllers missing utilization.
   const unmatchedByPriority = [
     ...nvidiaIndices.filter(
       (cIdx) => !matchedRowByController.has(cIdx) && !hasValidUtilization(controllers[cIdx]!),
@@ -913,14 +892,17 @@ function mergeNvidiaSmiRows(
 
   for (const cIdx of unmatchedByPriority) {
     const ctrl = controllers[cIdx]!;
-    const ctrlName = normalizeGpuName(ctrl.model || ctrl.name);
-    if (!ctrlName) continue;
+    const ctrlRawName = ctrl.model || ctrl.name || "";
+    if (isGenericGpuName(ctrlRawName)) continue;
+    const ctrlModel = canonicalGpuModel(ctrlRawName);
+    if (!ctrlModel) continue;
     const ctrlBusId = normalizePciBusId(ctrl.busAddress);
     for (let rIdx = 0; rIdx < smiRows.length; rIdx += 1) {
       if (usedRowIndices.has(rIdx)) continue;
       const row = smiRows[rIdx]!;
       if (ctrlBusId !== null && row.busId !== null && ctrlBusId !== row.busId) continue;
-      if (normalizeGpuName(row.gpu.name) === ctrlName) {
+      if (isGenericGpuName(row.gpu.name)) continue;
+      if (canonicalGpuModel(row.gpu.name) === ctrlModel) {
         matchedRowByController.set(cIdx, row);
         usedRowIndices.add(rIdx);
         break;
@@ -943,12 +925,13 @@ function mergeNvidiaSmiRows(
       const ctrl = controllers[cIdx]!;
       const ctrlBusId = normalizePciBusId(ctrl.busAddress);
       const ctrlName = ctrl.model || ctrl.name || "";
+      const ctrlGeneric = isGenericGpuName(ctrlName);
       const matchIdx = unusedRowIndices.find((rIdx) => {
         if (usedRowIndices.has(rIdx)) return false;
         const row = smiRows[rIdx]!;
         const rowBusId = row.busId;
         if (ctrlBusId !== null && rowBusId !== null && ctrlBusId !== rowBusId) return false;
-        return isCompatibleGpuModel(ctrlName, row.gpu.name);
+        return ctrlGeneric || isGenericGpuName(row.gpu.name);
       });
       if (matchIdx !== undefined) {
         matchedRowByController.set(cIdx, smiRows[matchIdx]!);
@@ -957,27 +940,44 @@ function mergeNvidiaSmiRows(
     }
   }
 
-  const matchedBusIds = new Set<string>();
+  const emittedBusIds = new Set<string>();
+  const emittedBuslessNvidiaModels = new Set<string>();
   const merged: GpuTelemetry[] = [];
   for (let i = 0; i < controllers.length; i += 1) {
     const ctrl = controllers[i]!;
+    const ctrlBusId = normalizePciBusId(ctrl.busAddress);
     const matched = matchedRowByController.get(i);
     if (matched) {
       merged.push({ ...matched.gpu, index: merged.length });
-      if (matched.busId !== null) matchedBusIds.add(matched.busId);
-      const ctrlBusId = normalizePciBusId(ctrl.busAddress);
-      if (ctrlBusId !== null) matchedBusIds.add(ctrlBusId);
+      if (matched.busId !== null) emittedBusIds.add(matched.busId);
+      if (ctrlBusId !== null) emittedBusIds.add(ctrlBusId);
+      if (matched.busId === null && ctrlBusId === null && !isGenericGpuName(matched.gpu.name)) {
+        emittedBuslessNvidiaModels.add(canonicalGpuModel(matched.gpu.name));
+      }
     } else if (isUsableGraphicsController(ctrl)) {
-      merged.push(mapGraphicsController(ctrl, merged.length));
+      const mapped = mapGraphicsController(ctrl, merged.length);
+      merged.push(mapped);
+      if (ctrlBusId !== null) {
+        emittedBusIds.add(ctrlBusId);
+      } else if (mapped.vendor === "nvidia" && !isGenericGpuName(mapped.name)) {
+        emittedBuslessNvidiaModels.add(canonicalGpuModel(mapped.name));
+      }
     }
   }
 
   for (let rIdx = 0; rIdx < smiRows.length; rIdx += 1) {
     if (usedRowIndices.has(rIdx)) continue;
     const row = smiRows[rIdx]!;
-    if (row.busId !== null && matchedBusIds.has(row.busId)) continue;
+    if (row.busId !== null && emittedBusIds.has(row.busId)) continue;
+    if (
+      row.busId === null &&
+      !isGenericGpuName(row.gpu.name) &&
+      emittedBuslessNvidiaModels.has(canonicalGpuModel(row.gpu.name))
+    ) {
+      continue;
+    }
     merged.push({ ...row.gpu, index: merged.length });
-    if (row.busId !== null) matchedBusIds.add(row.busId);
+    if (row.busId !== null) emittedBusIds.add(row.busId);
   }
 
   return merged;
