@@ -251,6 +251,7 @@ function AppContent(): JSX.Element {
             telemetry={telemetry}
             variant="compact"
             onClick={() => navigate("/")}
+            class="hidden xl:inline-flex"
           />
         }
         headerActions={<ThemeSwitcher align="end" />}

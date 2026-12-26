@@ -1846,6 +1846,7 @@ describe("web/src/stores/security hardening", () => {
     expect(appSource).toContain('{ href: "/settings", label: "Settings", icon: IconSliders, match: "exact" }');
     expect(appSource).toContain("<SystemStatusStrip");
     expect(appSource).toContain('variant="compact"');
+    expect(appSource).toContain('class="hidden xl:inline-flex"');
     expect(appSource).toContain('headerActions={<ThemeSwitcher align="end" />}');
     expect(appSource).toContain('title="Security Auditor"');
 
@@ -1855,8 +1856,13 @@ describe("web/src/stores/security hardening", () => {
     expect(appSource).not.toContain("100dvh");
     expect(appSource).not.toContain("./components/AppHeader");
     expect(appSource).not.toContain("./components/MobileBottomNav");
-    expect(appSource).toMatch(/<ChatLauncher[\s\S]*?label="Open Security Auditor"[\s\S]*?\/>/);
-    expect(appSource).not.toMatch(/<ChatLauncher[^>]*\bclass=/);
+    const chatLauncherMatch = appSource.match(/<ChatLauncher[\s\S]*?\/>/);
+    expect(chatLauncherMatch).not.toBeNull();
+    expect(chatLauncherMatch![0]).toContain('label="Open Security Auditor"');
+    expect(chatLauncherMatch![0]).not.toMatch(/\b(?:class|bottomOffset)=/);
+    const toasterMatch = appSource.match(/<Toaster[\s\S]*?\/>/);
+    expect(toasterMatch).not.toBeNull();
+    expect(toasterMatch![0]).not.toMatch(/\bclass=/);
 
     expect(resourcesSource).not.toContain("SystemStatusStrip");
 
