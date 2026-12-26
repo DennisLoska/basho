@@ -52,7 +52,7 @@ function titleForPath(path: string): string {
     case "/security":
       return "Security · Basho";
     case "/chat":
-      return "Auditor Chat · Basho";
+      return "Chat · Basho";
     case "/settings":
       return "Settings · Basho";
     case "/security/login":
@@ -140,7 +140,7 @@ function AppContent(): JSX.Element {
             </Show>
           ),
         },
-        { href: "/chat", label: "Auditor Chat", icon: IconMessage },
+        { href: "/chat", label: "Chat", icon: IconMessage },
         { href: "/settings", label: "Settings", icon: IconSliders },
       ],
     },
