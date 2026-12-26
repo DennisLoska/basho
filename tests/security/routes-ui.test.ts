@@ -876,6 +876,138 @@ test("login enforces synchronous rate limit across 12 concurrent requests from o
   );
 });
 
+test("tokenless login enforces same-origin, body size limit, and valid UTF-8 on both login routes", async () => {
+  await withDemoApp(async ({ app }) => {
+    const oversizedBody = "x".repeat(20 * 1024);
+    const invalidUtf8 = new Uint8Array([0xff, 0xfe, 0xfd]);
+
+    for (const path of ["/api/security/login", "/security/login"]) {
+      const foreignOrigin = await app.request(`${LOCAL_ORIGIN}${path}`, {
+        method: "POST",
+        headers: { origin: "http://evil.example" },
+      });
+      expect(foreignOrigin.status).toBe(403);
+      expect(foreignOrigin.headers.get("cache-control")).toContain("no-store");
+
+      const missingOrigin = await app.request(`${LOCAL_ORIGIN}${path}`, {
+        method: "POST",
+      });
+      expect(missingOrigin.status).toBe(403);
+      expect(missingOrigin.headers.get("cache-control")).toContain("no-store");
+
+      const oversized = await app.request(`${LOCAL_ORIGIN}${path}`, {
+        method: "POST",
+        headers: { origin: LOCAL_ORIGIN },
+        body: oversizedBody,
+      });
+      expect(oversized.status).toBe(413);
+      expect(oversized.headers.get("cache-control")).toContain("no-store");
+
+      const badUtf8 = await app.request(`${LOCAL_ORIGIN}${path}`, {
+        method: "POST",
+        headers: { origin: LOCAL_ORIGIN },
+        body: invalidUtf8,
+      });
+      expect(badUtf8.status).toBe(400);
+      expect(badUtf8.headers.get("cache-control")).toContain("no-store");
+    }
+
+    // Same-origin empty body without Content-Type succeeds in tokenless mode
+    const okApi = await app.request(`${LOCAL_ORIGIN}/api/security/login`, {
+      method: "POST",
+      headers: { origin: LOCAL_ORIGIN },
+    });
+    expect(okApi.status).toBe(200);
+    expect(okApi.headers.get("content-type")).toContain("application/json");
+    const okApiBody = (await okApi.json()) as SecurityLoginDto;
+    expect(okApiBody.ok).toBe(true);
+    expect(okApiBody.authenticated).toBe(true);
+
+    const okForm = await app.request(`${LOCAL_ORIGIN}/security/login`, {
+      method: "POST",
+      headers: { origin: LOCAL_ORIGIN },
+    });
+    expect(okForm.status).toBe(303);
+    expect(okForm.headers.get("location")).toBe("/security");
+  });
+});
+
+test("login rejects duplicate JSON keys, >64 JSON fields, and unexpected JSON/form fields without issuing a session cookie", async () => {
+  let peerIdx = 1;
+  await withDemoApp(
+    async ({ app }) => {
+      // Duplicate "token" key (literal and unicode-escaped)
+      const duplicateLiteral = await app.request(
+        `${LOCAL_ORIGIN}/api/security/login`,
+        jsonPost(`{"token":"wrong","token":"${TOKEN}"}`),
+      );
+      expect(duplicateLiteral.status).toBe(400);
+      expect(cookieHeader(duplicateLiteral)).not.toContain("basho_session=");
+      const dupLitBody = (await duplicateLiteral.json()) as SecurityLoginDto;
+      expect(dupLitBody.ok).toBe(false);
+      expect(dupLitBody.error).toBe("Duplicate login field rejected.");
+
+      const duplicateEscaped = await app.request(
+        `${LOCAL_ORIGIN}/api/security/login`,
+        jsonPost(`{"token":"${TOKEN}","\\u0074oken":"${TOKEN}"}`),
+      );
+      expect(duplicateEscaped.status).toBe(400);
+      expect(cookieHeader(duplicateEscaped)).not.toContain("basho_session=");
+      const dupEscBody = (await duplicateEscaped.json()) as SecurityLoginDto;
+      expect(dupEscBody.ok).toBe(false);
+      expect(dupEscBody.error).toBe("Duplicate login field rejected.");
+
+      // >64 top-level JSON fields
+      const tooManyJson =
+        "{" +
+        [`"token":"${TOKEN}"`, ...Array.from({ length: 64 }, (_, i) => `"f${i}":${i}`)].join(",") +
+        "}";
+      const tooManyRes = await app.request(
+        `${LOCAL_ORIGIN}/api/security/login`,
+        jsonPost(tooManyJson),
+      );
+      expect(tooManyRes.status).toBe(400);
+      expect(cookieHeader(tooManyRes)).not.toContain("basho_session=");
+      const tooManyBody = (await tooManyRes.json()) as SecurityLoginDto;
+      expect(tooManyBody.ok).toBe(false);
+      expect(tooManyBody.error).toBe("Too many login fields.");
+
+      // Unexpected field in JSON (including nested object/array and escaped quotes/braces)
+      const unexpectedJson = await app.request(
+        `${LOCAL_ORIGIN}/api/security/login`,
+        jsonPost(
+          `{"token":"${TOKEN}","extra":{"nested":"a\\"b\\\\}","arr":[1,"},"]}}`,
+        ),
+      );
+      expect(unexpectedJson.status).toBe(400);
+      expect(cookieHeader(unexpectedJson)).not.toContain("basho_session=");
+      const unexpectedJsonBody = (await unexpectedJson.json()) as SecurityLoginDto;
+      expect(unexpectedJsonBody.ok).toBe(false);
+      expect(unexpectedJsonBody.error).toBe("Unexpected login field.");
+
+      // Unexpected field in form-encoded login on both routes
+      const unexpectedFormApi = await app.request(
+        `${LOCAL_ORIGIN}/api/security/login`,
+        mutation({ token: TOKEN, extra: "1" }),
+      );
+      expect(unexpectedFormApi.status).toBe(400);
+      expect(cookieHeader(unexpectedFormApi)).not.toContain("basho_session=");
+      const unexpectedFormApiBody = (await unexpectedFormApi.json()) as SecurityLoginDto;
+      expect(unexpectedFormApiBody.ok).toBe(false);
+      expect(unexpectedFormApiBody.error).toBe("Unexpected login field.");
+
+      const unexpectedFormPage = await app.request(
+        `${LOCAL_ORIGIN}/security/login`,
+        mutation({ token: TOKEN, extra: "1" }),
+      );
+      expect(unexpectedFormPage.status).toBe(400);
+      expect(cookieHeader(unexpectedFormPage)).not.toContain("basho_session=");
+      expect(await unexpectedFormPage.text()).toBe("Unexpected login field.");
+    },
+    { token: TOKEN, peer: () => `198.51.100.${peerIdx++}` },
+  );
+});
+
 // ---------------------------------------------------------------------------
 // 6. Auth matrices & request hardening on mutation routes
 // ---------------------------------------------------------------------------
@@ -1091,6 +1223,82 @@ test("token-mode anonymous mutations with malformed bodies return 403 and never 
     },
     { token: TOKEN },
   );
+});
+
+test("mutation routes reject unexpected form fields with 400 before mutating runtime state", async () => {
+  await withDemoApp(async ({ app, runtime }) => {
+    const { cookie, csrf } = await localSession(app);
+
+    const pending = runtime
+      .view()
+      .proposals.find((proposal) => proposal.status === "pending" && proposal.revision === 1)!;
+    const activeAction = runtime.view().actions.find((entry) => entry.state === "active")!;
+    const activeAlert = runtime.view().alerts[0]!;
+
+    let scanCalls = 0;
+    const origRequestScan = runtime.requestScan.bind(runtime);
+    runtime.requestScan = (trigger) => {
+      scanCalls += 1;
+      return origRequestScan(trigger);
+    };
+
+    const routes: Array<{
+      name: string;
+      path: string;
+      body: Record<string, string>;
+    }> = [
+      { name: "scan", path: "/security/scan", body: { unexpected: "1" } },
+      {
+        name: "approve",
+        path: `/security/proposals/${pending.id}/approve`,
+        body: { revision: "1", unexpected: "1" },
+      },
+      {
+        name: "reject",
+        path: `/security/proposals/${pending.id}/reject`,
+        body: { revision: "1", unexpected: "1" },
+      },
+      {
+        name: "unlock",
+        path: `/security/actions/${activeAction.id}/unlock`,
+        body: { unexpected: "1" },
+      },
+      {
+        name: "dismiss",
+        path: `/security/alerts/${activeAlert.id}/dismiss`,
+        body: { unexpected: "1" },
+      },
+    ];
+
+    for (const route of routes) {
+      const jsonRes = await app.request(
+        `${LOCAL_ORIGIN}${route.path}`,
+        mutation(route.body, { cookie, csrf, json: true }),
+      );
+      expect(jsonRes.status).toBe(400);
+      expect(jsonRes.headers.get("content-type")).toContain("application/json");
+      const jsonBody = (await jsonRes.json()) as SecurityMutationDto;
+      expect(jsonBody.ok).toBe(false);
+      expect(jsonBody.error).toBe("Unexpected form field.");
+      expect(jsonBody.view).toBeDefined();
+      expect(typeof jsonBody.csrfToken).toBe("string");
+      expect(jsonBody.dot).toBeDefined();
+
+      const formRes = await app.request(
+        `${LOCAL_ORIGIN}${route.path}`,
+        mutation(route.body, { cookie, csrf }),
+      );
+      expect(formRes.status).toBe(400);
+      expect(await formRes.text()).toBe("Unexpected form field.");
+    }
+
+    // Confirm zero runtime mutations occurred
+    expect(scanCalls).toBe(0);
+    const view = runtime.view();
+    expect(view.proposals.find((p) => p.id === pending.id)?.status).toBe("pending");
+    expect(view.actions.find((a) => a.id === activeAction.id)?.state).toBe("active");
+    expect(view.alerts.some((a) => a.id === activeAlert.id)).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------

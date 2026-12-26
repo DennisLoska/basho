@@ -26,6 +26,10 @@ const MODE_SET = new Set<string>(lockdownModes);
 const CRITERION_SET = new Set<string>(criterionIds);
 const CHANNEL_SET = new Set<string>(alertChannels);
 const CSRF_FIELD_NAMES = new Set(["csrf", "_csrf", "csrfToken"]);
+const EMPTY_FIELD_SET: ReadonlySet<string> = new Set();
+const MODE_FIELD_SET: ReadonlySet<string> = new Set(["mode"]);
+const REVISION_FIELD_SET: ReadonlySet<string> = new Set(["revision"]);
+const CHANNEL_FIELD_SET: ReadonlySet<string> = new Set(["channel"]);
 
 export interface SecurityRouterOptions {
   runtime: SecurityRuntime;
@@ -189,6 +193,149 @@ async function parseUrlEncodedForm(request: Request): Promise<ParsedFormResult> 
   return { ok: true, fields };
 }
 
+function hasUnexpectedField(
+  fields: Map<string, string>,
+  allowed: ReadonlySet<string> = EMPTY_FIELD_SET,
+): boolean {
+  for (const key of fields.keys()) {
+    if (!CSRF_FIELD_NAMES.has(key) && !allowed.has(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isJsonWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+}
+
+function skipJsonWhitespace(text: string, index: number): number {
+  let i = index;
+  while (i < text.length && isJsonWhitespace(text[i]!)) {
+    i += 1;
+  }
+  return i;
+}
+
+function scanJsonStringEnd(text: string, quoteIndex: number): number {
+  if (text[quoteIndex] !== '"') return -1;
+  let i = quoteIndex + 1;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function skipJsonValue(text: string, index: number): number {
+  let i = skipJsonWhitespace(text, index);
+  if (i >= text.length) return -1;
+  const first = text[i]!;
+  if (first === '"') {
+    return scanJsonStringEnd(text, i);
+  }
+  if (first === "{" || first === "[") {
+    let depth = 0;
+    while (i < text.length) {
+      const ch = text[i]!;
+      if (ch === '"') {
+        const next = scanJsonStringEnd(text, i);
+        if (next === -1) return -1;
+        i = next;
+        continue;
+      }
+      if (ch === "{" || ch === "[") {
+        depth += 1;
+      } else if (ch === "}" || ch === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          return i + 1;
+        }
+      }
+      i += 1;
+    }
+    return -1;
+  }
+  const start = i;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "," || ch === "}" || ch === "]" || isJsonWhitespace(ch)) {
+      break;
+    }
+    i += 1;
+  }
+  return i > start ? i : -1;
+}
+
+function parseTopLevelJsonObjectKeys(
+  text: string,
+  maxFields: number,
+): { ok: true; keys: Set<string> } | { ok: false; status: 400; message: string } {
+  let i = skipJsonWhitespace(text, 0);
+  if (text[i] !== "{") {
+    return { ok: false, status: 400, message: "Invalid JSON body." };
+  }
+  i = skipJsonWhitespace(text, i + 1);
+  const keys = new Set<string>();
+  if (text[i] === "}") {
+    return { ok: true, keys };
+  }
+
+  let count = 0;
+  while (i < text.length) {
+    i = skipJsonWhitespace(text, i);
+    const keyEnd = scanJsonStringEnd(text, i);
+    if (keyEnd === -1) {
+      return { ok: false, status: 400, message: "Invalid JSON body." };
+    }
+    let key: unknown;
+    try {
+      key = JSON.parse(text.slice(i, keyEnd));
+    } catch {
+      return { ok: false, status: 400, message: "Invalid JSON body." };
+    }
+    if (typeof key !== "string") {
+      return { ok: false, status: 400, message: "Invalid JSON body." };
+    }
+
+    count += 1;
+    if (count > maxFields) {
+      return { ok: false, status: 400, message: "Too many login fields." };
+    }
+    if (keys.has(key)) {
+      return { ok: false, status: 400, message: "Duplicate login field rejected." };
+    }
+    keys.add(key);
+
+    i = skipJsonWhitespace(text, keyEnd);
+    if (text[i] !== ":") {
+      return { ok: false, status: 400, message: "Invalid JSON body." };
+    }
+    const valueEnd = skipJsonValue(text, i + 1);
+    if (valueEnd === -1) {
+      return { ok: false, status: 400, message: "Invalid JSON body." };
+    }
+    i = skipJsonWhitespace(text, valueEnd);
+    if (text[i] === ",") {
+      i += 1;
+      continue;
+    }
+    if (text[i] === "}") {
+      return { ok: true, keys };
+    }
+    return { ok: false, status: 400, message: "Invalid JSON body." };
+  }
+
+  return { ok: false, status: 400, message: "Invalid JSON body." };
+}
+
 async function parseLoginToken(request: Request): Promise<ParsedLoginResult> {
   const contentType = request.headers.get("content-type");
   if (isJsonContentType(contentType)) {
@@ -202,10 +349,20 @@ async function parseLoginToken(request: Request): Promise<ParsedLoginResult> {
     } catch {
       return { ok: false, status: 400, message: "Invalid JSON body." };
     }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { ok: false, status: 400, message: "Expected JSON object with string token." };
+    }
+    const keyScan = parseTopLevelJsonObjectKeys(read.text, MAX_FORM_FIELDS);
+    if (!keyScan.ok) {
+      return keyScan;
+    }
+    for (const key of keyScan.keys) {
+      if (key !== "token") {
+        return { ok: false, status: 400, message: "Unexpected login field." };
+      }
+    }
     if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      Array.isArray(parsed) ||
+      !Object.prototype.hasOwnProperty.call(parsed, "token") ||
       typeof (parsed as Record<string, unknown>).token !== "string"
     ) {
       return { ok: false, status: 400, message: "Expected JSON object with string token." };
@@ -217,6 +374,11 @@ async function parseLoginToken(request: Request): Promise<ParsedLoginResult> {
     const parsed = await parseUrlEncodedForm(request);
     if (!parsed.ok) {
       return parsed;
+    }
+    for (const key of parsed.fields.keys()) {
+      if (key !== "token") {
+        return { ok: false, status: 400, message: "Unexpected login field." };
+      }
     }
     return { ok: true, token: parsed.fields.get("token") ?? "" };
   }
@@ -423,7 +585,20 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     c.header("Cache-Control", "no-store");
     const json = wantsJson(c, forceJson);
 
+    if (!isSameBrowserOrigin(c.req.raw, publicOrigin)) {
+      return json
+        ? c.json({ ok: false, error: "Forbidden origin." }, 403)
+        : c.text("Forbidden origin.", 403);
+    }
+
     if (!auth.tokenConfigured) {
+      const read = await readBoundedText(c.req.raw, MAX_FORM_BYTES);
+      if (!read.ok) {
+        return json
+          ? c.json({ ok: false, error: read.message }, read.status)
+          : c.text(read.message, read.status);
+      }
+
       if (json) {
         const peerIp = peer(c.req.raw);
         const csrf = auth.csrfToken(c.req.raw, peerIp);
@@ -444,12 +619,6 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
         );
       }
       return c.redirect("/security", 303);
-    }
-
-    if (!isSameBrowserOrigin(c.req.raw, publicOrigin)) {
-      return json
-        ? c.json({ ok: false, error: "Forbidden origin." }, 403)
-        : c.text("Forbidden origin.", 403);
     }
 
     const peerIp = peer(c.req.raw);
@@ -602,6 +771,10 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     const guarded = await guardMutation(c);
     if (!guarded.ok) return guarded.response;
 
+    if (hasUnexpectedField(guarded.fields)) {
+      return respondError(c, 400, "Unexpected form field.", { authenticated: true });
+    }
+
     void runtime.requestScan("manual").catch(() => {});
     return respondSuccess(c, "Security scan queued.");
   });
@@ -610,10 +783,8 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     const guarded = await guardMutation(c);
     if (!guarded.ok) return guarded.response;
 
-    for (const key of guarded.fields.keys()) {
-      if (!CSRF_FIELD_NAMES.has(key) && key !== "mode") {
-        return respondError(c, 400, "Unexpected form field.", { authenticated: true });
-      }
+    if (hasUnexpectedField(guarded.fields, MODE_FIELD_SET)) {
+      return respondError(c, 400, "Unexpected form field.", { authenticated: true });
     }
 
     const mode = guarded.fields.get("mode");
@@ -693,6 +864,10 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     const guarded = await guardMutation(c);
     if (!guarded.ok) return guarded.response;
 
+    if (hasUnexpectedField(guarded.fields, REVISION_FIELD_SET)) {
+      return respondError(c, 400, "Unexpected form field.", { authenticated: true });
+    }
+
     const revision = parsePositiveInt(guarded.fields.get("revision"));
     if (revision === null) {
       return respondError(c, 400, "A positive integer proposal revision is required.", {
@@ -724,6 +899,10 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     const guarded = await guardMutation(c);
     if (!guarded.ok) return guarded.response;
 
+    if (hasUnexpectedField(guarded.fields, REVISION_FIELD_SET)) {
+      return respondError(c, 400, "Unexpected form field.", { authenticated: true });
+    }
+
     const revision = parsePositiveInt(guarded.fields.get("revision"));
     if (revision === null) {
       return respondError(c, 400, "A positive integer proposal revision is required.", {
@@ -752,6 +931,10 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     const guarded = await guardMutation(c);
     if (!guarded.ok) return guarded.response;
 
+    if (hasUnexpectedField(guarded.fields)) {
+      return respondError(c, 400, "Unexpected form field.", { authenticated: true });
+    }
+
     const id = c.req.param("id");
     let unlocked: boolean;
     try {
@@ -773,10 +956,8 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     const guarded = await guardMutation(c);
     if (!guarded.ok) return guarded.response;
 
-    for (const key of guarded.fields.keys()) {
-      if (!CSRF_FIELD_NAMES.has(key) && key !== "channel") {
-        return respondError(c, 400, "Unexpected form field.", { authenticated: true });
-      }
+    if (hasUnexpectedField(guarded.fields, CHANNEL_FIELD_SET)) {
+      return respondError(c, 400, "Unexpected form field.", { authenticated: true });
     }
 
     const channelRaw = guarded.fields.get("channel");
@@ -804,6 +985,10 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
   app.post("/security/alerts/:id/dismiss", async (c) => {
     const guarded = await guardMutation(c);
     if (!guarded.ok) return guarded.response;
+
+    if (hasUnexpectedField(guarded.fields)) {
+      return respondError(c, 400, "Unexpected form field.", { authenticated: true });
+    }
 
     const id = c.req.param("id");
     let dismissed: boolean;
