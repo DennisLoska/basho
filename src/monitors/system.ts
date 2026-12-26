@@ -667,10 +667,10 @@ export interface BashoSystemProbeDeps {
   readDiskInputs?: () => Promise<ComputeDiskStatsParams>;
 }
 
-function inferGpuVendor(raw: string | undefined): GpuVendor {
+export function inferGpuVendor(raw: string | undefined): GpuVendor {
   const lower = (raw ?? "").toLowerCase();
   if (lower.includes("nvidia")) return "nvidia";
-  if (lower.includes("amd") || lower.includes("radeon") || lower.includes("ati")) return "amd";
+  if (lower.includes("amd") || lower.includes("radeon") || /\bati\b/.test(lower)) return "amd";
   if (lower.includes("intel")) return "intel";
   if (lower.includes("apple")) return "apple";
   return "unknown";

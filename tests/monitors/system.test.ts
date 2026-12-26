@@ -3,6 +3,7 @@ import type { SystemSnapshot } from "@pelen/kit/system";
 import {
   computeDiskStats,
   createBashoSystemProbe,
+  inferGpuVendor,
   matchPhysicalDisk,
   parseProcDiskstats,
   PerDiskIOTracker,
@@ -875,5 +876,18 @@ describe("createSystemRouter & createDemoSystemProbe", () => {
 
     const afterShutdown = await router.request("http://localhost/system/stream");
     expect(afterShutdown.status).toBe(503);
+  });
+});
+
+describe("inferGpuVendor", () => {
+  test("classifies Intel Corporation as intel and standalone ATI as amd", () => {
+    expect(inferGpuVendor("Intel Corporation UHD Graphics")).toBe("intel");
+    expect(inferGpuVendor("ATI Radeon HD")).toBe("amd");
+    expect(inferGpuVendor("ATI Technologies Inc. Mobility FireGL")).toBe("amd");
+    expect(inferGpuVendor("Advanced Micro Devices, Inc. [AMD/ATI] Navi 31")).toBe("amd");
+    expect(inferGpuVendor("NVIDIA Corporation GeForce RTX 4090")).toBe("nvidia");
+    expect(inferGpuVendor("Apple M3 Max")).toBe("apple");
+    expect(inferGpuVendor("Generic Corporation VGA")).toBe("unknown");
+    expect(inferGpuVendor(undefined)).toBe("unknown");
   });
 });

@@ -932,6 +932,117 @@ test("tokenless login enforces same-origin, body size limit, and valid UTF-8 on 
   });
 });
 
+test("tokenless login validates non-empty bodies (415 content-type, 400 duplicate/>64/unexpected fields) while allowing empty body", async () => {
+  await withDemoApp(async ({ app }) => {
+    const tooManyJson =
+      "{" +
+      [`"token":"ok"`, ...Array.from({ length: 64 }, (_, i) => `"f${i}":${i}`)].join(",") +
+      "}";
+    const tooManyForm = [
+      "token=ok",
+      ...Array.from({ length: 64 }, (_, i) => `f${i}=${i}`),
+    ].join("&");
+
+    for (const path of ["/api/security/login", "/security/login"]) {
+      // Unsupported Content-Type on non-empty body -> 415
+      const badContentType = await app.request(`${LOCAL_ORIGIN}${path}`, {
+        method: "POST",
+        headers: {
+          origin: LOCAL_ORIGIN,
+          "content-type": "text/plain",
+        },
+        body: "token=ok",
+      });
+      expect(badContentType.status).toBe(415);
+      expect(badContentType.headers.get("cache-control")).toContain("no-store");
+
+      // Duplicate JSON key -> 400
+      const dupJson = await app.request(
+        `${LOCAL_ORIGIN}${path}`,
+        jsonPost(`{"token":"a","token":"b"}`),
+      );
+      expect(dupJson.status).toBe(400);
+      expect(dupJson.headers.get("cache-control")).toContain("no-store");
+
+      // Duplicate form field -> 400
+      const dupForm = await app.request(
+        `${LOCAL_ORIGIN}${path}`,
+        mutation("token=a&token=b"),
+      );
+      expect(dupForm.status).toBe(400);
+      expect(dupForm.headers.get("cache-control")).toContain("no-store");
+
+      // >64 JSON fields -> 400
+      const overJson = await app.request(
+        `${LOCAL_ORIGIN}${path}`,
+        jsonPost(tooManyJson),
+      );
+      expect(overJson.status).toBe(400);
+      expect(overJson.headers.get("cache-control")).toContain("no-store");
+
+      // >64 form fields -> 400
+      const overForm = await app.request(
+        `${LOCAL_ORIGIN}${path}`,
+        mutation(tooManyForm),
+      );
+      expect(overForm.status).toBe(400);
+      expect(overForm.headers.get("cache-control")).toContain("no-store");
+
+      // Unexpected JSON field -> 400
+      const extraJson = await app.request(
+        `${LOCAL_ORIGIN}${path}`,
+        jsonPost({ token: "ok", extra: "1" }),
+      );
+      expect(extraJson.status).toBe(400);
+      expect(extraJson.headers.get("cache-control")).toContain("no-store");
+
+      // Unexpected form field -> 400
+      const extraForm = await app.request(
+        `${LOCAL_ORIGIN}${path}`,
+        mutation({ token: "ok", extra: "1" }),
+      );
+      expect(extraForm.status).toBe(400);
+      expect(extraForm.headers.get("cache-control")).toContain("no-store");
+    }
+
+    // Empty body tokenless login still succeeds on both routes
+    const emptyApi = await app.request(`${LOCAL_ORIGIN}/api/security/login`, {
+      method: "POST",
+      headers: { origin: LOCAL_ORIGIN },
+    });
+    expect(emptyApi.status).toBe(200);
+    const emptyApiBody = (await emptyApi.json()) as SecurityLoginDto;
+    expect(emptyApiBody.ok).toBe(true);
+    expect(emptyApiBody.authenticated).toBe(true);
+
+    const emptyForm = await app.request(`${LOCAL_ORIGIN}/security/login`, {
+      method: "POST",
+      headers: { origin: LOCAL_ORIGIN },
+    });
+    expect(emptyForm.status).toBe(303);
+    expect(emptyForm.headers.get("location")).toBe("/security");
+
+    // Valid JSON / form payloads also succeed cleanly in tokenless mode
+    const validJsonEmptyObj = await app.request(
+      `${LOCAL_ORIGIN}/api/security/login`,
+      jsonPost({}),
+    );
+    expect(validJsonEmptyObj.status).toBe(200);
+
+    const validJsonToken = await app.request(
+      `${LOCAL_ORIGIN}/api/security/login`,
+      jsonPost({ token: "" }),
+    );
+    expect(validJsonToken.status).toBe(200);
+
+    const validFormToken = await app.request(
+      `${LOCAL_ORIGIN}/security/login`,
+      mutation({ token: "" }),
+    );
+    expect(validFormToken.status).toBe(303);
+  });
+});
+
 test("login rejects duplicate JSON keys, >64 JSON fields, and unexpected JSON/form fields without issuing a session cookie", async () => {
   let peerIdx = 1;
   await withDemoApp(

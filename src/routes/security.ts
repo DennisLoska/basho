@@ -162,21 +162,8 @@ async function readBoundedText(
   }
 }
 
-async function parseUrlEncodedForm(request: Request): Promise<ParsedFormResult> {
-  if (!isFormUrlEncoded(request.headers.get("content-type"))) {
-    return {
-      ok: false,
-      status: 415,
-      message: "Expected application/x-www-form-urlencoded body.",
-    };
-  }
-
-  const read = await readBoundedText(request, MAX_FORM_BYTES);
-  if (!read.ok) {
-    return read;
-  }
-
-  const params = new URLSearchParams(read.text);
+function parseUrlEncodedFields(text: string): ParsedFormResult {
+  const params = new URLSearchParams(text);
   const fields = new Map<string, string>();
   let count = 0;
   for (const [key, value] of params.entries()) {
@@ -191,6 +178,23 @@ async function parseUrlEncodedForm(request: Request): Promise<ParsedFormResult> 
   }
 
   return { ok: true, fields };
+}
+
+async function parseUrlEncodedForm(request: Request): Promise<ParsedFormResult> {
+  if (!isFormUrlEncoded(request.headers.get("content-type"))) {
+    return {
+      ok: false,
+      status: 415,
+      message: "Expected application/x-www-form-urlencoded body.",
+    };
+  }
+
+  const read = await readBoundedText(request, MAX_FORM_BYTES);
+  if (!read.ok) {
+    return read;
+  }
+
+  return parseUrlEncodedFields(read.text);
 }
 
 function hasUnexpectedField(
@@ -336,23 +340,22 @@ function parseTopLevelJsonObjectKeys(
   return { ok: false, status: 400, message: "Invalid JSON body." };
 }
 
-async function parseLoginToken(request: Request): Promise<ParsedLoginResult> {
-  const contentType = request.headers.get("content-type");
+function parseLoginBody(
+  contentType: string | null,
+  text: string,
+  opts: { requireToken: boolean },
+): ParsedLoginResult {
   if (isJsonContentType(contentType)) {
-    const read = await readBoundedText(request, MAX_FORM_BYTES);
-    if (!read.ok) {
-      return read;
-    }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(read.text);
+      parsed = JSON.parse(text);
     } catch {
       return { ok: false, status: 400, message: "Invalid JSON body." };
     }
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       return { ok: false, status: 400, message: "Expected JSON object with string token." };
     }
-    const keyScan = parseTopLevelJsonObjectKeys(read.text, MAX_FORM_FIELDS);
+    const keyScan = parseTopLevelJsonObjectKeys(text, MAX_FORM_FIELDS);
     if (!keyScan.ok) {
       return keyScan;
     }
@@ -361,17 +364,21 @@ async function parseLoginToken(request: Request): Promise<ParsedLoginResult> {
         return { ok: false, status: 400, message: "Unexpected login field." };
       }
     }
-    if (
-      !Object.prototype.hasOwnProperty.call(parsed, "token") ||
-      typeof (parsed as Record<string, unknown>).token !== "string"
-    ) {
+    const hasToken = Object.prototype.hasOwnProperty.call(parsed, "token");
+    if (hasToken) {
+      if (typeof (parsed as Record<string, unknown>).token !== "string") {
+        return { ok: false, status: 400, message: "Expected JSON object with string token." };
+      }
+      return { ok: true, token: (parsed as { token: string }).token };
+    }
+    if (opts.requireToken) {
       return { ok: false, status: 400, message: "Expected JSON object with string token." };
     }
-    return { ok: true, token: (parsed as { token: string }).token };
+    return { ok: true, token: "" };
   }
 
   if (isFormUrlEncoded(contentType)) {
-    const parsed = await parseUrlEncodedForm(request);
+    const parsed = parseUrlEncodedFields(text);
     if (!parsed.ok) {
       return parsed;
     }
@@ -388,6 +395,22 @@ async function parseLoginToken(request: Request): Promise<ParsedLoginResult> {
     status: 415,
     message: "Expected application/json or application/x-www-form-urlencoded body.",
   };
+}
+
+async function parseLoginToken(request: Request): Promise<ParsedLoginResult> {
+  const contentType = request.headers.get("content-type");
+  if (!isJsonContentType(contentType) && !isFormUrlEncoded(contentType)) {
+    return {
+      ok: false,
+      status: 415,
+      message: "Expected application/json or application/x-www-form-urlencoded body.",
+    };
+  }
+  const read = await readBoundedText(request, MAX_FORM_BYTES);
+  if (!read.ok) {
+    return read;
+  }
+  return parseLoginBody(contentType, read.text, { requireToken: true });
 }
 
 function extractSubmittedCsrf(
@@ -597,6 +620,19 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
         return json
           ? c.json({ ok: false, error: read.message }, read.status)
           : c.text(read.message, read.status);
+      }
+
+      if (read.text.trim().length > 0) {
+        const parsed = parseLoginBody(
+          c.req.raw.headers.get("content-type"),
+          read.text,
+          { requireToken: false },
+        );
+        if (!parsed.ok) {
+          return json
+            ? c.json({ ok: false, error: parsed.message }, parsed.status)
+            : c.text(parsed.message, parsed.status);
+        }
       }
 
       if (json) {
