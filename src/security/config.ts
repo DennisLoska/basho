@@ -580,12 +580,6 @@ export function loadSecurityConfig(
   const expectedPorts = validateExpectedPorts(withDefault(file.expectedPorts, [22, 6969]));
   const workloads = validateWorkloads(withDefault(file.workloads, []));
 
-  if (env.OPENCODE_SERVER_URL !== undefined && env.OPENCODE_SERVER_URL !== "") {
-    throw new Error(`OPENCODE_SERVER_URL: ${REMOVED_PROVIDER_MESSAGE}`);
-  }
-  if (env.OPENCODE_SERVER_PASSWORD !== undefined && env.OPENCODE_SERVER_PASSWORD !== "") {
-    throw new Error(`OPENCODE_SERVER_PASSWORD: ${REMOVED_PROVIDER_MESSAGE}`);
-  }
   if (fileAi.serverUrl !== undefined) {
     throw new Error(`ai.serverUrl: ${REMOVED_PROVIDER_MESSAGE}`);
   }

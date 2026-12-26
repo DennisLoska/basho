@@ -2182,16 +2182,16 @@ const aiConfigMatrix: Array<{
     expected: { kind: "error", error: /opencode-harness/i },
   },
   {
-    name: "a configured OPENCODE_SERVER_URL is rejected as a removed setting",
+    name: "a configured OPENCODE_SERVER_URL in the environment is ignored",
     env: { OPENCODE_SERVER_URL: "http://127.0.0.1:49374" },
     fileConfig: {},
-    expected: { kind: "error", error: /OPENCODE_SERVER_URL/ },
+    expected: { kind: "resolved", provider: "kerf" },
   },
   {
-    name: "a configured OPENCODE_SERVER_PASSWORD is rejected as a removed setting",
+    name: "a configured OPENCODE_SERVER_PASSWORD in the environment is ignored",
     env: { OPENCODE_SERVER_PASSWORD: "fixture" },
     fileConfig: {},
-    expected: { kind: "error", error: /OPENCODE_SERVER_PASSWORD/ },
+    expected: { kind: "resolved", provider: "kerf" },
   },
   {
     name: "a configured file server URL is rejected as a removed setting",
