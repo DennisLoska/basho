@@ -1233,6 +1233,40 @@ function isHelperBinaryExecutable(path: string): boolean {
   }
 }
 
+export async function resolveEffectiveAuditRouting(params: {
+  router: Router;
+  aiSettingsService: AiSettingsService<string>;
+  ladderStore: AiLadderStore<string>;
+  disabledModelStore: AiDisabledModelStore<string>;
+  principal?: string;
+}): Promise<{ override?: AiModelOverride; ladder?: readonly AiModelOverride[] }> {
+  const principal = params.principal ?? "operator";
+  const routing = params.aiSettingsService.ladder
+    ? await params.aiSettingsService.ladder.resolveRouting(principal)
+    : {};
+  if (!routing.override) {
+    return routing;
+  }
+  try {
+    const [savedLadder, disabled] = await Promise.all([
+      params.ladderStore.read(principal),
+      params.disabledModelStore.list(principal),
+    ]);
+    const routes = savedLadder.routes;
+    if (routes && routes.length > 0) {
+      const disabledKeys = new Set(disabled.map((entry) => `${entry.provider}\0${entry.model}`));
+      const hasDisabled = routes.some((r) => disabledKeys.has(`${r.provider}\0${r.model}`));
+      if (!hasDisabled) {
+        params.router.ladderSettings?.validateLadder(routes);
+        return { override: routing.override, ladder: routes };
+      }
+    }
+  } catch {
+    // Stale or invalid saved ladder must never block a valid active override.
+  }
+  return { override: routing.override };
+}
+
 export function createLiveSecurityRuntime(
   options: LiveSecurityRuntimeOptions = {},
 ): SecurityRuntime {
@@ -1289,18 +1323,13 @@ export function createLiveSecurityRuntime(
 
     aiClient = createAiProviderClient(effectiveSettings, loaded.secrets, {
       router: aiRouterBundle,
-      resolveRouting: async () => {
-        const routing = aiSettingsService.ladder
-          ? await aiSettingsService.ladder.resolveRouting("operator")
-          : {};
-        if (routing.override) {
-          const savedLadder = await aiSettingsStores.ladderStore.read("operator");
-          if (savedLadder.routes && savedLadder.routes.length > 0) {
-            return { override: routing.override, ladder: savedLadder.routes };
-          }
-        }
-        return routing;
-      },
+      resolveRouting: () =>
+        resolveEffectiveAuditRouting({
+          router: aiRouterBundle.router,
+          aiSettingsService,
+          ladderStore: aiSettingsStores.ladderStore,
+          disabledModelStore: aiSettingsStores.disabledModelStore,
+        }),
     });
 
     let runtimeRef: SecurityRuntime | null = null;

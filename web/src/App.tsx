@@ -1,6 +1,9 @@
 import { createEffect, createSignal, Match, Show, Switch, type JSX } from "solid-js";
 import { sseTransport } from "@pelen/kit/chat";
 import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
   AppShell,
   Badge,
   Button,
@@ -13,6 +16,7 @@ import {
   IconCpu,
   IconMessage,
   IconMonitor,
+  IconRefresh,
   IconServer,
   IconShield,
   IconSliders,
@@ -142,6 +146,39 @@ function AppContent(): JSX.Element {
     },
   ];
 
+  const renderProtectedFallback = (): JSX.Element => (
+    <Show
+      when={!security.loading() && security.error()}
+      fallback={
+        <Show when={security.session() === null}>
+          <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6" aria-busy="true">
+            <Skeleton class="h-10 w-56 rounded-lg" />
+            <Skeleton class="h-48 w-full rounded-xl" />
+          </div>
+        </Show>
+      }
+    >
+      {(msg) => (
+        <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6">
+          <Alert variant="destructive" class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-col gap-1">
+              <AlertTitle>Unable to check security session</AlertTitle>
+              <AlertDescription>{msg()}</AlertDescription>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void security.retry()}
+            >
+              <IconRefresh size={14} />
+              <span>Retry</span>
+            </Button>
+          </Alert>
+        </div>
+      )}
+    </Show>
+  );
+
   return (
     <>
       <AppShell
@@ -206,14 +243,7 @@ function AppContent(): JSX.Element {
           <Match when={currentPath() === "/security"}>
             <Show
               when={security.session()?.authenticated === true}
-              fallback={
-                <Show when={security.session() === null}>
-                  <div class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6" aria-busy="true">
-                    <Skeleton class="h-10 w-56 rounded-lg" />
-                    <Skeleton class="h-40 w-full rounded-xl" />
-                  </div>
-                </Show>
-              }
+              fallback={renderProtectedFallback()}
             >
               <SecurityView
                 security={security}
@@ -224,14 +254,7 @@ function AppContent(): JSX.Element {
           <Match when={currentPath() === "/chat"}>
             <Show
               when={security.session()?.authenticated === true}
-              fallback={
-                <Show when={security.session() === null}>
-                  <div class="mx-auto flex w-full max-w-5xl flex-col gap-4 px-4 py-6 sm:px-6" aria-busy="true">
-                    <Skeleton class="h-10 w-48 rounded-lg" />
-                    <Skeleton class="h-96 w-full rounded-xl" />
-                  </div>
-                </Show>
-              }
+              fallback={renderProtectedFallback()}
             >
               <ChatView
                 chat={auditorChat}
@@ -243,14 +266,7 @@ function AppContent(): JSX.Element {
           <Match when={currentPath() === "/settings"}>
             <Show
               when={security.session()?.authenticated === true}
-              fallback={
-                <Show when={security.session() === null}>
-                  <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6" aria-busy="true">
-                    <Skeleton class="h-10 w-48 rounded-lg" />
-                    <Skeleton class="h-64 w-full rounded-xl" />
-                  </div>
-                </Show>
-              }
+              fallback={renderProtectedFallback()}
             >
               <SettingsView
                 security={security}

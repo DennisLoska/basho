@@ -1126,10 +1126,10 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
 
       if (res.status === 403) {
         const refreshed = await refreshSession();
-        if (disposed || reqAuthGen !== authGeneration || controller.signal.aborted) {
+        if (disposed || controller.signal.aborted) {
           return { ok: false, error: "Request cancelled." };
         }
-        if (authStopped || !authenticated()) {
+        if ((refreshed && !refreshed.authenticated) || authStopped || !authenticated()) {
           const msg = res.data?.error ?? "Session expired. Please sign in again.";
           toast({
             title: "Session expired",
@@ -1137,6 +1137,9 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
             variant: "warning",
           });
           return { ok: false, error: msg };
+        }
+        if (reqAuthGen !== authGeneration) {
+          return { ok: false, error: "Request cancelled." };
         }
         const freshToken = refreshed?.csrfToken ?? csrfToken();
         if (freshToken && freshToken !== token) {

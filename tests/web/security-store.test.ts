@@ -2005,4 +2005,118 @@ describe("web/src/stores/security hardening", () => {
     expect(store.authenticated()).toBe(false);
     expect(store.view()).toBeNull();
   });
+
+  test("createAuthorizedPelenFetch coalesces concurrent 403 CSRF refreshes without aborting siblings", async () => {
+    installMockBrowser();
+    let sessionCall = 0;
+    const deleteAttempts: Array<{ url: string; csrf: string | null }> = [];
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (url === "/api/security/session") {
+        sessionCall += 1;
+        return jsonResponse(
+          makeSession({ csrfToken: sessionCall === 1 ? "csrf-old" : "csrf-rotated" }),
+        );
+      }
+      if (url.startsWith("/api/chat/sessions/") && method === "DELETE") {
+        const csrf = headers.get("x-csrf-token");
+        deleteAttempts.push({ url, csrf });
+        if (csrf === "csrf-old") {
+          return jsonResponse({ error: { code: "unauthorized", message: "CSRF stale" } }, 403);
+        }
+        return jsonResponse({ deleted: true });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const { store } = createTestStore("/");
+    await flushMicrotasks();
+
+    const authorizedFetch = createAuthorizedPelenFetch(store);
+    const [r1, r2] = await Promise.all([
+      authorizedFetch("/api/chat/sessions/s1", { method: "DELETE" }),
+      authorizedFetch("/api/chat/sessions/s2", { method: "DELETE" }),
+    ]);
+
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(sessionCall).toBe(2); // 1 initial mount + 1 coalesced refresh for both 403s
+    expect(deleteAttempts).toEqual([
+      { url: "/api/chat/sessions/s1", csrf: "csrf-old" },
+      { url: "/api/chat/sessions/s2", csrf: "csrf-old" },
+      { url: "/api/chat/sessions/s1", csrf: "csrf-rotated" },
+      { url: "/api/chat/sessions/s2", csrf: "csrf-rotated" },
+    ]);
+  });
+
+  test("saveAuditSystemPrompt retries once on stale 403 CSRF and emits session-expired toast on expired 403", async () => {
+    installMockBrowser();
+    let sessionCall = 0;
+    let promptPutCall = 0;
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (url === "/api/security/session") {
+        sessionCall += 1;
+        if (sessionCall === 1) {
+          return jsonResponse(makeSession({ csrfToken: "csrf-1" }));
+        }
+        if (sessionCall === 2) {
+          return jsonResponse(makeSession({ csrfToken: "csrf-2" }));
+        }
+        return jsonResponse(
+          makeSession({
+            authenticated: false,
+            tokenConfigured: true,
+            canMutate: false,
+            csrfToken: null,
+            expiresAt: null,
+          }),
+        );
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView());
+      }
+      if (url === "/api/security/prompt" && method === "PUT") {
+        promptPutCall += 1;
+        const csrf = headers.get("x-csrf-token");
+        if (promptPutCall === 1 && csrf === "csrf-1") {
+          return jsonResponse({ ok: false, error: "CSRF expired" }, 403);
+        }
+        if (promptPutCall === 2 && csrf === "csrf-2") {
+          return jsonResponse({
+            ok: true,
+            message: "Audit system prompt saved.",
+            csrfToken: "csrf-3",
+            view: makeView({
+              settings: { ...makeView().settings, aiSystemPrompt: "Updated prompt" },
+            }),
+          });
+        }
+        return jsonResponse({ ok: false, error: "Session expired" }, 403);
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const { store } = createTestStore("/settings");
+    await flushMicrotasks();
+
+    // Case 1: Stale CSRF rotates cleanly and succeeds on retry
+    const firstRes = await store.saveAuditSystemPrompt("Updated prompt");
+    expect(firstRes.ok).toBe(true);
+    expect(store.view()?.settings.aiSystemPrompt).toBe("Updated prompt");
+    expect(promptPutCall).toBe(2);
+
+    // Case 2: 403 caused by expired session emits warning toast rather than silent cancel
+    recordedToasts.length = 0;
+    const secondRes = await store.saveAuditSystemPrompt("Another prompt");
+    expect(secondRes.ok).toBe(false);
+    expect(secondRes.error).not.toBe("Request cancelled.");
+    expect(recordedToasts.some((t) => t.title === "Session expired")).toBe(true);
+  });
 });

@@ -30,14 +30,13 @@ function cloneRoute(route: AiModelOverride): AiModelOverride {
   return { provider: route.provider, model: route.model };
 }
 
-const STRUCTURAL_CHAT_KEYS = new Set([
+const STRUCTURAL_ENVELOPE_KEYS = new Set([
   "id",
   "role",
   "type",
   "kind",
   "toolCallId",
   "toolName",
-  "name",
   "status",
   "provider",
   "model",
@@ -46,25 +45,39 @@ const STRUCTURAL_CHAT_KEYS = new Set([
   "createdAt",
 ]);
 
+const FORCE_REDACT_SUBTREE_KEYS = new Set([
+  "args",
+  "arguments",
+  "result",
+  "data",
+  "content",
+  "summary",
+  "attachments",
+  "parts",
+]);
+
 function redactChatValue(
   value: unknown,
   secrets: SecuritySecrets | undefined,
   parentKey?: string,
+  forceRedact = false,
 ): unknown {
   if (!secrets) return value;
   if (typeof value === "string") {
-    if (parentKey !== undefined && STRUCTURAL_CHAT_KEYS.has(parentKey)) {
+    if (!forceRedact && parentKey !== undefined && STRUCTURAL_ENVELOPE_KEYS.has(parentKey)) {
       return value;
     }
     return redactSecrets(value, secrets);
   }
   if (Array.isArray(value)) {
-    return value.map((item) => redactChatValue(item, secrets));
+    const nextForce = forceRedact || (parentKey !== undefined && FORCE_REDACT_SUBTREE_KEYS.has(parentKey));
+    return value.map((item) => redactChatValue(item, secrets, undefined, nextForce));
   }
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = redactChatValue(v, secrets, k);
+      const childForce = forceRedact || FORCE_REDACT_SUBTREE_KEYS.has(k);
+      out[k] = redactChatValue(v, secrets, k, childForce);
     }
     return out;
   }

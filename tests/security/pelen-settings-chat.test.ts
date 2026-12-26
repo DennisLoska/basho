@@ -677,4 +677,104 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       await runtime.stop();
     }
   });
+
+  test("R2 regressions: resolveEffectiveAuditRouting keeps valid ladder, omits stale ladder without breaking override, and redacts nested payload keys", async () => {
+    const { resolveEffectiveAuditRouting } = await import("../../src/security/runtime");
+    const store = new SecurityStore(":memory:");
+    try {
+      const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
+      const aiStores = createBashoAiSettingsStores<string>(store);
+
+      // Build router with all 3 providers configured, save override + valid ladder
+      const fullBundle = createSecurityAiRouter(settings, TEST_SECRETS, {
+        cooldowns: memoryCooldownStore(),
+      });
+      const fullService = createAiSettingsService<string>({
+        router: fullBundle.router,
+        getOverride: aiStores.getOverride,
+        setOverride: aiStores.setOverride,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+      });
+
+      await fullService.setOverride("operator", {
+        provider: "anthropic",
+        model: "claude-sonnet-5-5",
+      });
+      const snap = await fullService.get("operator");
+      await fullService.ladder!.save("operator", {
+        expectedRevision: snap.ladderSettings!.revision,
+        routes: [
+          { provider: "openai", model: "gpt-6.2-sol" },
+          { provider: "anthropic", model: "claude-haiku-5-5" },
+        ],
+      });
+
+      // Valid ladder is preserved alongside override
+      const validRes = await resolveEffectiveAuditRouting({
+        router: fullBundle.router,
+        aiSettingsService: fullService,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+      });
+      expect(validRes.override).toEqual({ provider: "anthropic", model: "claude-sonnet-5-5" });
+      expect(validRes.ladder).toEqual([
+        { provider: "openai", model: "gpt-6.2-sol" },
+        { provider: "anthropic", model: "claude-haiku-5-5" },
+      ]);
+
+      // Simulate restart after OPENAI_API_KEY was removed -> openai drops from deployment ladder
+      const noOpenAiBundle = createSecurityAiRouter(
+        settings,
+        { aiKey: TEST_SECRETS.aiKey, anthropicApiKey: TEST_SECRETS.anthropicApiKey },
+        { cooldowns: memoryCooldownStore() },
+      );
+      const noOpenAiService = createAiSettingsService<string>({
+        router: noOpenAiBundle.router,
+        getOverride: aiStores.getOverride,
+        setOverride: aiStores.setOverride,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+      });
+      const staleRes = await resolveEffectiveAuditRouting({
+        router: noOpenAiBundle.router,
+        aiSettingsService: noOpenAiService,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+      });
+      // Stale ladder is dropped while valid override remains active
+      expect(staleRes.override).toEqual({ provider: "anthropic", model: "claude-sonnet-5-5" });
+      expect(staleRes.ladder).toBeUndefined();
+
+      // Nested args/attachments secret redaction (even under keys like "name" or "id")
+      const chatStore = createBashoChatSessionStore(store, {
+        secrets: { aiKey: "secret-nested-key" },
+      });
+      const created = await chatStore.create("operator");
+      await chatStore.append("operator", created.id, [
+        {
+          id: "msg-1",
+          role: "assistant",
+          content: "Tool executed",
+          createdAt: 1000,
+          displayParts: [
+            {
+              type: "tool",
+              id: "tc-1",
+              name: "list_findings",
+              status: "done",
+              args: { name: "secret-nested-key", id: "secret-nested-key" },
+              result: { status: "secret-nested-key" },
+            },
+          ],
+        } as unknown as Parameters<typeof chatStore.append>[2][number],
+      ]);
+      const loaded = await chatStore.load("operator", created.id);
+      const serialized = JSON.stringify(loaded);
+      expect(serialized).not.toContain("secret-nested-key");
+      expect(loaded![0]!.role).toBe("assistant");
+    } finally {
+      store.close();
+    }
+  });
 });

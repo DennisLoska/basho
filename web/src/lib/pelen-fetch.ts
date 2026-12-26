@@ -22,6 +22,19 @@ function isReplayableBody(
 }
 
 export function createAuthorizedPelenFetch(security: CsrfSessionSource): typeof fetch {
+  let inFlightRefresh:
+    | Promise<{ authenticated?: boolean; csrfToken: string | null } | null>
+    | null = null;
+
+  const refreshSharedSession = () => {
+    if (!inFlightRefresh) {
+      inFlightRefresh = Promise.resolve(security.refreshSession()).finally(() => {
+        inFlightRefresh = null;
+      });
+    }
+    return inFlightRefresh;
+  };
+
   const authorizedFetch = async (
     input: Parameters<typeof fetch>[0],
     init?: RequestInit,
@@ -47,7 +60,7 @@ export function createAuthorizedPelenFetch(security: CsrfSessionSource): typeof 
     if (isUnsafe) {
       usedToken = security.csrfToken();
       if (!usedToken) {
-        const refreshed = await security.refreshSession();
+        const refreshed = await refreshSharedSession();
         usedToken = refreshed?.csrfToken ?? security.csrfToken();
       }
     }
@@ -59,12 +72,12 @@ export function createAuthorizedPelenFetch(security: CsrfSessionSource): typeof 
     });
 
     if (response.status === 401) {
-      void security.refreshSession();
+      void refreshSharedSession();
       return response;
     }
 
     if (response.status === 403 && isUnsafe) {
-      const refreshed = await security.refreshSession();
+      const refreshed = await refreshSharedSession();
       const freshToken = refreshed?.csrfToken ?? security.csrfToken();
       if (
         refreshed?.authenticated !== false &&
