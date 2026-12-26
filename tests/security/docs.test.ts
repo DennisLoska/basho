@@ -12,7 +12,12 @@ test("README links the demo screenshots and documents security setup", async () 
   ]) expect(readme).toContain(term);
 
   for (const [name, width, height] of [
-    ["security-desktop", 1440, 1080], ["security-mobile", 390, 844],
+    ["dashboard-desktop", 1440, 1080],
+    ["dashboard-mobile", 390, 844],
+    ["services-desktop", 1440, 1080],
+    ["services-mobile", 390, 844],
+    ["security-desktop", 1440, 1080],
+    ["security-mobile", 390, 844],
   ] as const) {
     const path = `docs/screenshots/${name}.png`;
     expect(readme).toContain(path);
@@ -42,8 +47,10 @@ test("README documents the lockdown helper, modes, preserved paths, and layout",
     "fd7a:115c:a1e0::/48",
     "22",
     "src/security/",
-    "src/routes/security.tsx",
-    "src/templates/security.tsx",
+    "src/routes/security.ts",
+    "web/src/views/SecurityView.tsx",
+    "@pelen/kit",
+    "bun run build",
   ]) {
     expect(readme).toContain(term);
   }
@@ -178,7 +185,14 @@ test("demo screenshot metadata leaks no local paths, secrets, or hostnames", asy
   const machine = hostname();
   if (machine && machine !== "lab-node-01") forbidden.push(machine);
 
-  for (const name of ["security-desktop", "security-mobile"]) {
+  for (const name of [
+    "dashboard-desktop",
+    "dashboard-mobile",
+    "services-desktop",
+    "services-mobile",
+    "security-desktop",
+    "security-mobile",
+  ]) {
     const bytes = new Uint8Array(
       await Bun.file(`docs/screenshots/${name}.png`).arrayBuffer(),
     );
