@@ -1,9 +1,11 @@
-import { createEffect, createSignal, Match, Show, Switch, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, Show, Switch, type JSX } from "solid-js";
 import { sseTransport } from "@pelen/kit/chat";
 import {
   Alert,
   AlertDescription,
   AlertTitle,
+  AppShell,
+  Badge,
   Button,
   ChatLauncher,
   ChatPanel,
@@ -11,23 +13,30 @@ import {
   createPelenChat,
   createSystemTelemetry,
   EmptyState,
+  IconCpu,
+  IconMessage,
   IconMonitor,
   IconRefresh,
+  IconServer,
   IconShield,
+  IconSliders,
   PelenApiProvider,
   Skeleton,
+  SystemStatusStrip,
+  ThemeSwitcher,
   toast,
   Toaster,
   VStack,
+  type NavItem,
 } from "@pelen/kit/ui";
-import { AppHeader } from "./components/AppHeader";
-import { MobileBottomNav } from "./components/MobileBottomNav";
+import { severityBadgeVariant } from "./lib/format";
 import { createAuthorizedPelenFetch } from "./lib/pelen-fetch";
 import { AppLink, currentPath, navigate, useHistorySync } from "./lib/router";
 import {
   createReconnectingTelemetryClient,
   type ReconnectingTelemetryState,
 } from "./lib/telemetry";
+import type { SecurityDotState } from "./lib/types";
 import { createSecurityStore } from "./stores/security";
 import { AUDITOR_CHAT_SUGGESTIONS, ChatView } from "./views/ChatView";
 import { ResourcesView } from "./views/ResourcesView";
@@ -35,6 +44,16 @@ import { SecurityLoginView } from "./views/SecurityLoginView";
 import { SecurityView } from "./views/SecurityView";
 import { ServicesView } from "./views/ServicesView";
 import { SettingsView, type SettingsTabId } from "./views/SettingsView";
+
+const STATIC_NAV_PREFIX: readonly NavItem[] = [
+  { href: "/", label: "Resources", icon: IconCpu, match: "exact" },
+  { href: "/services", label: "Services", icon: IconServer, match: "exact" },
+];
+
+const STATIC_NAV_SUFFIX: readonly NavItem[] = [
+  { href: "/chat", label: "Chat", icon: IconMessage, match: "exact" },
+  { href: "/settings", label: "Settings", icon: IconSliders, match: "exact" },
+];
 
 function titleForPath(path: string): string {
   switch (path) {
@@ -115,12 +134,58 @@ function AppContent(): JSX.Element {
 
   const isFullViewportView = () => currentPath() === "/chat";
 
+  const activeSecurityBadge = createMemo<{
+    count: number;
+    severity: NonNullable<SecurityDotState["severity"]>;
+  } | null>(
+    () => {
+      const dot = security.dot();
+      if (!dot.active || dot.count <= 0) return null;
+      return { count: dot.count, severity: dot.severity ?? "info" };
+    },
+    null,
+    {
+      equals: (prev, next) =>
+        prev === next ||
+        (prev !== null &&
+          next !== null &&
+          prev.count === next.count &&
+          prev.severity === next.severity),
+    },
+  );
+
+  const navItems = createMemo<NavItem[]>(() => {
+    const badge = activeSecurityBadge();
+    const securityItem: NavItem = badge
+      ? {
+          href: "/security",
+          label: "Security",
+          icon: IconShield,
+          match: "exact",
+          badge: (
+            <Badge
+              variant={severityBadgeVariant(badge.severity)}
+              class="px-1.5 py-0 font-mono text-[10px] tabular-nums"
+            >
+              {badge.count}
+            </Badge>
+          ),
+        }
+      : {
+          href: "/security",
+          label: "Security",
+          icon: IconShield,
+          match: "exact",
+        };
+    return [...STATIC_NAV_PREFIX, securityItem, ...STATIC_NAV_SUFFIX];
+  });
+
   const renderProtectedFallback = (): JSX.Element => (
     <Show
       when={!security.loading() && security.error()}
       fallback={
         <Show when={security.session() === null}>
-          <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6" aria-busy="true">
+          <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 md:px-6" aria-busy="true">
             <Skeleton class="h-10 w-56 rounded-lg" />
             <Skeleton class="h-48 w-full rounded-xl" />
           </div>
@@ -128,7 +193,7 @@ function AppContent(): JSX.Element {
       }
     >
       {(msg) => (
-        <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6">
+        <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 md:px-6">
           <Alert variant="destructive" class="flex-row flex-wrap items-center justify-between gap-3">
             <VStack gap="xs">
               <AlertTitle>Unable to check security session</AlertTitle>
@@ -150,107 +215,121 @@ function AppContent(): JSX.Element {
 
   return (
     <>
-      <div
-        class={
-          isFullViewportView()
-            ? "flex h-dvh flex-col overflow-hidden bg-background text-foreground"
-            : "flex min-h-dvh flex-col bg-background text-foreground"
+      <AppShell
+        layout="header"
+        mobileNav="bottom-bar"
+        navVariant="tabs"
+        fillViewport={isFullViewportView()}
+        currentPath={currentPath()}
+        link={AppLink}
+        nav={navItems()}
+        brand={
+          <AppLink
+            href="/"
+            class="inline-flex shrink-0 items-center gap-2 rounded-md font-semibold tracking-tight text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <img
+              src="/favicon.svg"
+              alt=""
+              width="20"
+              height="20"
+              class="size-5 shrink-0 rounded"
+            />
+            <span>Basho</span>
+            <Show when={security.session()?.demo}>
+              <Badge
+                variant="info"
+                class="px-1.5 py-0 text-[10px] font-semibold tracking-wider"
+              >
+                DEMO
+              </Badge>
+            </Show>
+          </AppLink>
         }
+        statusStrip={
+          <SystemStatusStrip
+            telemetry={telemetry}
+            variant="compact"
+            onClick={() => navigate("/")}
+            class="hidden xl:inline-flex"
+          />
+        }
+        headerActions={<ThemeSwitcher align="end" />}
       >
-        <AppHeader
-          currentPath={currentPath()}
-          telemetry={telemetry}
-          securityDot={security.dot()}
-          demo={security.session()?.demo}
-          onNavigate={(path) => navigate(path)}
-        />
-        <main
-          class={
-            isFullViewportView()
-              ? "flex min-h-0 flex-1 flex-col overflow-hidden"
-              : "flex-1"
+        <Switch
+          fallback={
+            <div class="mx-auto flex min-h-[60vh] w-full max-w-2xl items-center justify-center px-4 py-12">
+              <EmptyState
+                icon={<IconMonitor size={24} />}
+                title="Page not found"
+                description="The requested route does not exist."
+                action={<Button onClick={() => navigate("/")}>Go to Resources</Button>}
+              />
+            </div>
           }
         >
-          <Switch
-            fallback={
-              <div class="mx-auto flex min-h-[60vh] w-full max-w-2xl items-center justify-center px-4 py-12">
-                <EmptyState
-                  icon={<IconMonitor size={24} />}
-                  title="Page not found"
-                  description="The requested route does not exist."
-                  action={<Button onClick={() => navigate("/")}>Go to Resources</Button>}
-                />
-              </div>
-            }
-          >
-            <Match when={currentPath() === "/"}>
-              <ResourcesView
-                telemetry={telemetry}
-                reconnecting={telemetryStreamState().reconnecting}
-                streamError={telemetryStreamState().error}
-                demo={security.session()?.demo}
+          <Match when={currentPath() === "/"}>
+            <ResourcesView
+              telemetry={telemetry}
+              reconnecting={telemetryStreamState().reconnecting}
+              streamError={telemetryStreamState().error}
+              demo={security.session()?.demo}
+            />
+          </Match>
+          <Match when={currentPath() === "/services"}>
+            <ServicesView />
+          </Match>
+          <Match when={currentPath() === "/security/login"}>
+            <SecurityLoginView security={security} />
+          </Match>
+          <Match when={currentPath() === "/security"}>
+            <Show
+              when={security.session()?.authenticated === true}
+              fallback={renderProtectedFallback()}
+            >
+              <SecurityView
+                security={security}
+                onOpenAuditorChat={() => setChatOpen(true)}
+                onOpenSecuritySettings={() => {
+                  setSettingsTab("security");
+                  navigate("/settings");
+                }}
               />
-            </Match>
-            <Match when={currentPath() === "/services"}>
-              <ServicesView />
-            </Match>
-            <Match when={currentPath() === "/security/login"}>
-              <SecurityLoginView security={security} />
-            </Match>
-            <Match when={currentPath() === "/security"}>
-              <Show
-                when={security.session()?.authenticated === true}
-                fallback={renderProtectedFallback()}
-              >
-                <SecurityView
-                  security={security}
-                  onOpenAuditorChat={() => setChatOpen(true)}
-                  onOpenSecuritySettings={() => {
-                    setSettingsTab("security");
-                    navigate("/settings");
-                  }}
-                />
-              </Show>
-            </Match>
-            <Match when={currentPath() === "/chat"}>
-              <Show
-                when={security.session()?.authenticated === true}
-                fallback={renderProtectedFallback()}
-              >
-                <ChatView
-                  chat={auditorChat}
-                  authorizedFetch={authorizedFetch}
-                  hostLabel={security.view()?.hostLabel}
-                />
-              </Show>
-            </Match>
-            <Match when={currentPath() === "/settings"}>
-              <Show
-                when={security.session()?.authenticated === true}
-                fallback={renderProtectedFallback()}
-              >
-                <SettingsView
-                  security={security}
-                  authorizedFetch={authorizedFetch}
-                  activeTab={settingsTab}
-                  onTabChange={setSettingsTab}
-                />
-              </Show>
-            </Match>
-          </Switch>
-        </main>
-        <MobileBottomNav
-          currentPath={currentPath()}
-          securityDot={security.dot()}
-        />
-      </div>
+            </Show>
+          </Match>
+          <Match when={currentPath() === "/chat"}>
+            <Show
+              when={security.session()?.authenticated === true}
+              fallback={renderProtectedFallback()}
+            >
+              <ChatView
+                chat={auditorChat}
+                authorizedFetch={authorizedFetch}
+                hostLabel={security.view()?.hostLabel}
+              />
+            </Show>
+          </Match>
+          <Match when={currentPath() === "/settings"}>
+            <Show
+              when={security.session()?.authenticated === true}
+              fallback={renderProtectedFallback()}
+            >
+              <SettingsView
+                security={security}
+                authorizedFetch={authorizedFetch}
+                activeTab={settingsTab}
+                onTabChange={setSettingsTab}
+              />
+            </Show>
+          </Match>
+        </Switch>
+      </AppShell>
 
       <ChatLauncher
         hidden={hideChatDrawer()}
         open={chatOpen()}
         onOpen={() => setChatOpen(true)}
         label="Open Security Auditor"
-        class="bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-4"
       />
       <ChatSidebar
         open={chatOpen() && !hideChatDrawer()}

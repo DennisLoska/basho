@@ -120,7 +120,7 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
   };
 
   return (
-    <VStack gap="xl" class="mx-auto w-full max-w-5xl px-4 py-6 sm:px-6">
+    <VStack gap="xl" class="mx-auto w-full max-w-5xl px-4 py-6 md:px-6">
       <PageHeader
         title="Settings"
         description="Configure AI models, security scan scheduling, containment policy, alert channels, and the audit system prompt."

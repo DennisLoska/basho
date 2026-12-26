@@ -1816,51 +1816,71 @@ describe("web/src/stores/security hardening", () => {
     expect(store.view()?.hostLabel).toBe("recovered-host");
   });
 
-  test("AppHeader replaces AppShell sidebar with Tabs nav, compact SystemStatusStrip, right-aligned ThemeSwitcher, and mobile sticky footer nav", () => {
+  test("App uses @pelen/kit AppShell header and mobile bottom-bar without custom nav or offset workarounds", async () => {
     const appSource = readFileSync(join(process.cwd(), "web/src/App.tsx"), "utf8");
-    const headerSource = readFileSync(
-      join(process.cwd(), "web/src/components/AppHeader.tsx"),
-      "utf8",
-    );
-    const mobileNavSource = readFileSync(
-      join(process.cwd(), "web/src/components/MobileBottomNav.tsx"),
-      "utf8",
-    );
     const resourcesSource = readFileSync(
       join(process.cwd(), "web/src/views/ResourcesView.tsx"),
       "utf8",
     );
-    expect(appSource).not.toContain("AppShell");
-    expect(appSource).toContain("<AppHeader");
-    expect(appSource).toContain("<MobileBottomNav");
-    expect(appSource).toContain(
-      'class="bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-4"',
-    );
+    const customHeaderExists = await Bun.file(
+      join(process.cwd(), "web/src/components/AppHeader.tsx"),
+    ).exists();
+    const customMobileNavExists = await Bun.file(
+      join(process.cwd(), "web/src/components/MobileBottomNav.tsx"),
+    ).exists();
+
+    expect(customHeaderExists).toBe(false);
+    expect(customMobileNavExists).toBe(false);
+
+    expect(appSource).toContain("<AppShell");
+    expect(appSource).toContain('layout="header"');
+    expect(appSource).toContain('mobileNav="bottom-bar"');
+    expect(appSource).toContain('navVariant="tabs"');
+    expect(appSource).toContain("fillViewport={isFullViewportView()}");
+    expect(appSource).toContain("link={AppLink}");
+    expect(appSource).toContain('src="/favicon.svg"');
+    expect(appSource).toContain('{ href: "/", label: "Resources", icon: IconCpu, match: "exact" }');
+    expect(appSource).toContain('{ href: "/services", label: "Services", icon: IconServer, match: "exact" }');
+    expect(appSource).toContain('href: "/security"');
+    expect(appSource).toContain('{ href: "/chat", label: "Chat", icon: IconMessage, match: "exact" }');
+    expect(appSource).toContain('{ href: "/settings", label: "Settings", icon: IconSliders, match: "exact" }');
+    expect(appSource).toContain("<SystemStatusStrip");
+    expect(appSource).toContain('variant="compact"');
+    expect(appSource).toContain('class="hidden xl:inline-flex"');
+    expect(appSource).toContain('headerActions={<ThemeSwitcher align="end" />}');
     expect(appSource).toContain('title="Security Auditor"');
 
-    expect(headerSource).toContain('src="/favicon.svg"');
-    expect(headerSource).toContain("hidden w-full min-w-0 md:block");
-    expect(headerSource).toContain("<Tabs");
-    expect(headerSource).toContain("<TabsList");
-    expect(headerSource).toContain("<TabsTrigger");
-    expect(headerSource).toContain('{ href: "/", label: "Resources", icon: IconCpu }');
-    expect(headerSource).toContain('{ href: "/services", label: "Services", icon: IconServer }');
-    expect(headerSource).toContain('{ href: "/security", label: "Security", icon: IconShield }');
-    expect(headerSource).toContain('{ href: "/chat", label: "Chat", icon: IconMessage }');
-    expect(headerSource).toContain('{ href: "/settings", label: "Settings", icon: IconSliders }');
-    expect(headerSource).toContain("<SystemStatusStrip");
-    expect(headerSource).toContain('variant="compact"');
-    expect(headerSource).toContain('<ThemeSwitcher align="end" />');
-
-    expect(mobileNavSource).toContain("sticky bottom-0");
-    expect(mobileNavSource).toContain("md:hidden");
-    expect(mobileNavSource).toContain("HEADER_NAV_ITEMS");
+    // No hardcoded bottom-offset or 100dvh workarounds remain; handled natively by @pelen/kit@0.7.0.
+    expect(appSource).not.toContain("safe-area-inset-bottom");
+    expect(appSource).not.toContain("bottom-[calc(");
+    expect(appSource).not.toContain("100dvh");
+    expect(appSource).not.toContain("./components/AppHeader");
+    expect(appSource).not.toContain("./components/MobileBottomNav");
+    const chatLauncherMatch = appSource.match(/<ChatLauncher[\s\S]*?\/>/);
+    expect(chatLauncherMatch).not.toBeNull();
+    expect(chatLauncherMatch![0]).toContain('label="Open Security Auditor"');
+    expect(chatLauncherMatch![0]).not.toMatch(/\b(?:class|bottomOffset)=/);
+    const toasterMatch = appSource.match(/<Toaster[\s\S]*?\/>/);
+    expect(toasterMatch).not.toBeNull();
+    expect(toasterMatch![0]).not.toMatch(/\bclass=/);
 
     expect(resourcesSource).not.toContain("SystemStatusStrip");
+
+    for (const viewFile of [
+      "web/src/views/ResourcesView.tsx",
+      "web/src/views/ServicesView.tsx",
+      "web/src/views/SecurityView.tsx",
+      "web/src/views/SettingsView.tsx",
+    ]) {
+      const viewSource = readFileSync(join(process.cwd(), viewFile), "utf8");
+      expect(viewSource).toContain("<PageHeader");
+      expect(viewSource).toContain("px-4 py-6 md:px-6");
+    }
 
     const chatViewSource = readFileSync(join(process.cwd(), "web/src/views/ChatView.tsx"), "utf8");
     expect(chatViewSource).toContain("collapsible");
     expect(chatViewSource).toContain("flex min-h-0 flex-1 flex-col xl:flex-row");
+    expect(chatViewSource).not.toContain("100dvh");
     expect(chatViewSource).not.toMatch(/<ChatPanel[\s\S]*?\btitle=/);
   });
 
