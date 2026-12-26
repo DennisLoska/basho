@@ -5,23 +5,32 @@
   "private": true,
   "scripts": {
     "dev": "bun --hot src/main.ts",
-    "build:css": "./build-css.sh",
+    "dev:web": "vite",
+    "build": "vite build",
+    "typecheck": "bunx tsc --noEmit -p tsconfig.json && bunx tsc --noEmit -p tsconfig.web.json",
     "start": "bun src/main.ts",
     "test": "bun test"
   },
   "devDependencies": {
-    "@types/bun": "latest"
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/bun": "latest",
+    "vite": "^8.4.6",
+    "vite-plugin-solid": "^2.11.17"
   },
   "peerDependencies": {
     "typescript": "^5"
   },
   "dependencies": {
-    "@tailwindcss/cli": "^4.2.2",
-    "daisyui": "^5.0.0",
+    "@kobalte/core": "^0.13.0",
+    "@pelen/kit": "0.4.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
     "hono": "^4.12.9",
     "kerf": "https://github.com/DennisLoska/kerf/releases/download/v0.1.1/kerf-0.1.1.tgz",
     "openai": "^7.62.0",
+    "solid-js": "^1.9.0",
     "systeminformation": "^5.31.7",
+    "tailwind-merge": "^3.7.3",
     "tailwindcss": "^4.2.2"
   }
 }
