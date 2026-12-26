@@ -221,14 +221,18 @@ export function SecurityScheduleSettingsTab(
                           ? "warning"
                           : activeView().scanRunning
                             ? "info"
-                            : "success"
+                            : activeView().nextScanAt === null
+                              ? "secondary"
+                              : "success"
                       }
                     >
                       {scheduledPaused()
                         ? "Paused"
                         : activeView().scanRunning
                           ? "Scanning now"
-                          : "Scheduled"}
+                          : activeView().nextScanAt === null
+                            ? "Unscheduled"
+                            : "Scheduled"}
                     </Badge>
                     <Badge variant="outline" class="font-mono tabular-nums">
                       <IconClock size={12} />
@@ -240,7 +244,7 @@ export function SecurityScheduleSettingsTab(
                   </div>
                 </div>
                 <CardDescription>
-                  Pause or resume periodic host audits, adjust scan cadence, set AI investigation intensity, and choose active posture checks.
+                  Pause or resume periodic security scans, adjust scan cadence, set AI investigation intensity, and choose active posture checks.
                 </CardDescription>
               </CardHeader>
 
@@ -313,8 +317,11 @@ export function SecurityScheduleSettingsTab(
                     label="Scan Intensity"
                     description="Controls AI analyst tool rounds, evidence payload budget, and investigation depth."
                   >
-                    {() => (
+                    {(field) => (
                       <Select
+                        id={field.id}
+                        name="scanIntensity"
+                        aria-describedby={field.describedBy}
                         options={INTENSITY_OPTIONS}
                         value={props.security.draftScanIntensity()}
                         disabled={!canMutate()}

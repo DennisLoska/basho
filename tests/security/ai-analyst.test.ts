@@ -6,6 +6,7 @@ import { memoryCooldownStore } from "kerf";
 import {
   AiAnalyst,
   AiProviderError,
+  DEFAULT_AUDIT_SYSTEM_PROMPT,
   EvidenceBroker,
   INVESTIGATION_DEADLINE_MS,
   MAX_TOOL_ROUNDS,
@@ -1934,6 +1935,23 @@ describe("AiAnalyst provider backoff and degradation", () => {
     expect(quickRes.trail.steps.filter((s) => s.tool === "read_posture_detail")).toHaveLength(2);
     expect(String(quickRequests[0]!.messages[0]!.content)).toContain("Quick scan intensity");
 
+    const standardRequests: AiTurnRequest[] = [];
+    const standardAnalyst = new AiAnalyst({
+      client: makeRepeatingClient(standardRequests),
+      clock: clockAt(NOW),
+    });
+    const standardRes = await standardAnalyst.investigate(
+      "scan-standard",
+      makeBroker({ evidence: postureEvidence() }),
+      undefined,
+      { intensity: "standard" },
+    );
+    expect(standardRes.status).toBe("ready");
+    // Standard profile caps at 3 tool rounds (3 + 1 + 1 = 5 calls) + 1 final verdict call.
+    expect(standardRequests).toHaveLength(4);
+    expect(standardRes.trail.steps.filter((s) => s.tool === "read_posture_detail")).toHaveLength(5);
+    expect(String(standardRequests[0]!.messages[0]!.content)).toBe(DEFAULT_AUDIT_SYSTEM_PROMPT);
+
     const deepRequests: AiTurnRequest[] = [];
     const deepAnalyst = new AiAnalyst({
       client: makeRepeatingClient(deepRequests),
@@ -1946,9 +1964,70 @@ describe("AiAnalyst provider backoff and degradation", () => {
       { intensity: "deep" },
     );
     expect(deepRes.status).toBe("ready");
-    // Deep profile allows 5 tool rounds (all 5 scripted tool turns + 1 final verdict call).
+    // Deep profile allows 5 tool rounds (3 + 1 + 1 + 1 + 1 = 7 calls) + 1 final verdict call.
     expect(deepRequests).toHaveLength(6);
     expect(deepRes.trail.steps.filter((s) => s.tool === "read_posture_detail")).toHaveLength(7);
     expect(String(deepRequests[0]!.messages[0]!.content)).toContain("Deep scan intensity");
+
+    // Verify initial evidence byte budgets differ across quick (12 KB), standard (20 KB), and deep (32 KB).
+    const bulkyEvidence: Evidence[] = Array.from({ length: 120 }, (_, i) => ({
+      id: `ev-bulk-${i}`,
+      kind: "criterion" as const,
+      facts: {
+        criterionId: "ssh_hardening",
+        detail: `entry-${i}-${"x".repeat(220)}`,
+      },
+    }));
+    const capturePayload = async (intensity: "quick" | "standard" | "deep") => {
+      const reqs: AiTurnRequest[] = [];
+      const res = await new AiAnalyst({
+        client: {
+          async complete(request) {
+            reqs.push(request);
+            return finalTurn();
+          },
+        },
+        clock: clockAt(NOW),
+      }).investigate(`scan-bytes-${intensity}`, makeBroker({ evidence: bulkyEvidence }), undefined, {
+        intensity,
+      });
+      expect(res.status).toBe("ready");
+      const userContent = String(reqs[0]!.messages[1]!.content);
+      return Buffer.byteLength(userContent, "utf8");
+    };
+    const quickBytes = await capturePayload("quick");
+    const standardBytes = await capturePayload("standard");
+    const deepBytes = await capturePayload("deep");
+    expect(quickBytes).toBeLessThanOrEqual(12 * 1024 + 64);
+    expect(standardBytes).toBeGreaterThan(quickBytes);
+    expect(standardBytes).toBeLessThanOrEqual(20 * 1024 + 64);
+    expect(deepBytes).toBeGreaterThan(standardBytes);
+    expect(deepBytes).toBeLessThanOrEqual(32 * 1024 + 64);
+
+    // Verify maxInputTokens trimming keeps quick final prompt within 8,000-token budget
+    // while deep allows larger context up to 20,000 tokens.
+    const largePrompt = `${DEFAULT_AUDIT_SYSTEM_PROMPT} ${"A".repeat(12_000)}`;
+    const captureFinalUserBytes = async (intensity: "quick" | "deep") => {
+      const reqs: AiTurnRequest[] = [];
+      const res = await new AiAnalyst({
+        client: {
+          async complete(request) {
+            reqs.push(request);
+            return finalTurn();
+          },
+        },
+        clock: clockAt(NOW),
+        getSystemPrompt: () => largePrompt,
+      }).investigate(`scan-tokens-${intensity}`, makeBroker({ evidence: bulkyEvidence }), undefined, {
+        intensity,
+      });
+      expect(res.status).toBe("ready");
+      const finalReq = reqs.at(-1)!;
+      return Buffer.byteLength(JSON.stringify(finalReq.messages), "utf8");
+    };
+    const quickFinalBytes = await captureFinalUserBytes("quick");
+    const deepFinalBytes = await captureFinalUserBytes("deep");
+    expect(Math.ceil(quickFinalBytes / 3)).toBeLessThanOrEqual(8_000);
+    expect(deepFinalBytes).toBeGreaterThan(quickFinalBytes);
   });
 });

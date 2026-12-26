@@ -320,16 +320,17 @@ web/
     views/
       ResourcesView.tsx   - SystemStatusStrip, CpuCard, RamCard, GpuCard & DiskCard telemetry view
       ServicesView.tsx    - MetricCard KPIs & searchable/filterable service DataTable
-      SecurityView.tsx    - Security posture KPIs, alert banner, controls, 4-tab layout & policy drawer
+      SecurityView.tsx    - Security posture KPIs, alert banner, live status bar & 4-tab layout
+      SettingsView.tsx    - Tabbed AI Model & Providers, Security & Schedule, and Audit System Prompt settings
       SecurityLoginView.tsx - Same-origin operator token login view
     components/security/
-      SecurityActivityTab.tsx    - 24h signal/noise BarChart & filterable event DataTable
-      SecurityAlertsBanner.tsx   - Active breach/warning alert banners with jump & dismiss actions
-      SecurityAuditTab.tsx       - 8-criterion posture checks & AI investigation SequenceCard trail
-      SecurityContainmentTab.tsx - Pending proposals, approve confirmation Dialog, active leases & audit log
-      SecurityControlsBar.tsx    - Scan Now, Lockdown Mode selector, Test Alert & channel health badges
-      SecurityExposureTab.tsx    - Listening sockets & UFW/Tailscale reachability DataTable
-      SecuritySettingsPanel.tsx  - Collapsible scan cadence (scanIntervalMinutes) & 8-criterion posture toggle controls
+      SecurityActivityTab.tsx          - 24h signal/noise BarChart & filterable event DataTable
+      SecurityAlertsBanner.tsx         - Active breach/warning alert banners with jump & dismiss actions
+      SecurityAuditTab.tsx             - 8-criterion posture checks & AI investigation SequenceCard trail
+      SecurityContainmentTab.tsx       - Pending proposals, approve confirmation Dialog, active leases & audit log
+      SecurityControlsBar.tsx          - Live host/mode/intensity/schedule status badges & Scan Now trigger
+      SecurityExposureTab.tsx          - Listening sockets & UFW/Tailscale reachability DataTable
+      SecurityScheduleSettingsTab.tsx  - Scan pause/resume, cadence, intensity, criteria, lockdown mode & alert channel test controls
     lib/
       format.ts           - Duration, UTC, severity, URL safety & LAN hostname rewrite helpers
       router.ts           - History API client router & AppLink component

@@ -724,11 +724,13 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     }
   });
 
+  const isStatusViewPath = createMemo(() => needsStatusViewPath(activePath()));
+
   // Manage /sse/security EventSource while authenticated on /security or /settings.
   createEffect(() => {
     sseReconnectNonce();
     const shouldConnect =
-      needsStatusViewPath(activePath()) &&
+      isStatusViewPath() &&
       authenticated() &&
       !untrack(() => isSessionExpired(session()));
     if (!shouldConnect) return;

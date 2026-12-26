@@ -36,6 +36,10 @@ _Avoid_: Open port, service card
 A single scheduled, manual, or event-triggered run that captures a `PostureSnapshot`, computes `ExposureEntry` records, and optionally executes an AI investigation.
 _Avoid_: Audit, cron tick
 
+**ScanIntensity**:
+The operator-selected AI investigation depth (`quick`, `standard`, or `deep`) for a `SecurityScan`, controlling the bounded tool-round cap, tool-call cap, initial evidence payload budget, and input token budget without disabling explicit posture criteria.
+_Avoid_: Scan aggressiveness, audit level
+
 **InvestigationTrail**:
 The bounded, sanitized record of read-only evidence views requested by the AI analyst during a `SecurityScan`, their outcomes, and the evidence IDs cited in findings.
 _Avoid_: Prompt transcript, raw chat log

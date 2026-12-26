@@ -59,7 +59,7 @@ export const SCAN_INTENSITY_LABELS: Record<ScanIntensity, string> = {
 
 export const SCAN_INTENSITY_DESCRIPTIONS: Record<ScanIntensity, string> = {
   quick: "Fast triage (1 AI tool round, 2 calls, 12 KB evidence)",
-  standard: "Balanced audit (3 AI tool rounds, 6 calls, 20 KB evidence)",
+  standard: "Balanced scan (3 AI tool rounds, 6 calls, 20 KB evidence)",
   deep: "Thorough investigation (5 AI tool rounds, 12 calls, 32 KB evidence)",
 };
 

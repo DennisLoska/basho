@@ -2254,4 +2254,42 @@ describe("web/src/stores/security hardening", () => {
     expect(controlsSource).not.toContain("Test Alert");
     expect(controlsSource).not.toContain("Lockdown Mode");
   });
+
+  test("SSE connects on /settings and stays connected without reconnecting across /security <-> /settings", async () => {
+    installMockBrowser();
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        return jsonResponse(makeSession());
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView());
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store, setPath } = createTestStore("/settings");
+    await flushMicrotasks();
+
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(MockEventSource.instances[0]!.url).toBe("/sse/security");
+    expect(MockEventSource.instances[0]!.closed).toBe(false);
+
+    // Navigating between /settings and /security must preserve the single active EventSource.
+    setPath("/security");
+    await flushMicrotasks();
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(MockEventSource.instances[0]!.closed).toBe(false);
+
+    setPath("/settings");
+    await flushMicrotasks();
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(MockEventSource.instances[0]!.closed).toBe(false);
+
+    // Leaving both /security and /settings closes the EventSource.
+    setPath("/services");
+    await flushMicrotasks();
+    expect(MockEventSource.instances[0]!.closed).toBe(true);
+    expect(store.view()).not.toBeNull();
+  });
 });
