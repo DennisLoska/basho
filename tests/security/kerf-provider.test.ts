@@ -886,14 +886,12 @@ for (const [model, expectedHost, expectedModel] of preferences) {
 
 const disallowedPreferences = [
   "unknown-model",
-  "openai/gpt-not-allowed",
-  "anthropic/claude-not-allowed",
-  "opencode-go/not-allowed",
   "unknown-provider/gpt-6.2-sol",
+  "openai/",
 ] as const;
 
 for (const model of disallowedPreferences) {
-  test(`rejects the disallowed preference ${model} before HTTP`, async () => {
+  test(`rejects the unresolved preference ${model} before HTTP`, async () => {
     const { fetcher, requests } = recordingFetch(() => openaiResponse());
     const client = createAiProviderClient(settings({ model }), SECRETS, {
       fetcher,
@@ -907,7 +905,7 @@ for (const model of disallowedPreferences) {
   });
 }
 
-test("rejects an allowed OpenAI model when only a Go credential is present", async () => {
+test("rejects an OpenAI model when only a Go credential is present", async () => {
   const { fetcher, requests } = recordingFetch(() => openaiResponse());
   const client = createAiProviderClient(
     settings({ model: "gpt-6.2-sol" }),
@@ -921,7 +919,22 @@ test("rejects an allowed OpenAI model when only a Go credential is present", asy
   expect(requests).toHaveLength(0);
 });
 
-test("routes an explicitly allowed custom Go model", async () => {
+test("routes any explicit Go model when opencodeGoAllow is not configured", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse());
+  const client = createAiProviderClient(settings({
+    model: "opencode-go/glm-5.4",
+  }), SECRETS, { fetcher, cooldowns: memoryCooldownStore() })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(requests).toHaveLength(1);
+  expect(hostOf(requests[0]!.url)).toBe("opencode.ai");
+  expect(requests[0]!.body.model).toBe("glm-5.4");
+});
+
+test("routes an explicitly allowed custom Go model when opencodeGoAllow is set", async () => {
   const { fetcher, requests } = recordingFetch(() => openaiResponse());
   const client = createAiProviderClient(settings({
     model: "opencode-go/extra-model",
@@ -937,10 +950,13 @@ test("routes an explicitly allowed custom Go model", async () => {
   expect(requests[0]!.body.model).toBe("extra-model");
 });
 
-test("rejects a custom Go model that is not explicitly allowed", async () => {
+test("rejects a Go model excluded by an explicit opencodeGoAllow restriction", async () => {
   const { fetcher, requests } = recordingFetch(() => openaiResponse());
   const client = createAiProviderClient(
-    settings({ model: "opencode-go/extra-model" }),
+    settings({
+      model: "opencode-go/other-model",
+      opencodeGoAllow: ["extra-model"],
+    }),
     SECRETS,
     { fetcher, cooldowns: memoryCooldownStore() },
   )!;

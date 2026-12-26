@@ -1,6 +1,5 @@
 import { createEffect, createMemo, createSignal, Show, type JSX } from "solid-js";
 import {
-  AiSettingsPanel,
   Alert,
   AlertDescription,
   AlertTitle,
@@ -25,6 +24,7 @@ import {
   Textarea,
   toast,
 } from "@pelen/kit/ui";
+import { AiSettingsSection } from "../components/AiSettingsSection";
 import type { SecurityStore } from "../stores/security";
 
 const MAX_PROMPT_CHARS = 8_000;
@@ -143,7 +143,7 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
         </TabsList>
 
         <TabsContent value="ai">
-          <AiSettingsPanel
+          <AiSettingsSection
             apiBase="/api"
             fetch={props.authorizedFetch}
             onSaveOverride={(override) => {

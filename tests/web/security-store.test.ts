@@ -2125,4 +2125,20 @@ describe("web/src/stores/security hardening", () => {
     expect(secondRes.error).not.toBe("Request cancelled.");
     expect(recordedToasts.some((t) => t.title === "Session expired")).toBe(true);
   });
+
+  test("AiSettingsSection places Refresh in the Providers CardHeader row instead of inside ProviderStatusList", async () => {
+    const source = await Bun.file(
+      new URL("../../web/src/components/AiSettingsSection.tsx", import.meta.url),
+    ).text();
+    const settingsSource = await Bun.file(
+      new URL("../../web/src/views/SettingsView.tsx", import.meta.url),
+    ).text();
+
+    expect(settingsSource).toContain("<AiSettingsSection");
+    expect(source).toContain("<CardTitle>Providers</CardTitle>");
+    expect(source).toContain('aria-label="Refresh providers"');
+    const providerListMatch = source.match(/<ProviderStatusList[\s\S]*?\/>/);
+    expect(providerListMatch).not.toBeNull();
+    expect(providerListMatch![0]).not.toContain("onRefresh=");
+  });
 });
