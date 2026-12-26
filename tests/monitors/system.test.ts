@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import type { SystemSnapshot } from "@pelen/kit/system";
 import {
   computeDiskStats,
+  createBashoSystemProbe,
   matchPhysicalDisk,
   parseProcDiskstats,
   PerDiskIOTracker,
@@ -12,6 +14,8 @@ import type {
   FsSizeEntry,
   MapperResolverDeps,
 } from "../../src/monitors/system";
+import { createSystemRouter } from "../../src/routes/system";
+import { createDemoSystemProbe } from "../../src/security/demo";
 
 const ZERO_IO: DiskIOInfo = { totalIO_sec: 0, readIO_sec: 0, writeIO_sec: 0 };
 
@@ -600,9 +604,24 @@ describe("parseProcDiskstats", () => {
     ].join("\n");
 
     const parsed = parseProcDiskstats(sample);
-    expect(parsed.get("nvme0n1")).toEqual({ readsCompleted: 1000, writesCompleted: 2500 });
-    expect(parsed.get("sda")).toEqual({ readsCompleted: 42, writesCompleted: 7 });
-    expect(parsed.get("sdb")).toEqual({ readsCompleted: 0, writesCompleted: 0 });
+    expect(parsed.get("nvme0n1")).toEqual({
+      readsCompleted: 1000,
+      writesCompleted: 2500,
+      sectorsRead: 20000,
+      sectorsWritten: 40000,
+    });
+    expect(parsed.get("sda")).toEqual({
+      readsCompleted: 42,
+      writesCompleted: 7,
+      sectorsRead: 840,
+      sectorsWritten: 56,
+    });
+    expect(parsed.get("sdb")).toEqual({
+      readsCompleted: 0,
+      writesCompleted: 0,
+      sectorsRead: 0,
+      sectorsWritten: 0,
+    });
     expect(parsed.size).toBe(3);
   });
 });
@@ -802,5 +821,206 @@ describe("handlers.js per-disk charts", () => {
     expect(sdaMaxLabel).toBe("2");
     expect(sdaLine).toBe("M16.0 40.0 L75.5 40.0 L135.0 40.0");
     expect(String(elements.get("quick-io")?.textContent)).toBe("200");
+  });
+});
+
+describe("PerDiskIOTracker byte throughput", () => {
+  test("computes readBytes_sec and writeBytes_sec from 512-byte sectors", () => {
+    const tracker = new PerDiskIOTracker(250);
+
+    const first = tracker.sample(
+      new Map([
+        [
+          "nvme0n1",
+          {
+            readsCompleted: 100,
+            writesCompleted: 50,
+            sectorsRead: 2_000,
+            sectorsWritten: 1_000,
+          },
+        ],
+      ]),
+      1_000,
+    );
+    expect(first.get("nvme0n1")).toEqual({
+      totalIO_sec: 0,
+      readIO_sec: 0,
+      writeIO_sec: 0,
+      readBytes_sec: 0,
+      writeBytes_sec: 0,
+    });
+
+    // +4000 read sectors = 2,048,000 bytes over 2s = 1,024,000 B/s
+    // +1000 write sectors = 512,000 bytes over 2s = 256,000 B/s
+    const second = tracker.sample(
+      new Map([
+        [
+          "nvme0n1",
+          {
+            readsCompleted: 300,
+            writesCompleted: 150,
+            sectorsRead: 6_000,
+            sectorsWritten: 2_000,
+          },
+        ],
+      ]),
+      3_000,
+    );
+    expect(second.get("nvme0n1")).toEqual({
+      totalIO_sec: 150,
+      readIO_sec: 100,
+      writeIO_sec: 50,
+      readBytes_sec: 1_024_000,
+      writeBytes_sec: 256_000,
+    });
+  });
+});
+
+describe("createBashoSystemProbe", () => {
+  test("maps LVM/mapper physical disks, CPU, memory, and GPU into a canonical SystemSnapshot", async () => {
+    const probe = createBashoSystemProbe({
+      now: () => 1_764_000_000_000,
+      platform: () => "linux",
+      uptime: () => 86_400,
+      loadavg: () => [1.25, 0.9, 0.75],
+      hostname: () => "workstation-test",
+      readCurrentLoad: async () => ({
+        currentLoad: 32.4,
+        cpus: [{ load: 20.1 }, { load: 44.7 }],
+      }),
+      readCpuModel: async () => "AMD Ryzen 9 7950X",
+      readCpuTemp: async () => 58.2,
+      readMem: async () => ({
+        total: 32 * GiB,
+        available: 20 * GiB,
+        free: 12 * GiB,
+        cached: 6 * GiB,
+        buffers: 2 * GiB,
+        swaptotal: 8 * GiB,
+        swapused: 1 * GiB,
+      }),
+      readGpus: async () => [
+        {
+          index: 0,
+          name: "NVIDIA GeForce RTX 4090",
+          vendor: "nvidia",
+          utilizationPercent: 48,
+          vramUsedBytes: 8 * GiB,
+          vramTotalBytes: 24 * GiB,
+          temperatureC: 61,
+          powerWatts: 185,
+          powerLimitWatts: 450,
+          fanPercent: 42,
+        },
+      ],
+      readDiskInputs: async () => ({
+        diskLayout: [
+          {
+            device: "/dev/nvme0n1",
+            name: "Samsung 990 Pro",
+            type: "NVMe",
+            size: 1000 * GiB,
+          },
+        ],
+        fsSize: [
+          { fs: "/dev/mapper/root", size: 950 * GiB, used: 400 * GiB, use: 42.1 },
+          { fs: "/dev/mapper/root", size: 950 * GiB, used: 400 * GiB, use: 42.1 },
+        ],
+        disksIO: { tIO_sec: 180, rIO_sec: 120, wIO_sec: 60 },
+        perDiskIO: new Map([
+          [
+            "nvme0n1",
+            {
+              totalIO_sec: 180,
+              readIO_sec: 120,
+              writeIO_sec: 60,
+              readBytes_sec: 2_097_152,
+              writeBytes_sec: 1_048_576,
+            },
+          ],
+        ]),
+        resolverDeps: createResolverDeps({
+          realpaths: { "/dev/mapper/root": "/dev/dm-0" },
+          dirs: { "/sys/block/dm-0/slaves": ["nvme0n1p2"] },
+        }),
+      }),
+    });
+
+    const snap = await probe.sample({ includeHostname: false, enableGpu: true });
+    expect(snap.timestamp).toBe(1_764_000_000_000);
+    expect(snap.platform).toBe("linux");
+    expect(snap.hostname).toBeUndefined();
+    expect(snap.uptimeSec).toBe(86_400);
+    expect(snap.cpu).toEqual({
+      usagePercent: 32.4,
+      cores: [20.1, 44.7],
+      loadAvg: [1.25, 0.9, 0.75],
+      temperatureC: 58.2,
+      model: "AMD Ryzen 9 7950X",
+    });
+    expect(snap.memory).toEqual({
+      totalBytes: 32 * GiB,
+      usedBytes: 12 * GiB,
+      freeBytes: 12 * GiB,
+      cachedBytes: 8 * GiB,
+      swapTotalBytes: 8 * GiB,
+      swapUsedBytes: 1 * GiB,
+    });
+    expect(snap.gpus).toHaveLength(1);
+    expect(snap.gpus[0]?.vendor).toBe("nvidia");
+    expect(snap.disks).toEqual([
+      {
+        mount: "Samsung 990 Pro (/dev/nvme0n1)",
+        device: "/dev/nvme0n1",
+        fsType: "NVMe",
+        totalBytes: 1000 * GiB,
+        usedBytes: 400 * GiB,
+        availableBytes: 600 * GiB,
+        readBytesPerSec: 2_097_152,
+        writeBytesPerSec: 1_048_576,
+        iops: 180,
+      },
+    ]);
+
+    const withHostNoGpu = await probe.sample({ includeHostname: true, enableGpu: false });
+    expect(withHostNoGpu.hostname).toBe("workstation-test");
+    expect(withHostNoGpu.gpus).toEqual([]);
+  });
+});
+
+describe("createSystemRouter & createDemoSystemProbe", () => {
+  test("serves GET /api/system JSON and GET /api/system/stream SSE with no-store", async () => {
+    const shutdown = new AbortController();
+    const router = createSystemRouter({
+      probe: createDemoSystemProbe(),
+      minIntervalMs: 0,
+      intervalMs: 50,
+      heartbeatMs: 0,
+      shutdownSignal: shutdown.signal,
+    });
+
+    const jsonRes = await router.request("http://localhost/system");
+    expect(jsonRes.status).toBe(200);
+    expect(jsonRes.headers.get("cache-control")).toContain("no-store");
+    const body = (await jsonRes.json()) as SystemSnapshot;
+    expect(body.platform).toBe("linux");
+    expect(body.cpu.cores).toHaveLength(8);
+    expect(body.gpus).toHaveLength(1);
+    expect(body.disks).toHaveLength(2);
+    expect(body.disks[0]?.readBytesPerSec).toBeGreaterThan(0);
+
+    const sseRes = await router.request("http://localhost/system/stream");
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+    expect(sseRes.headers.get("cache-control")).toContain("no-store");
+    const reader = sseRes.body!.getReader();
+    const firstChunk = new TextDecoder().decode((await reader.read()).value);
+    expect(firstChunk).toContain("event: snapshot");
+    expect(firstChunk).toContain('"usagePercent"');
+    shutdown.abort();
+    await reader.cancel();
+
+    const afterShutdown = await router.request("http://localhost/system/stream");
+    expect(afterShutdown.status).toBe(503);
   });
 });
