@@ -1,0 +1,151 @@
+import { createEffect, Match, Show, Switch, type JSX } from "solid-js";
+import {
+  AppShell,
+  Badge,
+  Button,
+  createSystemTelemetry,
+  EmptyState,
+  IconCpu,
+  IconMonitor,
+  IconServer,
+  IconShield,
+  PelenApiProvider,
+  SystemStatusStrip,
+  ThemeSwitcher,
+  Toaster,
+  type NavSection,
+} from "@pelen/kit/ui";
+import { severityBadgeVariant } from "./lib/format";
+import { AppLink, currentPath, navigate, useHistorySync } from "./lib/router";
+import { createReconnectingTelemetryClient } from "./lib/telemetry";
+import { createSecurityStore } from "./stores/security";
+import { ResourcesView } from "./views/ResourcesView";
+import { SecurityLoginView } from "./views/SecurityLoginView";
+import { SecurityView } from "./views/SecurityView";
+import { ServicesView } from "./views/ServicesView";
+
+function titleForPath(path: string): string {
+  switch (path) {
+    case "/":
+      return "Resources · Basho";
+    case "/services":
+      return "Services · Basho";
+    case "/security":
+      return "Security · Basho";
+    case "/security/login":
+      return "Security Login · Basho";
+    default:
+      return "Not Found · Basho";
+  }
+}
+
+function AppContent(): JSX.Element {
+  useHistorySync();
+
+  const telemetry = createSystemTelemetry({
+    client: createReconnectingTelemetryClient(),
+    historyLength: 60,
+  });
+
+  const security = createSecurityStore(currentPath);
+
+  createEffect(() => {
+    if (typeof document !== "undefined") {
+      document.title = titleForPath(currentPath());
+    }
+  });
+
+  const nav: NavSection[] = [
+    {
+      title: "Host",
+      items: [
+        { href: "/", label: "Resources", icon: IconCpu, match: "exact" },
+        { href: "/services", label: "Services", icon: IconServer },
+        {
+          href: "/security",
+          label: "Security",
+          icon: IconShield,
+          badge: (
+            <Show when={security.dot().active && security.dot().count > 0}>
+              <Badge
+                variant={severityBadgeVariant(security.dot().severity ?? "info")}
+                class="px-1.5 py-0 font-mono text-[10px] tabular-nums"
+              >
+                {security.dot().count}
+              </Badge>
+            </Show>
+          ),
+        },
+      ],
+    },
+  ];
+
+  return (
+    <>
+      <AppShell
+        brand={
+          <span class="inline-flex items-center gap-2 font-semibold tracking-tight">
+            <IconMonitor size={18} class="text-primary" />
+            <span>Basho</span>
+            <Show when={security.session()?.demo}>
+              <Badge variant="info" class="px-1.5 py-0 text-[10px] font-semibold tracking-wider">
+                DEMO
+              </Badge>
+            </Show>
+          </span>
+        }
+        currentPath={currentPath()}
+        link={AppLink}
+        nav={nav}
+        footer={
+          <div class="flex flex-col gap-2">
+            <SystemStatusStrip
+              telemetry={telemetry}
+              variant="compact"
+              onClick={() => navigate("/")}
+              class="w-full"
+            />
+            <ThemeSwitcher align="start" />
+          </div>
+        }
+      >
+        <Switch
+          fallback={
+            <div class="mx-auto flex min-h-[60vh] w-full max-w-2xl items-center justify-center px-4 py-12">
+              <EmptyState
+                icon={<IconMonitor size={24} />}
+                title="Page not found"
+                description="The requested route does not exist."
+                action={<Button onClick={() => navigate("/")}>Go to Resources</Button>}
+              />
+            </div>
+          }
+        >
+          <Match when={currentPath() === "/"}>
+            <ResourcesView telemetry={telemetry} demo={security.session()?.demo} />
+          </Match>
+          <Match when={currentPath() === "/services"}>
+            <ServicesView />
+          </Match>
+          <Match when={currentPath() === "/security/login"}>
+            <SecurityLoginView security={security} />
+          </Match>
+          <Match when={currentPath() === "/security"}>
+            <Show when={security.session()?.authenticated !== false}>
+              <SecurityView security={security} />
+            </Show>
+          </Match>
+        </Switch>
+      </AppShell>
+      <Toaster placement="bottom-right" />
+    </>
+  );
+}
+
+export function App(): JSX.Element {
+  return (
+    <PelenApiProvider apiBase="/api">
+      <AppContent />
+    </PelenApiProvider>
+  );
+}
