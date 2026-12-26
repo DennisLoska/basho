@@ -312,7 +312,7 @@ src/
 web/
   index.html              - SPA entry HTML with pre-paint Pelen theme boot script
   public/
-    favicon.svg           - Bar-chart monitoring SVG favicon
+    favicon.svg           - Bar-chart monitoring SVG app icon and favicon
   src/
     App.tsx               - PelenApiProvider, AppShell, navigation, ThemeSwitcher & Toaster
     index.tsx             - SolidJS mount entry point

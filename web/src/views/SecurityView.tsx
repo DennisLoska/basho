@@ -247,8 +247,8 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
               onChange={(val) => setActiveTab(val as SecurityTabId)}
               class="gap-4"
             >
-              <TabsList>
-                <TabsTrigger value="containment" class="gap-2">
+              <TabsList class="grid w-full grid-cols-2 gap-1 sm:inline-flex sm:w-fit">
+                <TabsTrigger value="containment" class="justify-center gap-1.5 px-2.5 sm:gap-2 sm:px-3">
                   <span>Containment</span>
                   <Show when={containmentCount() > 0}>
                     <Badge
@@ -259,13 +259,13 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
                     </Badge>
                   </Show>
                 </TabsTrigger>
-                <TabsTrigger value="exposure" class="gap-2">
+                <TabsTrigger value="exposure" class="justify-center gap-1.5 px-2.5 sm:gap-2 sm:px-3">
                   <span>Exposure</span>
                   <Badge variant="secondary" class="px-1.5 py-0 font-mono text-[10px] tabular-nums">
                     {exposure().length}
                   </Badge>
                 </TabsTrigger>
-                <TabsTrigger value="audit" class="gap-2">
+                <TabsTrigger value="audit" class="justify-center gap-1.5 px-2.5 sm:gap-2 sm:px-3">
                   <span>Posture &amp; AI Trail</span>
                   <Show when={findingsCount() > 0}>
                     <Badge
@@ -276,7 +276,7 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
                     </Badge>
                   </Show>
                 </TabsTrigger>
-                <TabsTrigger value="activity" class="gap-2">
+                <TabsTrigger value="activity" class="justify-center gap-1.5 px-2.5 sm:gap-2 sm:px-3">
                   <span>24h Activity</span>
                   <Badge variant="secondary" class="px-1.5 py-0 font-mono text-[10px] tabular-nums">
                     {signalEventsCount()}

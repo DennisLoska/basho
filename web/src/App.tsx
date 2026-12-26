@@ -102,7 +102,13 @@ function AppContent(): JSX.Element {
       <AppShell
         brand={
           <span class="inline-flex items-center gap-2 font-semibold tracking-tight">
-            <IconMonitor size={18} class="text-primary" />
+            <img
+              src="/favicon.svg"
+              alt=""
+              width="20"
+              height="20"
+              class="size-5 shrink-0 rounded"
+            />
             <span>Basho</span>
             <Show when={security.session()?.demo}>
               <Badge variant="info" class="px-1.5 py-0 text-[10px] font-semibold tracking-wider">
