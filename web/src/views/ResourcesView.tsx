@@ -13,7 +13,6 @@ import {
   IconRefresh,
   PageHeader,
   RamCard,
-  SystemStatusStrip,
   type SystemTelemetryController,
 } from "@pelen/kit/ui";
 import { formatUptimeSec } from "../lib/format";
@@ -114,8 +113,6 @@ export function ResourcesView(props: ResourcesViewProps): JSX.Element {
           </Alert>
         )}
       </Show>
-
-      <SystemStatusStrip telemetry={props.telemetry} variant="bar" />
 
       <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <CpuCard telemetry={props.telemetry} />
