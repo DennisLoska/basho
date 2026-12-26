@@ -3,6 +3,7 @@ import {
   Button,
   ChatPanel,
   ChatSessionList,
+  cn,
   IconPlus,
   IconShield,
   toast,
@@ -175,7 +176,7 @@ export function ChatView(props: ChatViewProps): JSX.Element {
       </div>
 
       <aside
-        class="min-h-0 w-full flex-1 flex-col border-r border-border bg-card/40 transition-[width] duration-150 xl:flex xl:flex-none"
+        class="min-h-0 w-full flex-1 flex-col border-border bg-card/40 transition-[width] duration-150 xl:flex xl:flex-none xl:border-r"
         classList={{
           hidden: !historyOpen(),
           flex: historyOpen(),
@@ -201,8 +202,10 @@ export function ChatView(props: ChatViewProps): JSX.Element {
       </aside>
 
       <div
-        class="min-h-0 min-w-0 flex-1 xl:block"
-        classList={{ hidden: historyOpen() }}
+        class={cn(
+          "min-h-0 min-w-0 flex-1 flex-col",
+          historyOpen() ? "hidden xl:flex" : "flex",
+        )}
       >
         <ChatPanel
           chat={props.chat}

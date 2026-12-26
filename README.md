@@ -25,14 +25,14 @@ Local-first server dashboard for monitoring system resources, discovering local 
 ## Features
 
 - **Resource Telemetry** - Real-time CPU (average + per-core load matrix), RAM (usage + cache + swap), GPU (utilization, VRAM allocation, temperature, power, fan speed), and Storage / Block I/O (per-physical-disk LVM-aware usage, read/write byte throughput, and live IOPS) powered by `/api/system` and `/api/system/stream`
-- **@pelen/kit v0.6.0 SolidJS UI** - Built with `AppHeader`, `SystemStatusStrip`, `CpuCard`, `RamCard`, `GpuCard`, `DiskCard`, `DataTable`, `BarChart`, `SequenceCard`, `MetricCard`, `AiSettingsPanel`, `ThemeSwitcher`, and `Toaster`
+- **@pelen/kit v0.7.0 SolidJS UI** - Built with `AppShell`, `AppHeader`, `TopNav`, `MobileBottomNav`, `SystemStatusStrip`, `CpuCard`, `RamCard`, `GpuCard`, `DiskCard`, `DataTable`, `BarChart`, `SequenceCard`, `MetricCard`, `AiSettingsPanel`, `ThemeSwitcher`, and `Toaster`
 - **Service Discovery** - Automatic TCP scanning of `localhost:1-9999` (excluding port 22) with HTML `<title>` extraction, live client-side online/offline health checks, instant `DataTable` search and status filtering, and LAN hostname rewriting for mobile access
 - **Security Posture & Network Exposure** - Continuous host hardening checks across 8 criteria, socket-to-firewall reachability matrix, journald/socket event triage with 24h `BarChart` activity feed, and SQLite audit history
 - **AI Investigation & Triage** - Bounded, read-only evidence investigation using `kerf`, with OpenCode Go subscription inference by default and credential-gated OpenAI and Anthropic fallback, rendered as a `SequenceCard` audit trail. Posture monitoring continues when AI is unconfigured or unavailable.
 - **Tailscale-First Alerts & Guardrailed Containment** - Multi-channel alerting (`in-app`, `desktop`, `ntfy`, `discord`, `telegram`) and time-bounded containment (`monitor`, `approve`, `auto-lockdown`) protected by a `DeadMansSwitch` and independent rollback timers
 - **Live SSE Streaming** - Server-Sent Events push unified system telemetry every 2 seconds via `/api/system/stream` (60-point rolling sparkline history) plus live security status updates via `/sse/security`
 - **20 Built-in Pelen Themes** - Powered by `ThemeSwitcher` with 20 curated themes (`matte-black` default plus `"system"` OS preference) and `localStorage` persistence
-- **Responsive Navigation** - Desktop sidebar with compact telemetry strip and mobile drawer navigation via `@pelen/kit` `AppShell`
+- **Responsive Navigation** - Full-width desktop top header (`AppHeader` + inline `TopNav` + compact `SystemStatusStrip` + `ThemeSwitcher`) and sticky mobile bottom bar (`MobileBottomNav`) via `@pelen/kit` `AppShell` (`layout="header"`, `mobileNav="bottom-bar"`)
 
 ## Stack
 
@@ -40,7 +40,7 @@ Local-first server dashboard for monitoring system resources, discovering local 
 |-------|------------|
 | Runtime | [Bun](https://bun.sh) |
 | Backend Framework | [Hono](https://hono.dev) |
-| Frontend | [SolidJS](https://www.solidjs.com) + [`@pelen/kit`](https://github.com/DennisLoska/pelen) v0.6.0 |
+| Frontend | [SolidJS](https://www.solidjs.com) + [`@pelen/kit`](https://github.com/DennisLoska/pelen) v0.7.0 |
 | Build & Styling | [Vite](https://vite.dev) + [Tailwind CSS v4](https://tailwindcss.com) |
 | Real-Time Transport | Server-Sent Events (`/api/system/stream`, `/sse/security`) |
 | Monitoring | [systeminformation](https://systeminformation.io) + `nvidia-smi` fallback |
@@ -233,7 +233,7 @@ basho ALL=(root) NOPASSWD: /usr/local/libexec/basho-lockdown-helper status, \
 
 ### Building the UI
 
-The frontend is a SolidJS + `@pelen/kit` v0.6.0 + Tailwind CSS v4 SPA bundled with Vite. Build the client bundle before running in production:
+The frontend is a SolidJS + `@pelen/kit` v0.7.0 + Tailwind CSS v4 SPA bundled with Vite. Build the client bundle before running in production:
 
 ```bash
 bun run build
@@ -280,7 +280,7 @@ The server starts at **http://0.0.0.0:6969** by default (override with `BASHO_HO
 
 ## Architecture
 
-The security runtime lives in `src/security/`, wired through `src/routes/security.ts` and rendered by the SolidJS + `@pelen/kit` v0.6.0 frontend in `web/src/views/SecurityView.tsx` (with defaults in `config/security.json`, optional helper `scripts/basho-lockdown-helper.sh`, and suites under `tests/security/`).
+The security runtime lives in `src/security/`, wired through `src/routes/security.ts` and rendered by the SolidJS + `@pelen/kit` v0.7.0 frontend in `web/src/views/SecurityView.tsx` (with defaults in `config/security.json`, optional helper `scripts/basho-lockdown-helper.sh`, and suites under `tests/security/`).
 
 ```
 src/

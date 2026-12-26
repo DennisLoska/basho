@@ -2,7 +2,13 @@ import { createSignal, mergeProps, onCleanup, onMount } from "solid-js";
 import { createDynamic } from "solid-js/web";
 import type { ShellLink } from "@pelen/kit/ui";
 
-export type AppRoute = "/" | "/services" | "/security" | "/security/login";
+export type AppRoute =
+  | "/"
+  | "/services"
+  | "/security"
+  | "/security/login"
+  | "/chat"
+  | "/settings";
 
 function normalizePathname(raw: string): string {
   const cleaned = raw.replace(/[?#].*$/, "").replace(/\/+$/, "");

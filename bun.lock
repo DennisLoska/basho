@@ -6,7 +6,7 @@
       "name": "basho",
       "dependencies": {
         "@kobalte/core": "^0.13.0",
-        "@pelen/kit": "^0.6.0",
+        "@pelen/kit": "^0.7.0",
         "class-variance-authority": "^0.7.1",
         "clsx": "^2.1.1",
         "hono": "^4.12.9",
@@ -91,7 +91,7 @@
 
     "@oxc-project/types": ["@oxc-project/types@0.164.0", "", {}, "sha512-1JjEcP70HexWwqyVcprAljkmeuPuX455ayiUrqnbXEt3NeN/N0+qxCkln3Gywccyd625TfmrqY3nwoLyKO6r6g=="],
 
-    "@pelen/kit": ["@pelen/kit@0.6.0", "", { "dependencies": { "openai": "^7.69.0" }, "peerDependencies": { "@kobalte/core": "^0.13.0", "@trpc/client": "^11.0.0", "@trpc/server": "^11.0.0", "class-variance-authority": "^0.7.1", "clsx": "^2.1.1", "solid-js": "^1.9.0", "tailwind-merge": "^3.0.0", "zod": "^4.0.0" }, "optionalPeers": ["@kobalte/core", "@trpc/client", "@trpc/server", "class-variance-authority", "clsx", "solid-js", "tailwind-merge", "zod"], "bin": { "pelen": "dist/cli/index.js" } }, "sha512-hVs5bCUKPEJAWOpt2wHmxXJk0MUpmzF2Cmp8Tb/UWm1mnjhkT31dnlBuqppEqsyM1vGPa70E0+H+tmWcFaUcCw=="],
+    "@pelen/kit": ["@pelen/kit@0.7.0", "", { "dependencies": { "openai": "^7.69.0" }, "peerDependencies": { "@kobalte/core": "^0.13.0", "@trpc/client": "^11.0.0", "@trpc/server": "^11.0.0", "class-variance-authority": "^0.7.1", "clsx": "^2.1.1", "solid-js": "^1.9.0", "tailwind-merge": "^3.0.0", "zod": "^4.0.0" }, "optionalPeers": ["@kobalte/core", "@trpc/client", "@trpc/server", "class-variance-authority", "clsx", "solid-js", "tailwind-merge", "zod"], "bin": { "pelen": "dist/cli/index.js" } }, "sha512-qT4Yd9WHFjI7jzPNt0kJf8xUQdzAO9RTP8u68Cl1C5whcNrRt7AbjDug6Yuz0k/3ZEca25gjS5HY/+sSrJ+a0Q=="],
 
     "@rolldown/binding-android-arm-eabi": ["@rolldown/binding-android-arm-eabi@1.6.0", "", { "os": "android", "cpu": "arm" }, "sha512-YMjMgmqf/nk+tzo2uKPmggduG4Ep9PU55Q9neFpo1b22ptLEl0+Ojww4pPh9uFaI7En7ylfX/RUh9WU6RBGq6w=="],
 

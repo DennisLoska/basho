@@ -277,7 +277,7 @@ export function ServicesView(): JSX.Element {
   });
 
   return (
-    <VStack gap="xl" class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6">
+    <VStack gap="xl" class="mx-auto w-full max-w-7xl px-4 py-6 md:px-6">
       <PageHeader
         title="Services"
         description="Localhost port discovery (excluding :22) merged with config/services.json and LAN hostname rewrite."

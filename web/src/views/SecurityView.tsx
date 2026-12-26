@@ -147,7 +147,7 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
   };
 
   return (
-    <VStack gap="xl" class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6">
+    <VStack gap="xl" class="mx-auto w-full max-w-7xl px-4 py-6 md:px-6">
       <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {liveAnnouncement()}
       </div>
