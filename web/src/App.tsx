@@ -18,6 +18,7 @@ import {
   Skeleton,
   toast,
   Toaster,
+  VStack,
 } from "@pelen/kit/ui";
 import { AppHeader } from "./components/AppHeader";
 import { MobileBottomNav } from "./components/MobileBottomNav";
@@ -128,11 +129,11 @@ function AppContent(): JSX.Element {
     >
       {(msg) => (
         <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6">
-          <Alert variant="destructive" class="flex flex-wrap items-center justify-between gap-3">
-            <div class="flex flex-col gap-1">
+          <Alert variant="destructive" class="flex-row flex-wrap items-center justify-between gap-3">
+            <VStack gap="xs">
               <AlertTitle>Unable to check security session</AlertTitle>
               <AlertDescription>{msg()}</AlertDescription>
-            </div>
+            </VStack>
             <Button
               variant="outline"
               size="sm"

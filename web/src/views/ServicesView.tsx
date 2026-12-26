@@ -7,12 +7,14 @@ import {
   Button,
   DataTable,
   EmptyState,
+  Grid,
   IconExternalLink,
   IconRefresh,
   IconServer,
   MetricCard,
   PageHeader,
   Select,
+  VStack,
   type DataTableColumn,
 } from "@pelen/kit/ui";
 import { classifyServiceProbeStatus, isSafeHttpUrl, rewriteServiceUrl } from "../lib/format";
@@ -275,7 +277,7 @@ export function ServicesView(): JSX.Element {
   });
 
   return (
-    <div class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6">
+    <VStack gap="xl" class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6">
       <PageHeader
         title="Services"
         description="Localhost port discovery (excluding :22) merged with config/services.json and LAN hostname rewrite."
@@ -288,7 +290,9 @@ export function ServicesView(): JSX.Element {
               void load(true);
             }}
           >
-            <IconRefresh size={14} />
+            <Show when={!refreshing()}>
+              <IconRefresh size={14} />
+            </Show>
             <span>Rescan</span>
           </Button>
         }
@@ -303,7 +307,7 @@ export function ServicesView(): JSX.Element {
         )}
       </Show>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <Grid columns={{ base: 1, sm: 3 }} gap="lg">
         <MetricCard
           label="Total"
           value={counts().total}
@@ -329,7 +333,7 @@ export function ServicesView(): JSX.Element {
               : "Unreachable from this browser"
           }
         />
-      </div>
+      </Grid>
 
       <DataTable
         rows={filteredRows()}
@@ -374,7 +378,9 @@ export function ServicesView(): JSX.Element {
                     void load(true);
                   }}
                 >
-                  <IconRefresh size={14} />
+                  <Show when={!refreshing()}>
+                    <IconRefresh size={14} />
+                  </Show>
                   <span>Rescan</span>
                 </Button>
               </div>
@@ -382,6 +388,6 @@ export function ServicesView(): JSX.Element {
           />
         }
       />
-    </div>
+    </VStack>
   );
 }

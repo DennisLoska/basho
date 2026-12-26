@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@kobalte/core": "^0.13.0",
-    "@pelen/kit": "0.4.0",
+    "@pelen/kit": "^0.6.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "hono": "^4.12.9",

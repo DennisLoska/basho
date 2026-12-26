@@ -137,7 +137,9 @@ export function SecurityAlertsBanner(props: SecurityAlertsBannerProps): JSX.Elem
                         loading={isDismissing()}
                         onClick={() => void props.security.dismissAlert(alert.id)}
                       >
-                        <IconX size={14} />
+                        <Show when={!isDismissing()}>
+                          <IconX size={14} />
+                        </Show>
                         <span>Dismiss</span>
                       </Button>
                     </div>
@@ -226,7 +228,9 @@ export function SecurityAlertsBanner(props: SecurityAlertsBannerProps): JSX.Elem
                         loading={isDismissing()}
                         onClick={() => void props.security.dismissAlert(alert.id)}
                       >
-                        <IconX size={14} />
+                        <Show when={!isDismissing()}>
+                          <IconX size={14} />
+                        </Show>
                         <span>Dismiss</span>
                       </Button>
                     </div>

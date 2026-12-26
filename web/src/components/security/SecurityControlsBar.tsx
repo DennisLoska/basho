@@ -104,7 +104,9 @@ export function SecurityControlsBar(props: SecurityControlsBarProps): JSX.Elemen
               loading={view().scanRunning || props.security.isActionBusy("scan")}
               onClick={() => void props.security.triggerScan()}
             >
-              <IconRefresh size={15} />
+              <Show when={!view().scanRunning && !props.security.isActionBusy("scan")}>
+                <IconRefresh size={15} />
+              </Show>
               <span>Scan Now</span>
             </Button>
           </CardContent>

@@ -19,7 +19,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  Separator,
+  Divider,
   EmptyState,
   IconCheck,
   IconChevronDown,
@@ -299,7 +299,9 @@ export function SecurityContainmentTab(props: SecurityContainmentTabProps): JSX.
                                 )
                               }
                             >
-                              <IconX size={14} />
+                              <Show when={!rejectBusy()}>
+                                <IconX size={14} />
+                              </Show>
                               <span>Reject</span>
                             </Button>
                             <Button
@@ -309,7 +311,9 @@ export function SecurityContainmentTab(props: SecurityContainmentTabProps): JSX.
                               loading={approveBusy()}
                               onClick={() => setConfirmProposal(proposal)}
                             >
-                              <IconCheck size={14} />
+                              <Show when={!approveBusy()}>
+                                <IconCheck size={14} />
+                              </Show>
                               <span>Approve Containment</span>
                             </Button>
                           </CardFooter>
@@ -382,7 +386,9 @@ export function SecurityContainmentTab(props: SecurityContainmentTabProps): JSX.
                               loading={unlockBusy()}
                               onClick={() => void props.security.unlockAction(action.id)}
                             >
-                              <IconX size={14} />
+                              <Show when={!unlockBusy()}>
+                                <IconX size={14} />
+                              </Show>
                               <span>Unlock / Rollback</span>
                             </Button>
                           </CardContent>
@@ -416,7 +422,7 @@ export function SecurityContainmentTab(props: SecurityContainmentTabProps): JSX.
                 />
               </CollapsibleTrigger>
               <CollapsibleContent>
-                <Separator decorative />
+                <Divider decorative />
                 <div class="p-5">
                   <DataTable
                     rows={auditHistoryRows()}
@@ -523,7 +529,9 @@ export function SecurityContainmentTab(props: SecurityContainmentTabProps): JSX.
                         loading={props.security.isActionBusy(`approve:${proposal().id}`)}
                         onClick={() => void handleConfirmApprove()}
                       >
-                        <IconCheck size={14} />
+                        <Show when={!props.security.isActionBusy(`approve:${proposal().id}`)}>
+                          <IconCheck size={14} />
+                        </Show>
                         <span>Approve Containment</span>
                       </Button>
                     </DialogFooter>

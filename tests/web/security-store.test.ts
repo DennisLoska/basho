@@ -2172,20 +2172,28 @@ describe("web/src/stores/security hardening", () => {
     expect(recordedToasts.some((t) => t.title === "Session expired")).toBe(true);
   });
 
-  test("AiSettingsSection places Refresh in the Providers CardHeader row instead of inside ProviderStatusList", async () => {
-    const source = await Bun.file(
-      new URL("../../web/src/components/AiSettingsSection.tsx", import.meta.url),
-    ).text();
+  test("SettingsView uses @pelen/kit/ui AiSettingsPanel directly without forked AiSettingsSection or deprecated Separator", async () => {
     const settingsSource = await Bun.file(
       new URL("../../web/src/views/SettingsView.tsx", import.meta.url),
     ).text();
+    const forkedExists = await Bun.file(
+      new URL("../../web/src/components/AiSettingsSection.tsx", import.meta.url),
+    ).exists();
 
-    expect(settingsSource).toContain("<AiSettingsSection");
-    expect(source).toContain("<CardTitle>Providers</CardTitle>");
-    expect(source).toContain('aria-label="Refresh providers"');
-    const providerListMatch = source.match(/<ProviderStatusList[\s\S]*?\/>/);
-    expect(providerListMatch).not.toBeNull();
-    expect(providerListMatch![0]).not.toContain("onRefresh=");
+    expect(forkedExists).toBe(false);
+    expect(settingsSource).toContain("AiSettingsPanel");
+    expect(settingsSource).toContain("<AiSettingsPanel");
+    expect(settingsSource).not.toContain("AiSettingsSection");
+
+    for (const relPath of [
+      "../../web/src/components/security/SecurityScheduleSettingsTab.tsx",
+      "../../web/src/components/security/SecurityAuditTab.tsx",
+      "../../web/src/components/security/SecurityContainmentTab.tsx",
+    ]) {
+      const source = await Bun.file(new URL(relPath, import.meta.url)).text();
+      expect(source).toContain("<Divider");
+      expect(source).not.toContain("Separator");
+    }
   });
 
   test("setScheduledScansPaused and saveSettings(scanIntensity) mutate /security/settings and preserve in-flight edits", async () => {

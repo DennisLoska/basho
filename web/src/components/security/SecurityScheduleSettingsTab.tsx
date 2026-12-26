@@ -17,7 +17,10 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  Divider,
   Field,
+  Grid,
+  HStack,
   IconBell,
   IconClock,
   IconPause,
@@ -26,9 +29,9 @@ import {
   IconShield,
   Input,
   Select,
-  Separator,
   Skeleton,
   Switch,
+  VStack,
   type SelectOption,
 } from "@pelen/kit/ui";
 import {
@@ -180,14 +183,14 @@ export function SecurityScheduleSettingsTab(
           fallback={
             <Alert
               variant="destructive"
-              class="flex flex-wrap items-center justify-between gap-3"
+              class="flex-row flex-wrap items-center justify-between gap-3"
             >
-              <div class="flex flex-col gap-1">
+              <VStack gap="xs">
                 <AlertTitle>Unable to load security settings</AlertTitle>
                 <AlertDescription>
                   {props.security.error() ?? "Security status is currently unavailable."}
                 </AlertDescription>
-              </div>
+              </VStack>
               <Button
                 variant="outline"
                 size="sm"
@@ -199,22 +202,22 @@ export function SecurityScheduleSettingsTab(
             </Alert>
           }
         >
-          <div class="flex flex-col gap-6" aria-busy="true">
+          <VStack gap="xl" aria-busy="true">
             <Skeleton class="h-64 w-full rounded-xl" />
             <Skeleton class="h-40 w-full rounded-xl" />
             <Skeleton class="h-40 w-full rounded-xl" />
-          </div>
+          </VStack>
         </Show>
       }
     >
       {(activeView) => (
-        <div class="flex flex-col gap-6">
+        <VStack gap="xl">
           <Card>
             <form onSubmit={handleSaveSchedule}>
               <CardHeader>
-                <div class="flex flex-wrap items-center justify-between gap-2">
+                <HStack justify="between" gap="sm" wrap>
                   <CardTitle>Scan Schedule &amp; Intensity</CardTitle>
-                  <div class="flex flex-wrap items-center gap-2">
+                  <HStack gap="sm" wrap>
                     <Badge
                       variant={
                         scheduledPaused()
@@ -241,8 +244,8 @@ export function SecurityScheduleSettingsTab(
                     <Show when={hasDirtyScheduleSettings()}>
                       <Badge variant="warning">Unsaved changes</Badge>
                     </Show>
-                  </div>
-                </div>
+                  </HStack>
+                </HStack>
                 <CardDescription>
                   Pause or resume periodic security scans, adjust scan cadence, set AI investigation intensity, and choose active posture checks.
                 </CardDescription>
@@ -281,14 +284,16 @@ export function SecurityScheduleSettingsTab(
                     }
                     class="shrink-0"
                   >
-                    <Show when={scheduledPaused()} fallback={<IconPause size={14} />}>
-                      <IconPlay size={14} />
+                    <Show when={!isTogglingPause()}>
+                      <Show when={scheduledPaused()} fallback={<IconPause size={14} />}>
+                        <IconPlay size={14} />
+                      </Show>
                     </Show>
                     <span>{scheduledPaused() ? "Resume Schedule" : "Pause Schedule"}</span>
                   </Button>
                 </div>
 
-                <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Grid columns={{ base: 1, sm: 2 }} gap="lg">
                   <Field
                     label="Scan Interval (minutes)"
                     description="Scheduled posture scan cadence (1 to 1440 minutes)."
@@ -331,20 +336,20 @@ export function SecurityScheduleSettingsTab(
                       />
                     )}
                   </Field>
-                </div>
+                </Grid>
 
-                <Separator decorative />
+                <Divider decorative />
 
-                <div class="flex flex-col gap-3">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
+                <VStack gap="md">
+                  <HStack justify="between" gap="sm" wrap>
                     <span class="text-sm font-medium text-foreground">
                       Posture Check Criteria
                     </span>
                     <Badge variant="outline" class="font-mono tabular-nums">
                       {enabledCriteriaCount()} / {CRITERION_IDS.length} active
                     </Badge>
-                  </div>
-                  <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  </HStack>
+                  <Grid columns={{ base: 1, sm: 2 }} gap="md">
                     <For each={CRITERION_IDS}>
                       {(id) => (
                         <div class="flex items-center justify-between gap-3 rounded-md border border-border bg-muted/20 px-3 py-2">
@@ -362,8 +367,8 @@ export function SecurityScheduleSettingsTab(
                         </div>
                       )}
                     </For>
-                  </div>
-                </div>
+                  </Grid>
+                </VStack>
               </CardContent>
 
               <CardFooter class="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-4">
@@ -392,9 +397,9 @@ export function SecurityScheduleSettingsTab(
 
           <Card>
             <CardHeader>
-              <div class="flex flex-wrap items-center justify-between gap-2">
+              <HStack justify="between" gap="sm" wrap>
                 <CardTitle>Containment &amp; Lockdown Mode</CardTitle>
-                <div class="flex flex-wrap items-center gap-2">
+                <HStack gap="sm" wrap>
                   <Badge variant="info">
                     <IconShield size={12} />
                     <span>lo + tailscale0 PROTECTED</span>
@@ -402,8 +407,8 @@ export function SecurityScheduleSettingsTab(
                   <Badge variant={activeView().helperReady ? "success" : "secondary"}>
                     {activeView().helperReady ? "Helper ready" : "Helper offline"}
                   </Badge>
-                </div>
-              </div>
+                </HStack>
+              </HStack>
               <CardDescription>
                 Control whether corroborated breaches are observed only, queued for manual approval, or contained automatically under DeadMansSwitch leases.
               </CardDescription>
@@ -463,12 +468,14 @@ export function SecurityScheduleSettingsTab(
                   onClick={() => void props.security.sendTestAlert()}
                   class="shrink-0"
                 >
-                  <IconBell size={15} />
+                  <Show when={!props.security.isActionBusy("test-alert")}>
+                    <IconBell size={15} />
+                  </Show>
                   <span>Test Alert</span>
                 </Button>
               </div>
 
-              <div class="flex flex-wrap items-center gap-2 pt-1">
+              <HStack gap="sm" wrap class="pt-1">
                 <span class="text-xs font-medium text-muted-foreground">
                   Channel health:
                 </span>
@@ -490,7 +497,7 @@ export function SecurityScheduleSettingsTab(
                     );
                   }}
                 </For>
-              </div>
+              </HStack>
             </CardContent>
           </Card>
 
@@ -528,7 +535,7 @@ export function SecurityScheduleSettingsTab(
               </DialogFooter>
             </DialogContent>
           </Dialog>
-        </div>
+        </VStack>
       )}
     </Show>
   );

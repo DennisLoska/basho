@@ -8,11 +8,13 @@ import {
   CpuCard,
   DiskCard,
   GpuCard,
+  Grid,
   IconPause,
   IconPlay,
   IconRefresh,
   PageHeader,
   RamCard,
+  VStack,
   type SystemTelemetryController,
 } from "@pelen/kit/ui";
 import { formatUptimeSec } from "../lib/format";
@@ -34,7 +36,7 @@ export function ResourcesView(props: ResourcesViewProps): JSX.Element {
   };
 
   return (
-    <div class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6">
+    <VStack gap="xl" class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6">
       <PageHeader
         title="Resources"
         description={
@@ -95,11 +97,11 @@ export function ResourcesView(props: ResourcesViewProps): JSX.Element {
 
       <Show when={activeErrorMessage()}>
         {(msg) => (
-          <Alert variant="warning" class="flex flex-wrap items-center justify-between gap-3">
-            <div class="flex flex-col gap-1">
+          <Alert variant="warning" class="flex-row flex-wrap items-center justify-between gap-3">
+            <VStack gap="xs">
               <AlertTitle>Telemetry stream reconnecting</AlertTitle>
               <AlertDescription>{msg()}</AlertDescription>
-            </div>
+            </VStack>
             <Button
               variant="outline"
               size="sm"
@@ -114,12 +116,12 @@ export function ResourcesView(props: ResourcesViewProps): JSX.Element {
         )}
       </Show>
 
-      <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <Grid columns={{ base: 1, lg: 2 }} gap="lg">
         <CpuCard telemetry={props.telemetry} />
         <RamCard telemetry={props.telemetry} />
         <GpuCard telemetry={props.telemetry} />
         <DiskCard telemetry={props.telemetry} title="Physical Storage & I/O" />
-      </div>
-    </div>
+      </Grid>
+    </VStack>
   );
 }

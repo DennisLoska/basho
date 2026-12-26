@@ -17,11 +17,11 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  Divider,
   EmptyState,
   IconChevronDown,
   IconShield,
   SequenceCard,
-  Separator,
   type SequenceSnapshot,
 } from "@pelen/kit/ui";
 import { checkStatusVariant, severityBadgeVariant } from "../../lib/format";
@@ -85,7 +85,7 @@ function PostureCheckCard(props: PostureCheckCardProps): JSX.Element {
         </CollapsibleTrigger>
 
         <CollapsibleContent>
-          <Separator decorative />
+          <Divider decorative />
           <div class="flex flex-col gap-3 p-4 text-sm">
             <p class="text-foreground">{props.check.summary}</p>
 
