@@ -654,7 +654,14 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     }
 
     const sess = session();
-    if (!sess) return;
+    if (!sess) {
+      if (enteringSecurity && !sessionAbortController) {
+        setError(null);
+        setLoading(true);
+        void refreshSession();
+      }
+      return;
+    }
 
     if ((enteringSecurity || leavingSecurity) && isSessionExpired(sess)) {
       invalidateStatusAndStopAuth();
@@ -672,6 +679,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       if (!sess.authenticated) {
         navigate("/security/login", { replace: true });
       } else if (!view()) {
+        setError(null);
         setLoading(true);
         void refreshStatus();
       }
@@ -801,6 +809,9 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
               lastRevalidatedAt = Date.now();
               setSession(probed);
               setDot(probed.dot);
+              if (!view() && !statusInFlight) {
+                void refreshStatus();
+              }
             } else if (!authenticated()) {
               return;
             }

@@ -94,7 +94,7 @@ export function SecurityAlertsBanner(props: SecurityAlertsBannerProps): JSX.Elem
       </Show>
 
       <Show when={hasUrgentBanner()}>
-        <div class="sticky top-2 z-20 flex flex-col gap-2">
+        <div class="flex flex-col gap-2 sm:sticky sm:top-2 sm:z-20">
           <For each={urgentAlerts()}>
             {(alert) => {
               const linkedProposal = () =>

@@ -1761,4 +1761,47 @@ describe("web/src/stores/security hardening", () => {
     expect(statusCalls).toBe(3);
     expect(store.view()?.hostLabel).toBe("sse-dedup-3");
   });
+
+  test("navigating to /security retries session and hydrates status after initial session failure on /", async () => {
+    installMockBrowser();
+    let sessionAttempts = 0;
+    let statusCalls = 0;
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        sessionAttempts += 1;
+        if (sessionAttempts === 1) {
+          return Promise.reject(new Error("Transient startup failure"));
+        }
+        return jsonResponse(makeSession());
+      }
+      if (url === "/api/security/status") {
+        statusCalls += 1;
+        return jsonResponse(makeView({ hostLabel: "recovered-host" }));
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store, setPath } = createTestStore("/");
+    await flushMicrotasks();
+
+    expect(sessionAttempts).toBe(1);
+    expect(store.session()).toBeNull();
+    expect(store.error()).toBe("Transient startup failure");
+
+    // Navigating to /security must automatically recover instead of staying stuck on error.
+    setPath("/security");
+    await flushMicrotasks();
+
+    expect(sessionAttempts).toBe(2);
+    expect(statusCalls).toBe(1);
+    expect(store.error()).toBeNull();
+    expect(store.view()?.hostLabel).toBe("recovered-host");
+  });
+
+  test("AppShell brand uses the /favicon.svg app icon instead of generic IconMonitor", () => {
+    const appSource = readFileSync(join(process.cwd(), "web/src/App.tsx"), "utf8");
+    expect(appSource).toContain('src="/favicon.svg"');
+  });
 });
