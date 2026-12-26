@@ -7,6 +7,7 @@ import {
   criterionIds,
   lockdownModes,
   MAX_AI_SYSTEM_PROMPT_CHARS,
+  scanIntensities,
 } from "./types";
 import type {
   AiProviderKind,
@@ -16,6 +17,7 @@ import type {
   LockdownMode,
   ProcessSettings,
   RuntimeOverrides,
+  ScanIntensity,
   SecuritySecrets,
   SecuritySettings,
 } from "./types";
@@ -31,7 +33,15 @@ const REMOVED_PROVIDER_MESSAGE =
 
 const AI_PROVIDER_SET = new Set<string>(aiProviderKinds);
 const CHANNEL_SET = new Set<string>(alertChannels);
-const OVERRIDE_KEYS = new Set(["mode", "scanIntervalMinutes", "criteria", "aiSystemPrompt"]);
+const SCAN_INTENSITY_SET = new Set<string>(scanIntensities);
+const OVERRIDE_KEYS = new Set([
+  "mode",
+  "scanIntervalMinutes",
+  "scheduledScansPaused",
+  "scanIntensity",
+  "criteria",
+  "aiSystemPrompt",
+]);
 
 export interface LoadSecurityConfigInput {
   env?: Record<string, string | undefined>;
@@ -56,6 +66,22 @@ function validateMode(value: unknown): LockdownMode {
     throw new Error(`Invalid lockdown mode: ${String(value)}`);
   }
   return value as LockdownMode;
+}
+
+function validateBoolean(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new Error(`Invalid ${label}: expected boolean`);
+  }
+  return value;
+}
+
+function validateScanIntensity(value: unknown, label: string): ScanIntensity {
+  if (typeof value !== "string" || !SCAN_INTENSITY_SET.has(value)) {
+    throw new Error(
+      `Invalid ${label}: expected one of ${scanIntensities.join(", ")}`,
+    );
+  }
+  return value as ScanIntensity;
 }
 
 function validateAiProvider(value: unknown, label: string): AiProviderKind {
@@ -527,6 +553,26 @@ export function loadSecurityConfig(
       : undefined;
   const scanIntervalMinutes = overrideScanInterval ?? fileScanInterval ?? 60;
 
+  const fileScheduledScansPaused =
+    file.scheduledScansPaused !== undefined
+      ? validateBoolean(file.scheduledScansPaused, "scheduledScansPaused")
+      : undefined;
+  const overrideScheduledScansPaused =
+    overrides.scheduledScansPaused !== undefined
+      ? validateBoolean(overrides.scheduledScansPaused, "overrides.scheduledScansPaused")
+      : undefined;
+  const scheduledScansPaused = overrideScheduledScansPaused ?? fileScheduledScansPaused ?? false;
+
+  const fileScanIntensity =
+    file.scanIntensity !== undefined
+      ? validateScanIntensity(file.scanIntensity, "scanIntensity")
+      : undefined;
+  const overrideScanIntensity =
+    overrides.scanIntensity !== undefined
+      ? validateScanIntensity(overrides.scanIntensity, "overrides.scanIntensity")
+      : undefined;
+  const scanIntensity: ScanIntensity = overrideScanIntensity ?? fileScanIntensity ?? "standard";
+
   let criteria = defaultCriteria();
   criteria = mergeCriteria(criteria, file.criteria, "criteria");
   criteria = mergeCriteria(criteria, overrides.criteria, "overrides.criteria");
@@ -671,6 +717,8 @@ export function loadSecurityConfig(
   const settings: SecuritySettings = {
     mode,
     scanIntervalMinutes,
+    scheduledScansPaused,
+    scanIntensity,
     criteria,
     expectedPorts,
     workloads,

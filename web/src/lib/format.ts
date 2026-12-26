@@ -6,6 +6,7 @@ import type {
   LockdownAction,
   LockdownMode,
   PostureCheck,
+  ScanIntensity,
   SecurityViewDto,
   Severity,
 } from "./types";
@@ -42,6 +43,24 @@ export const MODE_LABELS: Record<LockdownMode, string> = {
   monitor: "Monitor",
   approve: "Approve",
   "auto-lockdown": "Auto-Lockdown",
+};
+
+export const SCAN_INTENSITIES: readonly ScanIntensity[] = [
+  "quick",
+  "standard",
+  "deep",
+] as const;
+
+export const SCAN_INTENSITY_LABELS: Record<ScanIntensity, string> = {
+  quick: "Quick",
+  standard: "Standard",
+  deep: "Deep",
+};
+
+export const SCAN_INTENSITY_DESCRIPTIONS: Record<ScanIntensity, string> = {
+  quick: "Fast triage (1 AI tool round, 2 calls, 12 KB evidence)",
+  standard: "Balanced scan (3 AI tool rounds, 6 calls, 20 KB evidence)",
+  deep: "Thorough investigation (5 AI tool rounds, 12 calls, 32 KB evidence)",
 };
 
 export const ALERT_CHANNELS: readonly AlertChannel[] = [

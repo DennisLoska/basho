@@ -44,6 +44,7 @@ import { SecurityStore, type SecurityStoreContract } from "./store";
 import {
   criterionIds,
   lockdownModes,
+  scanIntensities,
   type AlertChannel,
   type Clock,
   type CommandRunner,
@@ -56,6 +57,7 @@ import {
   type LockdownMode,
   type LockdownProposal,
   type RuntimeOverrides,
+  type ScanIntensity,
   type SecurityAlert,
   type SecurityEvent,
   type SecurityScan,
@@ -78,7 +80,15 @@ const DEFAULT_HELPER_PATH = "/usr/local/libexec/basho-lockdown-helper";
 
 const CRITERION_SET = new Set<string>(criterionIds);
 const MODE_SET = new Set<string>(lockdownModes);
-const OVERRIDE_KEYS = new Set(["mode", "scanIntervalMinutes", "criteria", "aiSystemPrompt"]);
+const SCAN_INTENSITY_SET = new Set<string>(scanIntensities);
+const OVERRIDE_KEYS = new Set([
+  "mode",
+  "scanIntervalMinutes",
+  "scheduledScansPaused",
+  "scanIntensity",
+  "criteria",
+  "aiSystemPrompt",
+]);
 
 export type SecurityUpdate = {
   kind: "scan" | "events" | "alert" | "containment" | "settings" | "status";
@@ -107,7 +117,10 @@ export interface SecurityView {
   actions: LockdownAction[];
   alerts: SecurityAlert[];
   channelHealth: ReturnType<SecurityStore["channelHealth"]>;
-  settings: Pick<SecuritySettings, "mode" | "criteria" | "scanIntervalMinutes"> & {
+  settings: Pick<
+    SecuritySettings,
+    "mode" | "criteria" | "scanIntervalMinutes" | "scheduledScansPaused" | "scanIntensity"
+  > & {
     aiSystemPrompt: string | null;
     defaultAiSystemPrompt: string;
   };
@@ -160,6 +173,7 @@ export interface RuntimeAnalyst {
     scanId: string,
     broker: EvidenceBroker,
     signal?: AbortSignal,
+    options?: { intensity?: ScanIntensity },
   ): Promise<InvestigationResult>;
 }
 
@@ -262,6 +276,32 @@ export function validateAndMergeOverrides(
     overrideScanInterval = nextScanInterval;
   }
 
+  let nextScheduledScansPaused = currentSettings.scheduledScansPaused;
+  let overrideScheduledScansPaused: boolean | undefined =
+    currentOverrides.scheduledScansPaused;
+  if (incoming.scheduledScansPaused !== undefined) {
+    if (typeof incoming.scheduledScansPaused !== "boolean") {
+      throw new Error("Invalid scheduledScansPaused: expected boolean");
+    }
+    nextScheduledScansPaused = incoming.scheduledScansPaused;
+    overrideScheduledScansPaused = nextScheduledScansPaused;
+  }
+
+  let nextScanIntensity: ScanIntensity = currentSettings.scanIntensity;
+  let overrideScanIntensity: ScanIntensity | undefined = currentOverrides.scanIntensity;
+  if (incoming.scanIntensity !== undefined) {
+    if (
+      typeof incoming.scanIntensity !== "string" ||
+      !SCAN_INTENSITY_SET.has(incoming.scanIntensity)
+    ) {
+      throw new Error(
+        `Invalid scanIntensity: expected one of ${scanIntensities.join(", ")}`,
+      );
+    }
+    nextScanIntensity = incoming.scanIntensity as ScanIntensity;
+    overrideScanIntensity = nextScanIntensity;
+  }
+
   const nextCriteria: Record<CriterionId, boolean> = { ...currentSettings.criteria };
   let overrideCriteria: Partial<Record<CriterionId, boolean>> | undefined =
     currentOverrides.criteria ? { ...currentOverrides.criteria } : undefined;
@@ -301,6 +341,10 @@ export function validateAndMergeOverrides(
   const nextOverrides: RuntimeOverrides = {
     ...(overrideMode !== undefined ? { mode: overrideMode } : {}),
     ...(overrideScanInterval !== undefined ? { scanIntervalMinutes: overrideScanInterval } : {}),
+    ...(overrideScheduledScansPaused !== undefined
+      ? { scheduledScansPaused: overrideScheduledScansPaused }
+      : {}),
+    ...(overrideScanIntensity !== undefined ? { scanIntensity: overrideScanIntensity } : {}),
     ...(overrideCriteria !== undefined ? { criteria: overrideCriteria } : {}),
     ...(overrideAiSystemPrompt !== undefined ? { aiSystemPrompt: overrideAiSystemPrompt } : {}),
   };
@@ -316,6 +360,8 @@ export function validateAndMergeOverrides(
     ...currentSettings,
     mode: nextMode,
     scanIntervalMinutes: nextScanInterval,
+    scheduledScansPaused: nextScheduledScansPaused,
+    scanIntensity: nextScanIntensity,
     criteria: nextCriteria,
     ai: nextAi,
   };
@@ -539,6 +585,8 @@ export function createSecurityRuntime(options: SecurityRuntimeOptions): Security
         mode: currentSettings.mode,
         criteria: { ...currentSettings.criteria },
         scanIntervalMinutes: currentSettings.scanIntervalMinutes,
+        scheduledScansPaused: currentSettings.scheduledScansPaused,
+        scanIntensity: currentSettings.scanIntensity,
         aiSystemPrompt: currentSettings.ai.systemPrompt ?? null,
         defaultAiSystemPrompt: DEFAULT_AUDIT_SYSTEM_PROMPT,
       },
@@ -573,6 +621,8 @@ export function createSecurityRuntime(options: SecurityRuntimeOptions): Security
       mode: currentSettings.mode,
       criteria: { ...currentSettings.criteria },
       scanIntervalMinutes: currentSettings.scanIntervalMinutes,
+      scheduledScansPaused: currentSettings.scheduledScansPaused,
+      scanIntensity: currentSettings.scanIntensity,
       aiSystemPrompt: currentSettings.ai.systemPrompt ?? null,
       defaultAiSystemPrompt: DEFAULT_AUDIT_SYSTEM_PROMPT,
     },
@@ -731,7 +781,12 @@ export function createSecurityRuntime(options: SecurityRuntimeOptions): Security
           : {}),
       });
 
-      const investigation = await analyst.investigate(scanId, broker, scanAbort.signal);
+      const investigation = await analyst.investigate(
+        scanId,
+        broker,
+        scanAbort.signal,
+        { intensity: scanSettings.scanIntensity },
+      );
 
       if (stopped || scanAbort.signal.aborted) {
         throw new Error("Security scan aborted");
@@ -880,10 +935,17 @@ export function createSecurityRuntime(options: SecurityRuntimeOptions): Security
       scanTickUnsub();
       scanTickUnsub = null;
     }
-    if (stopped) return;
+    if (stopped || currentSettings.scheduledScansPaused) {
+      nextScanAt = null;
+      return;
+    }
     const intervalMs = currentSettings.scanIntervalMinutes * MINUTE_MS;
     nextScanAt = clock.now() + intervalMs;
     scanTickUnsub = scheduleNonOverlapping(intervalMs, async () => {
+      if (stopped || currentSettings.scheduledScansPaused) {
+        nextScanAt = null;
+        return;
+      }
       nextScanAt = clock.now() + currentSettings.scanIntervalMinutes * MINUTE_MS;
       await requestScan("scheduled");
     }).unsub;
@@ -1118,15 +1180,18 @@ export function createSecurityRuntime(options: SecurityRuntimeOptions): Security
         currentOverrides,
         overrides,
       );
-      const intervalChanged =
-        nextSettings.scanIntervalMinutes !== currentSettings.scanIntervalMinutes;
+      const scheduleChanged =
+        nextSettings.scanIntervalMinutes !== currentSettings.scanIntervalMinutes ||
+        nextSettings.scheduledScansPaused !== currentSettings.scheduledScansPaused;
 
       store.writeOverrides(nextOverrides);
       currentSettings = nextSettings;
       currentOverrides = nextOverrides;
 
-      if (started && !stopped && intervalChanged) {
+      if (started && !stopped && scheduleChanged) {
         schedulePeriodicScan();
+      } else if (!started && !stopped && currentSettings.scheduledScansPaused) {
+        nextScanAt = null;
       }
 
       emit({ kind: "settings" });
@@ -1341,6 +1406,12 @@ export function createLiveSecurityRuntime(
           return runtimeRef.view().settings.aiSystemPrompt ?? undefined;
         }
         return effectiveSettings.ai.systemPrompt;
+      },
+      getScanIntensity: () => {
+        if (runtimeRef) {
+          return runtimeRef.view().settings.scanIntensity;
+        }
+        return effectiveSettings.scanIntensity;
       },
     });
 

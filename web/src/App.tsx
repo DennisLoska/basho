@@ -41,7 +41,7 @@ import { ResourcesView } from "./views/ResourcesView";
 import { SecurityLoginView } from "./views/SecurityLoginView";
 import { SecurityView } from "./views/SecurityView";
 import { ServicesView } from "./views/ServicesView";
-import { SettingsView } from "./views/SettingsView";
+import { SettingsView, type SettingsTabId } from "./views/SettingsView";
 
 function titleForPath(path: string): string {
   switch (path) {
@@ -71,6 +71,7 @@ function AppContent(): JSX.Element {
       error: null,
     });
   const [chatOpen, setChatOpen] = createSignal(false);
+  const [settingsTab, setSettingsTab] = createSignal<SettingsTabId>("ai");
 
   const telemetry = createSystemTelemetry({
     client: createReconnectingTelemetryClient({
@@ -248,6 +249,10 @@ function AppContent(): JSX.Element {
               <SecurityView
                 security={security}
                 onOpenAuditorChat={() => setChatOpen(true)}
+                onOpenSecuritySettings={() => {
+                  setSettingsTab("security");
+                  navigate("/settings");
+                }}
               />
             </Show>
           </Match>
@@ -271,6 +276,8 @@ function AppContent(): JSX.Element {
               <SettingsView
                 security={security}
                 authorizedFetch={authorizedFetch}
+                activeTab={settingsTab}
+                onTabChange={setSettingsTab}
               />
             </Show>
           </Match>

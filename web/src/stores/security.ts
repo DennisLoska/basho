@@ -22,6 +22,7 @@ import type {
   AlertChannel,
   CriterionId,
   LockdownMode,
+  ScanIntensity,
   SecurityDotState,
   SecuritySessionDto,
   SecurityViewDto,
@@ -42,6 +43,8 @@ export interface ActionResult {
 
 export interface SaveSettingsInput {
   scanIntervalMinutes?: number;
+  scheduledScansPaused?: boolean;
+  scanIntensity?: ScanIntensity;
   criteria?: Partial<Record<CriterionId, boolean>>;
 }
 
@@ -67,6 +70,8 @@ export interface SecurityStore {
   setDraftMode: (mode: LockdownMode) => void;
   draftScanIntervalMinutes: Accessor<string>;
   setDraftScanIntervalMinutes: (value: string) => void;
+  draftScanIntensity: Accessor<ScanIntensity>;
+  setDraftScanIntensity: (intensity: ScanIntensity) => void;
   draftCriteria: Accessor<Record<CriterionId, boolean>>;
   setDraftCriterion: (id: CriterionId, enabled: boolean) => void;
   draftChannel: Accessor<AlertChannel>;
@@ -78,6 +83,7 @@ export interface SecurityStore {
   triggerScan: () => Promise<ActionResult>;
   updateMode: (mode: LockdownMode) => Promise<ActionResult>;
   saveSettings: (input?: SaveSettingsInput) => Promise<ActionResult>;
+  setScheduledScansPaused: (paused: boolean) => Promise<ActionResult>;
   saveAuditSystemPrompt: (systemPrompt: string | null) => Promise<ActionResult>;
   resetAuditSystemPrompt: () => Promise<ActionResult>;
   sendTestAlert: (channel?: AlertChannel) => Promise<ActionResult>;
@@ -161,6 +167,8 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
   const [dirtyKeys, setDirtyKeys] = createSignal<ReadonlySet<string>>(new Set<string>());
   const [draftMode, setDraftModeSignal] = createSignal<LockdownMode>("approve");
   const [draftScanIntervalMinutes, setDraftScanIntervalSignal] = createSignal<string>("60");
+  const [draftScanIntensity, setDraftScanIntensitySignal] =
+    createSignal<ScanIntensity>("standard");
   const [draftCriteria, setDraftCriteriaSignal] =
     createSignal<Record<CriterionId, boolean>>(defaultCriteria());
   const [draftChannel, setDraftChannelSignal] = createSignal<AlertChannel>("in-app");
@@ -219,6 +227,9 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     if (!dirty.has("scanIntervalMinutes")) {
       setDraftScanIntervalSignal(String(nextView.settings.scanIntervalMinutes));
     }
+    if (!dirty.has("scanIntensity")) {
+      setDraftScanIntensitySignal(nextView.settings.scanIntensity);
+    }
     setDraftCriteriaSignal((prev) => {
       const next: Record<CriterionId, boolean> = { ...prev };
       for (const id of CRITERION_IDS) {
@@ -240,6 +251,11 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     setDraftScanIntervalSignal(value);
   };
 
+  const setDraftScanIntensity = (intensity: ScanIntensity): void => {
+    markDirty("scanIntensity");
+    setDraftScanIntensitySignal(intensity);
+  };
+
   const setDraftCriterion = (id: CriterionId, enabled: boolean): void => {
     markDirty(`criteria.${id}`);
     setDraftCriteriaSignal((prev) => ({ ...prev, [id]: enabled }));
@@ -252,6 +268,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
 
   const resetSettingsDraft = (): void => {
     clearDirty("scanIntervalMinutes");
+    clearDirty("scanIntensity");
     clearDirtyPrefix("criteria.");
     const current = view();
     if (current) {
@@ -439,7 +456,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       return statusInFlight;
     }
 
-    if (activePath() === "/security") {
+    if (needsStatusViewPath(activePath())) {
       visitStatusRequested = true;
     }
 
@@ -619,14 +636,14 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       lastRevalidatedAt = null;
       setSession(null);
       setDot({ active: false, count: 0 });
-      if (activePath() === "/security") {
+      if (needsStatusViewPath(activePath())) {
         setLoading(true);
       }
     }
     void (async () => {
       const next = await refreshSession();
       if (disposed) return;
-      if (next?.authenticated && activePath() === "/security") {
+      if (next?.authenticated && needsStatusViewPath(activePath())) {
         startClockTimer();
         if (sseConnectGen === sseGenBefore) {
           setSseReconnectNonce((n) => n + 1);
@@ -660,10 +677,11 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     const prevPath = previousPath;
     const pathChanged = prevPath !== null && path !== prevPath;
     const enteringProtected = isProtectedSecurityPath(path) && !isProtectedSecurityPath(prevPath ?? "");
-    const leavingSecurity = prevPath === "/security" && path !== "/security";
+    const leavingStatusView =
+      needsStatusViewPath(prevPath ?? "") && !needsStatusViewPath(path);
     previousPath = path;
 
-    if (leavingSecurity) {
+    if (leavingStatusView) {
       visitStatusRequested = false;
     }
 
@@ -706,11 +724,13 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     }
   });
 
-  // Manage /sse/security EventSource only while authenticated on /security.
+  const isStatusViewPath = createMemo(() => needsStatusViewPath(activePath()));
+
+  // Manage /sse/security EventSource while authenticated on /security or /settings.
   createEffect(() => {
     sseReconnectNonce();
     const shouldConnect =
-      activePath() === "/security" &&
+      isStatusViewPath() &&
       authenticated() &&
       !untrack(() => isSessionExpired(session()));
     if (!shouldConnect) return;
@@ -818,7 +838,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
                 lastRevalidatedAt = null;
                 setSession(probed);
                 setDot(probed.dot);
-                if (activePath() === "/security") {
+                if (isProtectedSecurityPath(activePath())) {
                   navigate("/security/login", { replace: true });
                 }
                 return;
@@ -1068,6 +1088,14 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       fields.scanIntervalMinutes = submittedInterval;
     }
 
+    const submittedIntensity: ScanIntensity =
+      input?.scanIntensity ?? draftScanIntensity();
+    fields.scanIntensity = submittedIntensity;
+
+    if (input?.scheduledScansPaused !== undefined) {
+      fields.scheduledScansPaused = input.scheduledScansPaused ? "true" : "false";
+    }
+
     const criteriaSource = input?.criteria ?? draftCriteria();
     const submittedCriteria: Partial<Record<CriterionId, boolean>> = {};
     for (const id of CRITERION_IDS) {
@@ -1087,6 +1115,9 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         ) {
           clearDirty("scanIntervalMinutes");
         }
+        if (draftScanIntensity() === submittedIntensity) {
+          clearDirty("scanIntensity");
+        }
         const liveCriteria = draftCriteria();
         for (const id of CRITERION_IDS) {
           if (
@@ -1099,6 +1130,16 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       },
     });
   };
+
+  const setScheduledScansPaused = (paused: boolean): Promise<ActionResult> =>
+    runMutation(
+      "schedule-pause",
+      "/security/settings",
+      { scheduledScansPaused: paused ? "true" : "false" },
+      {
+        successTitle: paused ? "Scheduled scans paused" : "Scheduled scans resumed",
+      },
+    );
 
   const runPromptMutation = async (
     actionKey: string,
@@ -1384,6 +1425,8 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     setDraftMode,
     draftScanIntervalMinutes,
     setDraftScanIntervalMinutes,
+    draftScanIntensity,
+    setDraftScanIntensity,
     draftCriteria,
     setDraftCriterion,
     draftChannel,
@@ -1395,6 +1438,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     triggerScan,
     updateMode,
     saveSettings,
+    setScheduledScansPaused,
     saveAuditSystemPrompt,
     resetAuditSystemPrompt,
     sendTestAlert,

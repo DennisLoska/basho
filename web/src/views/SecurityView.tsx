@@ -22,7 +22,6 @@ import { SecurityAuditTab } from "../components/security/SecurityAuditTab";
 import { SecurityContainmentTab } from "../components/security/SecurityContainmentTab";
 import { SecurityControlsBar } from "../components/security/SecurityControlsBar";
 import { SecurityExposureTab } from "../components/security/SecurityExposureTab";
-import { SecuritySettingsPanel } from "../components/security/SecuritySettingsPanel";
 import {
   derivePostureSummary,
   deriveUpdatesSummary,
@@ -35,6 +34,7 @@ import type { SecurityStore } from "../stores/security";
 export interface SecurityViewProps {
   security: SecurityStore;
   onOpenAuditorChat?: () => void;
+  onOpenSecuritySettings?: () => void;
 }
 
 type SecurityTabId = "containment" | "exposure" | "audit" | "activity";
@@ -187,10 +187,14 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => navigate("/settings")}
+              onClick={() =>
+                props.onOpenSecuritySettings
+                  ? props.onOpenSecuritySettings()
+                  : navigate("/settings")
+              }
             >
               <IconSliders size={14} />
-              <span>AI Settings</span>
+              <span>Security Settings</span>
             </Button>
           </div>
         }
@@ -323,8 +327,6 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
                 <SecurityActivityTab security={props.security} view={activeView()} />
               </TabsContent>
             </Tabs>
-
-            <SecuritySettingsPanel security={props.security} view={activeView()} />
           </>
         )}
       </Show>

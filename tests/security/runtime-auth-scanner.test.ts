@@ -2741,3 +2741,124 @@ test("F24: reconcileSchedule, approve, and unlock emit containment updates whene
     if (store.calls.close === 0) store.close();
   }
 });
+
+test("scheduledScansPaused pauses and resumes periodic scheduler, survives restart, and passes scanIntensity to analyst", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "basho-sched-pause-"));
+  const dbPath = join(dir, "security.db");
+  const clock = fakeClock();
+  const scheduler1 = fakeScheduler();
+  const receivedIntensities: Array<string | undefined> = [];
+  let scanCount = 0;
+
+  const buildRuntime = (sched: ReturnType<typeof fakeScheduler>) => {
+    const store = new SecurityStore(dbPath);
+    const { settings } = loadSecurityConfig({
+      env: { BASHO_SECURITY_DB: dbPath },
+      fileConfig: { scanIntervalMinutes: 30 },
+    });
+    const runtime = createSecurityRuntime({
+      store,
+      collector: {
+        async collect(scanId) {
+          scanCount += 1;
+          return postureResult(scanId, clock.now());
+        },
+      },
+      monitor: {
+        async pollJournal() {
+          return emptyMonitorResult();
+        },
+        async pollSockets() {
+          return emptyMonitorResult();
+        },
+      },
+      analyst: {
+        async investigate(_scanId, _broker, _signal, opts) {
+          receivedIntensities.push(opts?.intensity);
+          return unconfiguredInvestigation();
+        },
+      },
+      lockdown: {
+        async consider() {
+          return { proposals: [], actions: [], alerts: [] };
+        },
+        async approve() {
+          return false;
+        },
+        reject() {
+          return false;
+        },
+        async unlock() {
+          return false;
+        },
+        async reconcile() {},
+      },
+      dispatcher: {
+        publish() {
+          return true;
+        },
+        sendTestAlert() {
+          return "test";
+        },
+        async drain() {},
+        health() {
+          return {};
+        },
+      },
+      clock,
+      scheduler: sched,
+      settings,
+    });
+    return { runtime, store };
+  };
+
+  try {
+    const first = buildRuntime(scheduler1);
+    first.runtime.start();
+    expect(first.runtime.view().settings.scheduledScansPaused).toBe(false);
+    expect(first.runtime.view().settings.scanIntensity).toBe("standard");
+    expect(first.runtime.view().nextScanAt).toBe(clock.now() + 30 * MINUTE_MS);
+    expect(scheduler1.ticks.filter((t) => t.ms === 30 * MINUTE_MS && !t.cleared)).toHaveLength(1);
+
+    // Pause scheduled scans and set intensity to deep.
+    first.runtime.updateSettings({ scheduledScansPaused: true, scanIntensity: "deep" });
+    expect(first.runtime.view().settings.scheduledScansPaused).toBe(true);
+    expect(first.runtime.view().settings.scanIntensity).toBe("deep");
+    expect(first.runtime.view().nextScanAt).toBeNull();
+    expect(scheduler1.ticks.filter((t) => t.ms === 30 * MINUTE_MS && !t.cleared)).toHaveLength(0);
+
+    // Manual scans still work while scheduled scans are paused and pass the configured intensity.
+    await first.runtime.requestScan("manual");
+    expect(scanCount).toBe(1);
+    expect(receivedIntensities).toEqual(["deep"]);
+    expect(first.runtime.view().nextScanAt).toBeNull();
+
+    await first.runtime.stop();
+
+    // Restart with persisted SQLite overrides: scheduled scans remain paused and intensity remains deep.
+    const scheduler2 = fakeScheduler();
+    const second = buildRuntime(scheduler2);
+    second.runtime.start();
+    expect(second.runtime.view().settings.scheduledScansPaused).toBe(true);
+    expect(second.runtime.view().settings.scanIntensity).toBe("deep");
+    expect(second.runtime.view().nextScanAt).toBeNull();
+    expect(scheduler2.ticks.filter((t) => t.ms === 30 * MINUTE_MS && !t.cleared)).toHaveLength(0);
+
+    // Resume scheduled scans and switch intensity to quick.
+    second.runtime.updateSettings({ scheduledScansPaused: false, scanIntensity: "quick" });
+    expect(second.runtime.view().settings.scheduledScansPaused).toBe(false);
+    expect(second.runtime.view().settings.scanIntensity).toBe("quick");
+    expect(second.runtime.view().nextScanAt).toBe(clock.now() + 30 * MINUTE_MS);
+    const activeTick = scheduler2.ticks.find((t) => t.ms === 30 * MINUTE_MS && !t.cleared);
+    expect(activeTick).toBeDefined();
+
+    activeTick!.run();
+    await flushMicrotasks();
+    expect(scanCount).toBe(2);
+    expect(receivedIntensities).toEqual(["deep", "quick"]);
+
+    await second.runtime.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

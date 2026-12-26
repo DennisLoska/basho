@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, Show, type Accessor, type JSX } from "solid-js";
 import {
   Alert,
   AlertDescription,
@@ -12,6 +12,7 @@ import {
   CardHeader,
   CardTitle,
   Field,
+  IconClock,
   IconRefresh,
   IconShield,
   IconSliders,
@@ -25,19 +26,30 @@ import {
   toast,
 } from "@pelen/kit/ui";
 import { AiSettingsSection } from "../components/AiSettingsSection";
+import { SecurityScheduleSettingsTab } from "../components/security/SecurityScheduleSettingsTab";
 import type { SecurityStore } from "../stores/security";
 
 const MAX_PROMPT_CHARS = 8_000;
 
+export type SettingsTabId = "ai" | "security" | "prompt";
+
 export interface SettingsViewProps {
   security: SecurityStore;
   authorizedFetch: typeof fetch;
+  activeTab?: Accessor<SettingsTabId>;
+  onTabChange?: (tab: SettingsTabId) => void;
 }
 
 export function SettingsView(props: SettingsViewProps): JSX.Element {
-  const [activeTab, setActiveTab] = createSignal<"ai" | "prompt">("ai");
+  const [localTab, setLocalTab] = createSignal<SettingsTabId>("ai");
   const [draftPrompt, setDraftPrompt] = createSignal("");
   const [promptDirty, setPromptDirty] = createSignal(false);
+
+  const activeTab = () => (props.activeTab ? props.activeTab() : localTab());
+  const setActiveTab = (tab: SettingsTabId): void => {
+    setLocalTab(tab);
+    props.onTabChange?.(tab);
+  };
 
   const view = () => props.security.view();
   const canMutate = () => props.security.canMutate();
@@ -47,6 +59,7 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
   const savedCustomPrompt = createMemo(() => view()?.settings.aiSystemPrompt ?? null);
   const effectiveSavedPrompt = createMemo(() => savedCustomPrompt() ?? defaultPrompt());
   const isCustomized = createMemo(() => savedCustomPrompt() !== null);
+  const isSchedulePaused = createMemo(() => view()?.settings.scheduledScansPaused === true);
 
   createEffect(() => {
     const saved = effectiveSavedPrompt();
@@ -108,7 +121,7 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
     <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6">
       <PageHeader
         title="Settings"
-        description="Configure the default AI model, fallback ladder, and security audit system prompt."
+        description="Configure AI models, security scan scheduling, containment policy, alert channels, and the audit system prompt."
       />
 
       <Show when={props.security.session()?.authenticated && !canMutate()}>
@@ -123,13 +136,22 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
 
       <Tabs
         value={activeTab()}
-        onChange={(value) => setActiveTab(value as "ai" | "prompt")}
+        onChange={(value) => setActiveTab(value as SettingsTabId)}
         class="gap-5"
       >
-        <TabsList class="grid w-full grid-cols-2 sm:inline-flex sm:w-fit">
+        <TabsList class="grid w-full grid-cols-1 gap-1 sm:inline-flex sm:w-fit">
           <TabsTrigger value="ai" class="justify-center gap-2 px-3">
             <IconSliders size={14} />
             <span>AI Model &amp; Providers</span>
+          </TabsTrigger>
+          <TabsTrigger value="security" class="justify-center gap-2 px-3">
+            <IconClock size={14} />
+            <span>Security &amp; Schedule</span>
+            <Show when={isSchedulePaused()}>
+              <Badge variant="warning" class="px-1.5 py-0 text-[10px]">
+                Paused
+              </Badge>
+            </Show>
           </TabsTrigger>
           <TabsTrigger value="prompt" class="justify-center gap-2 px-3">
             <IconShield size={14} />
@@ -161,6 +183,10 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
               });
             }}
           />
+        </TabsContent>
+
+        <TabsContent value="security">
+          <SecurityScheduleSettingsTab security={props.security} />
         </TabsContent>
 
         <TabsContent value="prompt">

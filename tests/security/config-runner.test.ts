@@ -574,9 +574,66 @@ test("explicit null in fileConfig fields is rejected instead of applying default
   });
   expect(withUndefined.settings.mode).toBe("approve");
   expect(withUndefined.settings.scanIntervalMinutes).toBe(60);
+  expect(withUndefined.settings.scheduledScansPaused).toBe(false);
+  expect(withUndefined.settings.scanIntensity).toBe("standard");
   expect(withUndefined.settings.expectedPorts).toEqual([22, 6969]);
   expect(withUndefined.settings.ai.confidenceThreshold).toBe(0.85);
   expect(withUndefined.settings.lockdown.leaseSeconds).toBe(600);
+});
+
+test("loads and validates scheduledScansPaused and scanIntensity from fileConfig and overrides", () => {
+  const defaults = loadSecurityConfig({ env: {}, fileConfig: {} });
+  expect(defaults.settings.scheduledScansPaused).toBe(false);
+  expect(defaults.settings.scanIntensity).toBe("standard");
+
+  const fromFile = loadSecurityConfig({
+    env: {},
+    fileConfig: {
+      scheduledScansPaused: true,
+      scanIntensity: "deep",
+    },
+  });
+  expect(fromFile.settings.scheduledScansPaused).toBe(true);
+  expect(fromFile.settings.scanIntensity).toBe("deep");
+
+  const overridden = loadSecurityConfig({
+    env: {},
+    fileConfig: {
+      scheduledScansPaused: true,
+      scanIntensity: "deep",
+    },
+    overrides: {
+      scheduledScansPaused: false,
+      scanIntensity: "quick",
+    },
+  });
+  expect(overridden.settings.scheduledScansPaused).toBe(false);
+  expect(overridden.settings.scanIntensity).toBe("quick");
+
+  expect(() =>
+    loadSecurityConfig({ env: {}, fileConfig: { scheduledScansPaused: "yes" } }),
+  ).toThrow();
+  expect(() =>
+    loadSecurityConfig({ env: {}, fileConfig: { scheduledScansPaused: null } }),
+  ).toThrow();
+  expect(() =>
+    loadSecurityConfig({
+      env: {},
+      overrides: { scheduledScansPaused: "false" as unknown as boolean },
+    }),
+  ).toThrow();
+  expect(() =>
+    loadSecurityConfig({ env: {}, fileConfig: { scanIntensity: "extreme" } }),
+  ).toThrow();
+  expect(() =>
+    loadSecurityConfig({ env: {}, fileConfig: { scanIntensity: null } }),
+  ).toThrow();
+  expect(() =>
+    loadSecurityConfig({
+      env: {},
+      overrides: { scanIntensity: "ultra" as unknown as "quick" },
+    }),
+  ).toThrow();
 });
 
 test("publicOrigin rejects raw paths that normalize to root", () => {

@@ -7,10 +7,12 @@ import {
   criterionIds,
   lockdownModes,
   MAX_AI_SYSTEM_PROMPT_CHARS,
+  scanIntensities,
   type AlertChannel,
   type CriterionId,
   type LockdownMode,
   type RuntimeOverrides,
+  type ScanIntensity,
 } from "../security/types";
 import {
   createSpaHtmlLoader,
@@ -28,6 +30,7 @@ const LOGIN_TRACKER_MAX_PEERS = 512;
 const MODE_SET = new Set<string>(lockdownModes);
 const CRITERION_SET = new Set<string>(criterionIds);
 const CHANNEL_SET = new Set<string>(alertChannels);
+const SCAN_INTENSITY_SET = new Set<string>(scanIntensities);
 const CSRF_FIELD_NAMES = new Set(["csrf", "_csrf", "csrfToken"]);
 const EMPTY_FIELD_SET: ReadonlySet<string> = new Set();
 const MODE_FIELD_SET: ReadonlySet<string> = new Set(["mode"]);
@@ -1039,6 +1042,32 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
           );
         }
         overrides.scanIntervalMinutes = minutes;
+        hasAnyField = true;
+        continue;
+      }
+
+      if (key === "scheduledScansPaused") {
+        const parsedBool = parseBooleanChoice(value);
+        if (parsedBool === null) {
+          return respondError(c, 400, "Invalid scheduledScansPaused value.", {
+            authenticated: true,
+          });
+        }
+        overrides.scheduledScansPaused = parsedBool;
+        hasAnyField = true;
+        continue;
+      }
+
+      if (key === "scanIntensity") {
+        if (!SCAN_INTENSITY_SET.has(value)) {
+          return respondError(
+            c,
+            400,
+            "Scan intensity must be one of quick, standard, or deep.",
+            { authenticated: true },
+          );
+        }
+        overrides.scanIntensity = value as ScanIntensity;
         hasAnyField = true;
         continue;
       }

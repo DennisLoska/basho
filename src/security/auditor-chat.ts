@@ -108,6 +108,8 @@ function createAuditorTools(runtime: SecurityRuntime) {
         serverNow: new Date(view.serverNow).toISOString(),
         mode: view.settings.mode,
         scanIntervalMinutes: view.settings.scanIntervalMinutes,
+        scheduledScansPaused: view.settings.scheduledScansPaused,
+        scanIntensity: view.settings.scanIntensity,
         scanRunning: view.scanRunning,
         aiStatus: view.aiStatus,
         helperReady: view.helperReady,

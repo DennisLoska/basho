@@ -18,6 +18,7 @@ import type {
   EvidenceTool,
   Facts,
   InvestigationTrail,
+  ScanIntensity,
   SecurityEvent,
   SecurityFinding,
   SecurityScan,
@@ -40,6 +41,42 @@ const MAX_INPUT_TOKENS = 12_000;
 const STRUCTURED_PROMPT_RESERVE_TOKENS = 40;
 const MAX_TOOL_RESULT_BYTES = 4 * 1024;
 const MAX_INITIAL_EVIDENCE_BYTES = 20 * 1024;
+
+export interface ScanIntensityProfile {
+  readonly id: ScanIntensity;
+  readonly maxToolRounds: number;
+  readonly maxToolCalls: number;
+  readonly maxInputTokens: number;
+  readonly maxInitialEvidenceBytes: number;
+}
+
+export const SCAN_INTENSITY_PROFILES: Readonly<Record<ScanIntensity, ScanIntensityProfile>> = {
+  quick: {
+    id: "quick",
+    maxToolRounds: 1,
+    maxToolCalls: 2,
+    maxInputTokens: 8_000,
+    maxInitialEvidenceBytes: 12 * 1024,
+  },
+  standard: {
+    id: "standard",
+    maxToolRounds: MAX_TOOL_ROUNDS,
+    maxToolCalls: MAX_TOOL_CALLS,
+    maxInputTokens: MAX_INPUT_TOKENS,
+    maxInitialEvidenceBytes: MAX_INITIAL_EVIDENCE_BYTES,
+  },
+  deep: {
+    id: "deep",
+    maxToolRounds: 5,
+    maxToolCalls: 12,
+    maxInputTokens: 20_000,
+    maxInitialEvidenceBytes: 32 * 1024,
+  },
+};
+
+export function getScanIntensityProfile(intensity: ScanIntensity): ScanIntensityProfile {
+  return SCAN_INTENSITY_PROFILES[intensity] ?? SCAN_INTENSITY_PROFILES.standard;
+}
 
 const INITIAL_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 30 * 60 * 1000;
@@ -197,6 +234,11 @@ export interface AiAnalystOptions {
   clock?: Clock;
   deadlineMs?: number;
   getSystemPrompt?: () => string | undefined;
+  getScanIntensity?: () => ScanIntensity | undefined;
+}
+
+export interface InvestigateOptions {
+  intensity?: ScanIntensity;
 }
 
 interface ToolDispatchResult {
@@ -569,7 +611,10 @@ export class EvidenceBroker {
     return this.issuedEvidenceIds.has(id);
   }
 
-  buildInitialEvidencePayload(scanId: string): string {
+  buildInitialEvidencePayload(
+    scanId: string,
+    maxBytes: number = MAX_INITIAL_EVIDENCE_BYTES,
+  ): string {
     const items: ReturnType<typeof sanitizeEvidenceForPrompt>[] = [];
     let bytes = Buffer.byteLength(
       JSON.stringify({ scanId, untrustedTelemetry: true, evidence: [] }),
@@ -580,7 +625,7 @@ export class EvidenceBroker {
     for (const ev of this.evidenceById.values()) {
       const projected = sanitizeEvidenceForPrompt(ev);
       const itemBytes = Buffer.byteLength(JSON.stringify(projected), "utf8") + 1;
-      if (bytes + itemBytes > MAX_INITIAL_EVIDENCE_BYTES) {
+      if (bytes + itemBytes > maxBytes) {
         truncated = true;
         break;
       }
@@ -1024,8 +1069,9 @@ function estimateInputTokens(
 
 function trimMessagesForBudget(
   messages: ChatCompletionMessageParam[],
+  maxInputTokens: number = MAX_INPUT_TOKENS,
 ): ChatCompletionMessageParam[] {
-  const finalInputBudget = MAX_INPUT_TOKENS - STRUCTURED_PROMPT_RESERVE_TOKENS;
+  const finalInputBudget = maxInputTokens - STRUCTURED_PROMPT_RESERVE_TOKENS;
   if (estimateInputTokens(messages, []) <= finalInputBudget) {
     return messages;
   }
@@ -1222,9 +1268,11 @@ function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> 
 
 export class AiAnalyst {
   readonly deadlineMs: number;
+  private readonly customDeadlineMs?: number;
   private readonly client?: AiProviderClient;
   private readonly clock: Clock;
   private readonly getSystemPrompt?: () => string | undefined;
+  private readonly getScanIntensity?: () => ScanIntensity | undefined;
   private backoffUntil = 0;
   private backoffReason?: ProviderFailureReason;
   private consecutiveFailures = 0;
@@ -1233,12 +1281,17 @@ export class AiAnalyst {
     this.client = options.client;
     this.clock = options.clock ?? { now: () => Date.now() };
     this.getSystemPrompt = options.getSystemPrompt;
-    this.deadlineMs =
+    this.getScanIntensity = options.getScanIntensity;
+    if (
       typeof options.deadlineMs === "number" &&
       Number.isFinite(options.deadlineMs) &&
       options.deadlineMs > 0
-        ? options.deadlineMs
-        : INVESTIGATION_DEADLINE_MS;
+    ) {
+      this.customDeadlineMs = options.deadlineMs;
+      this.deadlineMs = options.deadlineMs;
+    } else {
+      this.deadlineMs = INVESTIGATION_DEADLINE_MS;
+    }
   }
 
   private recordProviderFailure(error: AiProviderError): void {
@@ -1275,6 +1328,7 @@ export class AiAnalyst {
     scanId: string,
     broker: EvidenceBroker,
     signal?: AbortSignal,
+    options?: InvestigateOptions,
   ): Promise<InvestigationResult> {
     if (!this.client) {
       return {
@@ -1284,6 +1338,12 @@ export class AiAnalyst {
         trail: { steps: [] },
       };
     }
+
+    const intensity: ScanIntensity =
+      options?.intensity ?? this.getScanIntensity?.() ?? "standard";
+    const profile = getScanIntensityProfile(intensity);
+    const effectiveDeadlineMs =
+      this.customDeadlineMs ?? (profile.maxToolRounds + 1) * PROVIDER_TIMEOUT_MS + 10_000;
 
     if (broker.scanId !== undefined && broker.scanId !== scanId) {
       return {
@@ -1336,7 +1396,7 @@ export class AiAnalyst {
 
     const scheduleDeadline = (delayMs: number) => {
       deadlineTimer = setTimeout(() => {
-        const remaining = this.deadlineMs - (Date.now() - wallStarted);
+        const remaining = effectiveDeadlineMs - (Date.now() - wallStarted);
         if (remaining > 0) {
           scheduleDeadline(remaining);
           return;
@@ -1346,7 +1406,7 @@ export class AiAnalyst {
       }, delayMs);
     };
     if (!externalAborted) {
-      scheduleDeadline(this.deadlineMs);
+      scheduleDeadline(effectiveDeadlineMs);
     }
 
     const trail: InvestigationTrail = { steps: [] };
@@ -1362,13 +1422,26 @@ export class AiAnalyst {
     };
     const tools = broker.getToolDefinitions();
     const customPrompt = this.getSystemPrompt?.()?.trim();
-    const effectiveSystemPrompt =
+    const baseSystemPrompt =
       customPrompt && customPrompt.length > 0
         ? customPrompt
         : DEFAULT_AUDIT_SYSTEM_PROMPT;
+    const intensityGuidance =
+      profile.id === "quick"
+        ? "Quick scan intensity: prioritize high-severity posture failures and active anomalies within a compact tool budget."
+        : profile.id === "deep"
+          ? "Deep scan intensity: thoroughly cross-check warnings, listeners, recent events, processes, and systemd units within the extended tool budget."
+          : undefined;
+    const effectiveSystemPrompt = intensityGuidance
+      ? `${baseSystemPrompt} ${intensityGuidance}`
+      : baseSystemPrompt;
+    const initialEvidence =
+      profile.maxInitialEvidenceBytes === MAX_INITIAL_EVIDENCE_BYTES
+        ? broker.buildInitialEvidencePayload(scanId)
+        : broker.buildInitialEvidencePayload(scanId, profile.maxInitialEvidenceBytes);
     const messages: ChatCompletionMessageParam[] = [
       { role: "system", content: effectiveSystemPrompt },
-      { role: "user", content: broker.buildInitialEvidencePayload(scanId) },
+      { role: "user", content: initialEvidence },
     ];
 
     const usedCallIds = new Set<string>();
@@ -1392,9 +1465,9 @@ export class AiAnalyst {
       let toolCallsUsed = 0;
 
       while (
-        toolRoundsUsed < MAX_TOOL_ROUNDS &&
-        toolCallsUsed < MAX_TOOL_CALLS &&
-        estimateInputTokens(messages, tools) <= MAX_INPUT_TOKENS
+        toolRoundsUsed < profile.maxToolRounds &&
+        toolCallsUsed < profile.maxToolCalls &&
+        estimateInputTokens(messages, tools) <= profile.maxInputTokens
       ) {
         if (deadlineExpired || controller.signal.aborted) {
           throw new AiProviderError("timeout", "AI provider request timed out");
@@ -1417,7 +1490,7 @@ export class AiAnalyst {
         }
 
         toolRoundsUsed += 1;
-        const remainingCallBudget = MAX_TOOL_CALLS - toolCallsUsed;
+        const remainingCallBudget = profile.maxToolCalls - toolCallsUsed;
         const batch = calls.slice(0, Math.max(0, remainingCallBudget));
 
         const reconstructedCalls: ChatCompletionMessageToolCall[] = [];
@@ -1488,7 +1561,7 @@ export class AiAnalyst {
       const finalResponse = await raceWithAbort(
         this.client.complete({
           scanId,
-          messages: trimMessagesForBudget(messages),
+          messages: trimMessagesForBudget(messages, profile.maxInputTokens),
           tools: [],
           signal: controller.signal,
         }),
