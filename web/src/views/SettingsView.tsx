@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, Show, type Accessor, type JSX } from "solid-js";
 import {
+  AiSettingsPanel,
   Alert,
   AlertDescription,
   AlertTitle,
@@ -12,6 +13,7 @@ import {
   CardHeader,
   CardTitle,
   Field,
+  HStack,
   IconClock,
   IconRefresh,
   IconShield,
@@ -24,8 +26,8 @@ import {
   TabsTrigger,
   Textarea,
   toast,
+  VStack,
 } from "@pelen/kit/ui";
-import { AiSettingsSection } from "../components/AiSettingsSection";
 import { SecurityScheduleSettingsTab } from "../components/security/SecurityScheduleSettingsTab";
 import type { SecurityStore } from "../stores/security";
 
@@ -118,7 +120,7 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
   };
 
   return (
-    <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6">
+    <VStack gap="xl" class="mx-auto w-full max-w-5xl px-4 py-6 sm:px-6">
       <PageHeader
         title="Settings"
         description="Configure AI models, security scan scheduling, containment policy, alert channels, and the audit system prompt."
@@ -165,7 +167,7 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
         </TabsList>
 
         <TabsContent value="ai">
-          <AiSettingsSection
+          <AiSettingsPanel
             apiBase="/api"
             fetch={props.authorizedFetch}
             onSaveOverride={(override) => {
@@ -196,13 +198,13 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
               <Show
                 when={props.security.loading()}
                 fallback={
-                  <Alert variant="destructive" class="flex flex-wrap items-center justify-between gap-3">
-                    <div class="flex flex-col gap-1">
+                  <Alert variant="destructive" class="flex-row flex-wrap items-center justify-between gap-3">
+                    <VStack gap="xs">
                       <AlertTitle>Unable to load security audit prompt</AlertTitle>
                       <AlertDescription>
                         {props.security.error() ?? "Security status is currently unavailable."}
                       </AlertDescription>
-                    </div>
+                    </VStack>
                     <Button
                       variant="outline"
                       size="sm"
@@ -229,17 +231,17 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
             <Card>
               <form onSubmit={handleSavePrompt}>
                 <CardHeader>
-                  <div class="flex flex-wrap items-center justify-between gap-2">
+                  <HStack justify="between" gap="sm" wrap>
                     <CardTitle>Security Audit System Prompt</CardTitle>
-                    <div class="flex items-center gap-2">
+                    <HStack gap="sm">
                       <Badge variant={isCustomized() ? "default" : "secondary"}>
                         {isCustomized() ? "Customized" : "Default"}
                       </Badge>
                       <Show when={hasUnsavedPromptChanges()}>
                         <Badge variant="warning">Unsaved changes</Badge>
                       </Show>
-                    </div>
-                  </div>
+                    </HStack>
+                  </HStack>
                   <CardDescription>
                     Instructions sent to the read-only AI security analyst during scheduled, manual, and event-triggered scans.
                   </CardDescription>
@@ -284,7 +286,7 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
                   >
                     Reset to Default
                   </Button>
-                  <div class="flex items-center gap-2">
+                  <HStack gap="sm">
                     <Button
                       type="button"
                       variant="ghost"
@@ -300,13 +302,13 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
                     >
                       Save Prompt
                     </Button>
-                  </div>
+                  </HStack>
                 </CardFooter>
               </form>
             </Card>
           </Show>
         </TabsContent>
       </Tabs>
-    </div>
+    </VStack>
   );
 }

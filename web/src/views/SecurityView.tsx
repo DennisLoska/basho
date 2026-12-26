@@ -5,6 +5,8 @@ import {
   AlertTitle,
   Badge,
   Button,
+  Grid,
+  HStack,
   IconMessage,
   IconRefresh,
   IconSliders,
@@ -15,6 +17,7 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
+  VStack,
 } from "@pelen/kit/ui";
 import { SecurityActivityTab } from "../components/security/SecurityActivityTab";
 import { SecurityAlertsBanner } from "../components/security/SecurityAlertsBanner";
@@ -144,7 +147,7 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
   };
 
   return (
-    <div class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6">
+    <VStack gap="xl" class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6">
       <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {liveAnnouncement()}
       </div>
@@ -173,7 +176,7 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
           </span>
         }
         actions={
-          <div class="flex flex-wrap items-center gap-2">
+          <HStack gap="sm" wrap>
             <Show when={props.onOpenAuditorChat}>
               <Button
                 variant="outline"
@@ -196,30 +199,30 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
               <IconSliders size={14} />
               <span>Security Settings</span>
             </Button>
-          </div>
+          </HStack>
         }
       />
 
       <Show when={props.security.loading() && !view()}>
-        <div class="flex flex-col gap-6" aria-busy="true">
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <VStack gap="xl" aria-busy="true">
+          <Grid columns={{ base: 1, sm: 2, xl: 4 }} gap="lg">
             <Skeleton class="h-28 w-full rounded-xl" />
             <Skeleton class="h-28 w-full rounded-xl" />
             <Skeleton class="h-28 w-full rounded-xl" />
             <Skeleton class="h-28 w-full rounded-xl" />
-          </div>
+          </Grid>
           <Skeleton class="h-40 w-full rounded-xl" />
           <Skeleton class="h-64 w-full rounded-xl" />
-        </div>
+        </VStack>
       </Show>
 
       <Show when={!props.security.loading() && !view() && props.security.error()}>
         {(msg) => (
-          <Alert variant="destructive" class="flex flex-wrap items-center justify-between gap-3">
-            <div class="flex flex-col gap-1">
+          <Alert variant="destructive" class="flex-row flex-wrap items-center justify-between gap-3">
+            <VStack gap="xs">
               <AlertTitle>Unable to load security status</AlertTitle>
               <AlertDescription>{msg()}</AlertDescription>
-            </div>
+            </VStack>
             <Button
               variant="outline"
               size="sm"
@@ -241,7 +244,7 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
               onJumpToProposal={handleJumpToProposal}
             />
 
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <Grid columns={{ base: 1, sm: 2, xl: 4 }} gap="lg">
               <MetricCard
                 label="Posture"
                 value={posture().label}
@@ -268,7 +271,7 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
                 subtitle={`${signalEventsCount()} signal events · ${pendingProposalsCount()} pending proposals`}
                 trend={activeView().hourly.map((h) => h.signal)}
               />
-            </div>
+            </Grid>
 
             <SecurityControlsBar security={props.security} view={activeView()} />
 
@@ -330,6 +333,6 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
           </>
         )}
       </Show>
-    </div>
+    </VStack>
   );
 }
