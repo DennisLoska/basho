@@ -10,13 +10,11 @@ import {
   type LockdownMode,
   type RuntimeOverrides,
 } from "../security/types";
-import { SecurityNavDot } from "../templates/app";
 import {
-  SecurityLogin,
-  SecurityPanel,
-  type SecurityFlash,
-} from "../templates/security";
-import { deriveSecurityDot, renderPage } from "./pages";
+  createSpaHtmlLoader,
+  deriveSecurityDot,
+  renderSpaResponse,
+} from "./pages";
 
 const MAX_FORM_BYTES = 16 * 1024;
 const MAX_FORM_FIELDS = 64;
@@ -34,10 +32,16 @@ export interface SecurityRouterOptions {
   auth: SecurityAuth;
   peer: (request: Request) => string | null | undefined;
   publicOrigin?: string;
+  demo?: boolean;
+  clientDistDir?: string;
 }
 
 type ParsedFormResult =
   | { ok: true; fields: Map<string, string> }
+  | { ok: false; status: 400 | 413 | 415; message: string };
+
+type ParsedLoginResult =
+  | { ok: true; token: string }
   | { ok: false; status: 400 | 413 | 415; message: string };
 
 function normalizeOrigin(raw: string | undefined): string | null {
@@ -90,6 +94,17 @@ function isFormUrlEncoded(contentType: string | null): boolean {
   if (!contentType) return false;
   const mime = contentType.split(";")[0]?.trim().toLowerCase();
   return mime === "application/x-www-form-urlencoded";
+}
+
+function isJsonContentType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const mime = contentType.split(";")[0]?.trim().toLowerCase();
+  return mime === "application/json";
+}
+
+function wantsJson(c: Context, forceJson = false): boolean {
+  if (forceJson) return true;
+  return c.req.header("accept")?.toLowerCase().includes("application/json") ?? false;
 }
 
 async function readBoundedText(
@@ -174,6 +189,45 @@ async function parseUrlEncodedForm(request: Request): Promise<ParsedFormResult> 
   return { ok: true, fields };
 }
 
+async function parseLoginToken(request: Request): Promise<ParsedLoginResult> {
+  const contentType = request.headers.get("content-type");
+  if (isJsonContentType(contentType)) {
+    const read = await readBoundedText(request, MAX_FORM_BYTES);
+    if (!read.ok) {
+      return read;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(read.text);
+    } catch {
+      return { ok: false, status: 400, message: "Invalid JSON body." };
+    }
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed) ||
+      typeof (parsed as Record<string, unknown>).token !== "string"
+    ) {
+      return { ok: false, status: 400, message: "Expected JSON object with string token." };
+    }
+    return { ok: true, token: (parsed as { token: string }).token };
+  }
+
+  if (isFormUrlEncoded(contentType)) {
+    const parsed = await parseUrlEncodedForm(request);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return { ok: true, token: parsed.fields.get("token") ?? "" };
+  }
+
+  return {
+    ok: false,
+    status: 415,
+    message: "Expected application/json or application/x-www-form-urlencoded body.",
+  };
+}
+
 function extractSubmittedCsrf(
   fields: Map<string, string>,
   request: Request,
@@ -199,9 +253,31 @@ function parseBooleanChoice(raw: string): boolean | null {
   return null;
 }
 
+function issueCsrfForSessionCookie(
+  auth: SecurityAuth,
+  request: Request,
+  setCookieHeader: string,
+  peerIp: string | null | undefined,
+): { csrfToken: string | null; expiresAt: number | null } {
+  const cookiePair = setCookieHeader.split(";")[0]?.trim() ?? "";
+  if (!cookiePair) {
+    return { csrfToken: null, expiresAt: null };
+  }
+  const syntheticRequest = new Request(request.url, {
+    headers: { cookie: cookiePair },
+  });
+  const csrf = auth.csrfToken(syntheticRequest, peerIp);
+  const expiresAt = auth.sessionExpiresAt(syntheticRequest, peerIp);
+  return {
+    csrfToken: csrf?.token ?? null,
+    expiresAt,
+  };
+}
+
 export function createSecurityRouter(options: SecurityRouterOptions): Hono {
   const { runtime, auth, peer, publicOrigin } = options;
   const app = new Hono();
+  const loadSpaHtml = createSpaHtmlLoader(options.clientDistDir);
   const loginFailures = new Map<string, { count: number; resetAt: number }>();
 
   const nowMs = (): number => (typeof auth.now === "function" ? auth.now() : Date.now());
@@ -248,31 +324,25 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     loginFailures.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
   };
 
-  const renderFragment = (
-    c: Context,
-    status: 200 | 400 | 404 | 409,
-    flash?: SecurityFlash,
-  ) => {
-    c.header("Cache-Control", "no-store");
-    const peerIp = peer(c.req.raw);
-    const csrf = auth.csrfToken(c.req.raw, peerIp);
-    if (csrf?.cookie) {
-      c.header("Set-Cookie", csrf.cookie, { append: true });
-    }
-    const view = runtime.view();
-    return c.html(
-      <>
-        <SecurityPanel view={view} csrfToken={csrf?.token} flash={flash} serverNow={view.serverNow} />
-        <SecurityNavDot state={deriveSecurityDot(view)} oob />
-      </>,
-      status,
-    );
-  };
-
   const respondSuccess = (c: Context, message: string) => {
     c.header("Cache-Control", "no-store");
-    if (c.req.header("HX-Request")) {
-      return renderFragment(c, 200, { kind: "success", message });
+    if (wantsJson(c)) {
+      const peerIp = peer(c.req.raw);
+      const csrf = auth.csrfToken(c.req.raw, peerIp);
+      if (csrf?.cookie) {
+        c.header("Set-Cookie", csrf.cookie, { append: true });
+      }
+      const view = runtime.view();
+      return c.json(
+        {
+          ok: true,
+          message,
+          view,
+          csrfToken: csrf?.token ?? null,
+          dot: deriveSecurityDot(view),
+        },
+        200,
+      );
     }
     return c.redirect("/security", 303);
   };
@@ -284,12 +354,29 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     opts: { authenticated?: boolean } = {},
   ) => {
     c.header("Cache-Control", "no-store");
-    if (
-      opts.authenticated === true &&
-      c.req.header("HX-Request") &&
-      (status === 400 || status === 404 || status === 409)
-    ) {
-      return renderFragment(c, status, { kind: "error", message });
+    if (wantsJson(c)) {
+      if (
+        opts.authenticated === true &&
+        (status === 400 || status === 404 || status === 409)
+      ) {
+        const peerIp = peer(c.req.raw);
+        const csrf = auth.csrfToken(c.req.raw, peerIp);
+        if (csrf?.cookie) {
+          c.header("Set-Cookie", csrf.cookie, { append: true });
+        }
+        const view = runtime.view();
+        return c.json(
+          {
+            ok: false,
+            error: message,
+            view,
+            csrfToken: csrf?.token ?? null,
+            dot: deriveSecurityDot(view),
+          },
+          status,
+        );
+      }
+      return c.json({ ok: false, error: message }, status);
     }
     return c.text(message, status);
   };
@@ -332,6 +419,145 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     return { ok: true, fields: parsed.fields };
   };
 
+  const handleLogin = async (c: Context, forceJson: boolean) => {
+    c.header("Cache-Control", "no-store");
+    const json = wantsJson(c, forceJson);
+
+    if (!auth.tokenConfigured) {
+      if (json) {
+        const peerIp = peer(c.req.raw);
+        const csrf = auth.csrfToken(c.req.raw, peerIp);
+        if (csrf?.cookie) {
+          c.header("Set-Cookie", csrf.cookie, { append: true });
+        }
+        const view = runtime.view();
+        return c.json(
+          {
+            ok: true,
+            authenticated: true,
+            csrfToken: csrf?.token ?? null,
+            expiresAt: null,
+            view,
+            dot: deriveSecurityDot(view),
+          },
+          200,
+        );
+      }
+      return c.redirect("/security", 303);
+    }
+
+    if (!isSameBrowserOrigin(c.req.raw, publicOrigin)) {
+      return json
+        ? c.json({ ok: false, error: "Forbidden origin." }, 403)
+        : c.text("Forbidden origin.", 403);
+    }
+
+    const peerIp = peer(c.req.raw);
+    const key = normalizePeerKey(peerIp);
+    const now = nowMs();
+    const activeFailure = getActiveLoginFailure(key, now);
+    if (activeFailure && activeFailure.count >= LOGIN_MAX_FAILURES) {
+      const retryAfterSec = Math.max(1, Math.ceil((activeFailure.resetAt - now) / 1_000));
+      c.header("Retry-After", String(retryAfterSec));
+      const msg = "Too many failed login attempts. Try again later.";
+      return json ? c.json({ ok: false, error: msg }, 429) : c.text(msg, 429);
+    }
+
+    // Reserve an attempt slot synchronously before yielding to async body parsing
+    // so concurrent login bursts cannot bypass LOGIN_MAX_FAILURES.
+    recordLoginFailure(key, now);
+
+    const parsed = await parseLoginToken(c.req.raw);
+    if (!parsed.ok) {
+      return json
+        ? c.json({ ok: false, error: parsed.message }, parsed.status)
+        : c.text(parsed.message, parsed.status);
+    }
+
+    const result = auth.login(c.req.raw, parsed.token);
+    if (!result.ok || !result.cookie) {
+      const msg = "Invalid access token.";
+      return json ? c.json({ ok: false, error: msg }, 401) : c.text(msg, 401);
+    }
+
+    loginFailures.delete(key);
+    c.header("Set-Cookie", result.cookie);
+
+    if (json) {
+      const { csrfToken, expiresAt } = issueCsrfForSessionCookie(
+        auth,
+        c.req.raw,
+        result.cookie,
+        peerIp,
+      );
+      const view = runtime.view();
+      return c.json(
+        {
+          ok: true,
+          authenticated: true,
+          csrfToken,
+          expiresAt,
+          view,
+          dot: deriveSecurityDot(view),
+        },
+        200,
+      );
+    }
+
+    return c.redirect("/security", 303);
+  };
+
+  // -------------------------------------------------------------------------
+  // Session & status API routes
+  // -------------------------------------------------------------------------
+
+  app.get("/api/security/session", (c) => {
+    c.header("Cache-Control", "no-store");
+    const peerIp = peer(c.req.raw);
+    const authenticated = auth.authorizeRead(c.req.raw, peerIp);
+    if (!authenticated) {
+      return c.json(
+        {
+          authenticated: false,
+          tokenConfigured: auth.tokenConfigured,
+          canMutate: false,
+          csrfToken: null,
+          expiresAt: null,
+          demo: Boolean(options.demo),
+          dot: { active: false, count: 0 },
+        },
+        200,
+      );
+    }
+
+    const csrf = auth.csrfToken(c.req.raw, peerIp);
+    if (csrf?.cookie) {
+      c.header("Set-Cookie", csrf.cookie, { append: true });
+    }
+    const view = runtime.view();
+    return c.json(
+      {
+        authenticated: true,
+        tokenConfigured: auth.tokenConfigured,
+        canMutate: csrf !== null,
+        csrfToken: csrf?.token ?? null,
+        expiresAt: auth.sessionExpiresAt(c.req.raw, peerIp),
+        demo: Boolean(options.demo),
+        dot: deriveSecurityDot(view),
+      },
+      200,
+    );
+  });
+
+  app.get("/api/security/status", (c) => {
+    c.header("Cache-Control", "no-store");
+    const peerIp = peer(c.req.raw);
+    if (!auth.authorizeRead(c.req.raw, peerIp)) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    return c.json(runtime.view(), 200);
+  });
+
   // -------------------------------------------------------------------------
   // Login routes
   // -------------------------------------------------------------------------
@@ -344,67 +570,20 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     if (auth.authorizeRead(c.req.raw, peer(c.req.raw))) {
       return c.redirect("/security", 303);
     }
-    return renderPage(c, () => <SecurityLogin />, "Security Login", {
-      securityDot: { active: false },
-    });
+    return renderSpaResponse(c, loadSpaHtml);
   });
 
-  app.post("/security/login", async (c) => {
-    c.header("Cache-Control", "no-store");
-    if (!auth.tokenConfigured) {
-      return c.redirect("/security", 303);
-    }
-
-    if (!isSameBrowserOrigin(c.req.raw, publicOrigin)) {
-      return c.text("Forbidden origin.", 403);
-    }
-
-    const key = normalizePeerKey(peer(c.req.raw));
-    const now = nowMs();
-    const activeFailure = getActiveLoginFailure(key, now);
-    if (activeFailure && activeFailure.count >= LOGIN_MAX_FAILURES) {
-      const retryAfterSec = Math.max(1, Math.ceil((activeFailure.resetAt - now) / 1_000));
-      c.header("Retry-After", String(retryAfterSec));
-      return c.text("Too many failed login attempts. Try again later.", 429);
-    }
-
-    // Reserve an attempt slot synchronously before yielding to async body parsing
-    // so concurrent login bursts cannot bypass LOGIN_MAX_FAILURES.
-    recordLoginFailure(key, now);
-
-    const parsed = await parseUrlEncodedForm(c.req.raw);
-    if (!parsed.ok) {
-      return c.text(parsed.message, parsed.status);
-    }
-
-    const token = parsed.fields.get("token") ?? "";
-    const result = auth.login(c.req.raw, token);
-    if (!result.ok || !result.cookie) {
-      return renderPage(
-        c,
-        () => <SecurityLogin error="Invalid access token." />,
-        "Security Login",
-        { securityDot: { active: false }, status: 401 },
-      );
-    }
-
-    loginFailures.delete(key);
-    c.header("Set-Cookie", result.cookie);
-    return c.redirect("/security", 303);
-  });
+  app.post("/api/security/login", (c) => handleLogin(c, true));
+  app.post("/security/login", (c) => handleLogin(c, false));
 
   // -------------------------------------------------------------------------
-  // Read routes
+  // Security SPA document route
   // -------------------------------------------------------------------------
 
   app.get("/security", (c) => {
     c.header("Cache-Control", "no-store");
     const peerIp = peer(c.req.raw);
     if (!auth.authorizeRead(c.req.raw, peerIp)) {
-      if (c.req.header("HX-Request") === "true") {
-        c.header("HX-Redirect", "/security/login");
-        return c.text("", 200);
-      }
       return c.redirect("/security/login", 303);
     }
 
@@ -412,31 +591,7 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     if (csrf?.cookie) {
       c.header("Set-Cookie", csrf.cookie, { append: true });
     }
-    const view = runtime.view();
-    return renderPage(
-      c,
-      () => <SecurityPanel view={view} csrfToken={csrf?.token} serverNow={view.serverNow} />,
-      "Security",
-      { securityDot: deriveSecurityDot(view) },
-    );
-  });
-
-  app.get("/security/fragment", (c) => {
-    c.header("Cache-Control", "no-store");
-    const peerIp = peer(c.req.raw);
-    if (!auth.authorizeRead(c.req.raw, peerIp)) {
-      return c.text("Unauthorized", 401);
-    }
-    return renderFragment(c, 200);
-  });
-
-  app.get("/api/security/status", (c) => {
-    c.header("Cache-Control", "no-store");
-    const peerIp = peer(c.req.raw);
-    if (!auth.authorizeRead(c.req.raw, peerIp)) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
-    return c.json(runtime.view(), 200);
+    return renderSpaResponse(c, loadSpaHtml);
   });
 
   // -------------------------------------------------------------------------

@@ -1,12 +1,14 @@
 import { Hono } from "hono";
 import { serveStatic } from "hono/bun";
-import type { SystemStats } from "./monitors/system";
-import { createPagesRouter, deriveSecurityDot } from "./routes/pages";
+import type { SystemProbe } from "@pelen/kit/system/server";
+import { createBashoSystemProbe } from "./monitors/system";
+import { createPagesRouter } from "./routes/pages";
 import { createSecurityRouter } from "./routes/security";
 import { createSseRouter } from "./routes/sse";
+import { createSystemRouter } from "./routes/system";
 import { createSecurityAuth, type SecurityAuth } from "./security/auth";
 import { loadSecurityConfig } from "./security/config";
-import { createDemoSecurityRuntime } from "./security/demo";
+import { createDemoSecurityRuntime, createDemoSystemProbe } from "./security/demo";
 import {
   createLiveSecurityRuntime,
   type SecurityRuntime,
@@ -20,8 +22,9 @@ export interface CreateAppOptions {
   demo?: boolean;
   shutdownSignal?: AbortSignal;
   publicOrigin?: string;
-  getServices?: () => Promise<ServiceEntry[]> | ServiceEntry[];
-  getSystemStats?: () => Promise<SystemStats> | SystemStats;
+  clientDistDir?: string;
+  getServices?: (opts?: { forceRefresh?: boolean }) => Promise<ServiceEntry[]> | ServiceEntry[];
+  systemProbe?: SystemProbe;
 }
 
 export interface BashoApp {
@@ -47,7 +50,10 @@ export function createServeOptions(params: {
     fetch(request: Request, server: ServeTimeoutTarget): Response | Promise<Response> {
       try {
         const url = new URL(request.url);
-        if (url.pathname.startsWith("/sse/") && typeof server.timeout === "function") {
+        if (
+          (url.pathname.startsWith("/sse/") || url.pathname === "/api/system/stream") &&
+          typeof server.timeout === "function"
+        ) {
           server.timeout(request, 0);
         }
       } catch {
@@ -60,19 +66,29 @@ export function createServeOptions(params: {
 
 export function createApp(options: CreateAppOptions): BashoApp {
   const resolvePeer = options.peer ?? (() => undefined);
+  const clientDistDir = options.clientDistDir ?? "./dist/client";
+  const systemProbe =
+    options.systemProbe ??
+    (options.demo ? createDemoSystemProbe() : createBashoSystemProbe());
   const app = new Hono();
 
-  app.use("/static/*", serveStatic({ root: "./" }));
+  app.use("/assets/*", serveStatic({ root: clientDistDir }));
+  app.use("/favicon.svg", serveStatic({ root: clientDistDir }));
+
+  app.route(
+    "/api",
+    createSystemRouter({
+      probe: systemProbe,
+      shutdownSignal: options.shutdownSignal,
+    }),
+  );
 
   app.route(
     "/",
     createPagesRouter({
       demo: options.demo,
+      clientDistDir: options.clientDistDir,
       getServices: options.getServices,
-      getSecurityDot: (c) =>
-        options.auth.authorizeRead(c.req.raw, resolvePeer(c.req.raw))
-          ? deriveSecurityDot(options.runtime.view())
-          : { active: false },
     }),
   );
 
@@ -83,6 +99,8 @@ export function createApp(options: CreateAppOptions): BashoApp {
       auth: options.auth,
       peer: resolvePeer,
       publicOrigin: options.publicOrigin,
+      demo: options.demo,
+      clientDistDir: options.clientDistDir,
     }),
   );
 
@@ -92,8 +110,6 @@ export function createApp(options: CreateAppOptions): BashoApp {
       runtime: options.runtime,
       auth: options.auth,
       peer: resolvePeer,
-      demo: options.demo,
-      getSystemStats: options.getSystemStats,
       shutdownSignal: options.shutdownSignal,
     }),
   );
