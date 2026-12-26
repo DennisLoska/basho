@@ -745,6 +745,68 @@ describe("web/src/lib/telemetry", () => {
       { reconnecting: false, error: null },
     ]);
   });
+
+  test("snapshot-only fallback emits zero spurious reconnecting warnings on successful polls and only reports actual poll errors", async () => {
+    const states: ReconnectingTelemetryState[] = [];
+    let pollCount = 0;
+
+    const client = createReconnectingTelemetryClient({
+      baseClient: {
+        async snapshot() {
+          pollCount += 1;
+          return makeSnapshot(pollCount * 100);
+        },
+      },
+      initialDelayMs: 250,
+      sleep: async () => {},
+      onStateChange: (state) => {
+        states.push({ ...state });
+      },
+    });
+
+    const ac = new AbortController();
+    const received: number[] = [];
+    for await (const snap of client.stream!(ac.signal)) {
+      received.push(snap.timestamp);
+      if (received.length === 3) ac.abort();
+    }
+
+    expect(received).toEqual([100, 200, 300]);
+    expect(states).toEqual([]);
+
+    // When a snapshot poll actually fails, emit reconnecting: true and clear once a later poll succeeds.
+    const errorStates: ReconnectingTelemetryState[] = [];
+    let flakyCalls = 0;
+    const flakyClient = createReconnectingTelemetryClient({
+      baseClient: {
+        async snapshot() {
+          flakyCalls += 1;
+          if (flakyCalls === 2) {
+            throw new Error("snapshot poll failed");
+          }
+          return makeSnapshot(flakyCalls * 10);
+        },
+      },
+      initialDelayMs: 250,
+      sleep: async () => {},
+      onStateChange: (state) => {
+        errorStates.push({ ...state });
+      },
+    });
+
+    const flakyAc = new AbortController();
+    const flakyReceived: number[] = [];
+    for await (const snap of flakyClient.stream!(flakyAc.signal)) {
+      flakyReceived.push(snap.timestamp);
+      if (flakyReceived.length === 3) flakyAc.abort();
+    }
+
+    expect(flakyReceived).toEqual([10, 30, 40]);
+    expect(errorStates).toEqual([
+      { reconnecting: true, error: "snapshot poll failed" },
+      { reconnecting: false, error: null },
+    ]);
+  });
 });
 
 describe("web/src/lib/security-api", () => {

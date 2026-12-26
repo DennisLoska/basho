@@ -154,7 +154,7 @@ export function SecurityControlsBar(props: SecurityControlsBarProps): JSX.Elemen
                 <Button
                   class="w-full lg:w-auto"
                   disabled={!canMutate()}
-                  loading={view().scanRunning || props.security.busyAction() === "scan"}
+                  loading={view().scanRunning || props.security.isActionBusy("scan")}
                   onClick={() => void props.security.triggerScan()}
                 >
                   <IconRefresh size={15} />
@@ -174,7 +174,7 @@ export function SecurityControlsBar(props: SecurityControlsBarProps): JSX.Elemen
                 <Button
                   variant={props.security.draftMode() === "auto-lockdown" ? "destructive" : "secondary"}
                   disabled={!canMutate() || !modeChanged()}
-                  loading={props.security.busyAction() === "mode"}
+                  loading={props.security.isActionBusy("mode")}
                   onClick={handleSetModeClick}
                   class="shrink-0"
                 >
@@ -194,7 +194,7 @@ export function SecurityControlsBar(props: SecurityControlsBarProps): JSX.Elemen
                 <Button
                   variant="outline"
                   disabled={!canMutate()}
-                  loading={props.security.busyAction() === "test-alert"}
+                  loading={props.security.isActionBusy("test-alert")}
                   onClick={() => void props.security.sendTestAlert()}
                   class="shrink-0"
                 >
@@ -253,7 +253,7 @@ export function SecurityControlsBar(props: SecurityControlsBarProps): JSX.Elemen
                 </Button>
                 <Button
                   variant="destructive"
-                  loading={props.security.busyAction() === "mode"}
+                  loading={props.security.isActionBusy("mode")}
                   onClick={() => void confirmAutoLockdown()}
                 >
                   Enable Auto-Lockdown

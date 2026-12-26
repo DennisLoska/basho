@@ -102,7 +102,9 @@ export function createReconnectingTelemetryClient(
             emitState(false, null);
             return;
           }
-          emitState(true, disconnectError ?? "Telemetry stream disconnected. Reconnecting...");
+          if (disconnectError !== null) {
+            emitState(true, disconnectError);
+          }
           const waitMs = yieldedAny ? initialDelayMs : delayMs;
           await sleep(waitMs, signal);
           if (signal?.aborted) {

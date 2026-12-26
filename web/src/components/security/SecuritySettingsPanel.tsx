@@ -27,7 +27,7 @@ export function SecuritySettingsPanel(props: SecuritySettingsPanelProps): JSX.El
 
   const activeView = createMemo(() => props.view ?? props.security.view());
   const canMutate = () => props.security.canMutate();
-  const isSaving = () => props.security.busyAction() === "settings";
+  const isSaving = () => props.security.isActionBusy("settings");
 
   const enabledCount = createMemo(() => {
     const criteria = props.security.draftCriteria();

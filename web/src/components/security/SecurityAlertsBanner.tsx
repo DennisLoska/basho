@@ -99,7 +99,7 @@ export function SecurityAlertsBanner(props: SecurityAlertsBannerProps): JSX.Elem
             {(alert) => {
               const linkedProposal = () =>
                 alert.proposalId ? pendingProposalsById().get(alert.proposalId) : undefined;
-              const isDismissing = () => props.security.busyAction() === `dismiss:${alert.id}`;
+              const isDismissing = () => props.security.isActionBusy(`dismiss:${alert.id}`);
 
               return (
                 <Alert variant="destructive" class="shadow-md">
@@ -187,7 +187,7 @@ export function SecurityAlertsBanner(props: SecurityAlertsBannerProps): JSX.Elem
             {(alert) => {
               const linkedProposal = () =>
                 alert.proposalId ? pendingProposalsById().get(alert.proposalId) : undefined;
-              const isDismissing = () => props.security.busyAction() === `dismiss:${alert.id}`;
+              const isDismissing = () => props.security.isActionBusy(`dismiss:${alert.id}`);
               return (
                 <Alert variant={alert.severity === "warning" ? "warning" : "info"}>
                   <Show when={alert.severity === "warning"} fallback={<IconInfo size={16} />}>

@@ -215,9 +215,9 @@ export function SecurityContainmentTab(props: SecurityContainmentTabProps): JSX.
                   <For each={pendingProposals()}>
                     {(proposal) => {
                       const approveBusy = () =>
-                        props.security.busyAction() === `approve:${proposal.id}`;
+                        props.security.isActionBusy(`approve:${proposal.id}`);
                       const rejectBusy = () =>
-                        props.security.busyAction() === `reject:${proposal.id}`;
+                        props.security.isActionBusy(`reject:${proposal.id}`);
                       const anyBusy = () => approveBusy() || rejectBusy();
 
                       return (
@@ -336,7 +336,7 @@ export function SecurityContainmentTab(props: SecurityContainmentTabProps): JSX.
                   <For each={activeActions()}>
                     {(action) => {
                       const unlockBusy = () =>
-                        props.security.busyAction() === `unlock:${action.id}`;
+                        props.security.isActionBusy(`unlock:${action.id}`);
 
                       return (
                         <Card class="border-destructive/50">
@@ -520,7 +520,7 @@ export function SecurityContainmentTab(props: SecurityContainmentTabProps): JSX.
                       </Button>
                       <Button
                         variant="destructive"
-                        loading={props.security.busyAction() === `approve:${proposal().id}`}
+                        loading={props.security.isActionBusy(`approve:${proposal().id}`)}
                         onClick={() => void handleConfirmApprove()}
                       >
                         <IconCheck size={14} />
