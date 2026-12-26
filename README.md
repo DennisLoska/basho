@@ -288,8 +288,8 @@ src/
   monitors/
     system.ts             - CPU, RAM, GPU, physical disk byte throughput, and block I/O stats collection
   routes/
-    pages.ts              - SPA fallback routes (/, /services, /security, /security/login) & /api/services
-    security.ts           - Security JSON/API routes, session login, CSRF-protected controls & proposals
+    pages.ts              - SPA shell helpers, /, /services, and /api/services
+    security.ts           - /security, /security/login, security JSON/API routes, session login, CSRF-protected controls & proposals
     system.ts             - /api/system JSON snapshot and /api/system/stream SSE telemetry endpoint
     sse.ts                - /sse/security SSE endpoint for live security status updates
   security/
@@ -329,7 +329,7 @@ web/
       SecurityContainmentTab.tsx - Pending proposals, approve confirmation Dialog, active leases & audit log
       SecurityControlsBar.tsx    - Scan Now, Lockdown Mode selector, Test Alert & channel health badges
       SecurityExposureTab.tsx    - Listening sockets & UFW/Tailscale reachability DataTable
-      SecuritySettingsPanel.tsx  - Collapsible policy, scan cadence, AI & notification configuration
+      SecuritySettingsPanel.tsx  - Collapsible scan cadence (scanIntervalMinutes) & 8-criterion posture toggle controls
     lib/
       format.ts           - Duration, UTC, severity, URL safety & LAN hostname rewrite helpers
       router.ts           - History API client router & AppLink component
