@@ -946,4 +946,114 @@ describe("readNativeGpus", () => {
     expect(withRealUtil).toHaveLength(1);
     expect(withRealUtil[0]?.utilizationPercent).toBe(37);
   });
+
+  test("preserves non-NVIDIA GPUs and merges nvidia-smi fallback telemetry with sequential indices", async () => {
+    let nvidiaSmiCalls = 0;
+    const gpus = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            model: "Intel Iris Xe Graphics",
+            vendor: "Intel Corporation",
+            vram: 2048,
+            memoryTotal: 2048,
+            memoryUsed: 512,
+            utilizationGpu: 12,
+            temperatureGpu: 44,
+          },
+          {
+            model: "NVIDIA GeForce RTX 4070",
+            vendor: "NVIDIA Corporation",
+            vram: 8192,
+            memoryTotal: 8192,
+            memoryUsed: 2048,
+            utilizationGpu: undefined,
+          },
+        ],
+      }),
+      runNvidiaSmi: () => {
+        nvidiaSmiCalls += 1;
+        return "NVIDIA GeForce RTX 4070, 64, 3072, 8192, 68, 140.0, 200.0, 52\n";
+      },
+    });
+
+    expect(nvidiaSmiCalls).toBe(1);
+    expect(gpus).toEqual([
+      {
+        index: 0,
+        name: "Intel Iris Xe Graphics",
+        vendor: "intel",
+        utilizationPercent: 12,
+        vramUsedBytes: 512 * 1024 * 1024,
+        vramTotalBytes: 2048 * 1024 * 1024,
+        temperatureC: 44,
+      },
+      {
+        index: 1,
+        name: "NVIDIA GeForce RTX 4070",
+        vendor: "nvidia",
+        utilizationPercent: 64,
+        vramUsedBytes: 3072 * 1024 * 1024,
+        vramTotalBytes: 8192 * 1024 * 1024,
+        temperatureC: 68,
+        powerWatts: 140,
+        powerLimitWatts: 200,
+        fanPercent: 52,
+      },
+    ]);
+  });
+
+  test("skips nvidia-smi when only non-NVIDIA controllers are present and falls back when graphics returns zero controllers", async () => {
+    let nvidiaSmiCalls = 0;
+    const nonNvidiaOnly = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            model: "Intel UHD Graphics 770",
+            vendor: "Intel Corporation",
+            vram: 1024,
+            memoryTotal: 1024,
+            memoryUsed: 256,
+            utilizationGpu: undefined,
+          },
+          {
+            model: "AMD Radeon RX 7900 XTX",
+            vendor: "AMD",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 4096,
+            utilizationGpu: 25,
+          },
+        ],
+      }),
+      runNvidiaSmi: () => {
+        nvidiaSmiCalls += 1;
+        return "NVIDIA GeForce RTX 4090, 99, 1024, 24576, 70, 300.0, 450.0, 60\n";
+      },
+    });
+
+    expect(nvidiaSmiCalls).toBe(0);
+    expect(nonNvidiaOnly).toHaveLength(2);
+    expect(nonNvidiaOnly[0]).toMatchObject({
+      index: 0,
+      vendor: "intel",
+      utilizationPercent: 0,
+    });
+    expect(nonNvidiaOnly[1]).toMatchObject({
+      index: 1,
+      vendor: "amd",
+      utilizationPercent: 25,
+    });
+
+    const fromEmptyGraphics = await readNativeGpus({
+      readGraphics: async () => ({ controllers: [] }),
+      runNvidiaSmi: () => "NVIDIA GeForce RTX 4090, 42, 4096, 24576, 61, 180.0, 450.0, 40\n",
+    });
+    expect(fromEmptyGraphics).toHaveLength(1);
+    expect(fromEmptyGraphics[0]).toMatchObject({
+      index: 0,
+      vendor: "nvidia",
+      utilizationPercent: 42,
+    });
+  });
 });

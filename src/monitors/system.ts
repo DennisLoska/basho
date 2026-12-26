@@ -703,17 +703,26 @@ export interface ReadNativeGpusDeps {
   runNvidiaSmi?: () => string | null;
 }
 
+function hasValidUtilization(ctrl: NativeGpuController): boolean {
+  return typeof ctrl.utilizationGpu === "number" && Number.isFinite(ctrl.utilizationGpu);
+}
+
+function controllerVendor(ctrl: NativeGpuController): GpuVendor {
+  return inferGpuVendor(`${ctrl.vendor ?? ""} ${ctrl.model ?? ""} ${ctrl.name ?? ""}`);
+}
+
+function isNvidiaController(ctrl: NativeGpuController): boolean {
+  return controllerVendor(ctrl) === "nvidia";
+}
+
 function mapGraphicsController(ctrl: NativeGpuController, index: number): GpuTelemetry {
   const totalMiB = ctrl.memoryTotal ?? ctrl.vram ?? 0;
   const usedMiB = ctrl.memoryUsed ?? 0;
-  const util =
-    typeof ctrl.utilizationGpu === "number" && Number.isFinite(ctrl.utilizationGpu)
-      ? ctrl.utilizationGpu
-      : 0;
+  const util = hasValidUtilization(ctrl) ? (ctrl.utilizationGpu as number) : 0;
   const entry: GpuTelemetry = {
     index,
     name: ctrl.model || ctrl.name || `GPU ${index}`,
-    vendor: inferGpuVendor(`${ctrl.vendor ?? ""} ${ctrl.model ?? ""}`),
+    vendor: controllerVendor(ctrl),
     utilizationPercent: Math.max(0, Math.min(100, round1(util))),
     vramUsedBytes: Math.round(usedMiB * 1024 * 1024),
     vramTotalBytes: Math.round(totalMiB * 1024 * 1024),
@@ -764,9 +773,10 @@ function probeNvidiaSmi(runNvidiaSmi?: () => string | null): GpuTelemetry[] {
       const util = num(1) ?? 0;
       const usedMiB = num(2) ?? 0;
       const totalMiB = num(3) ?? 0;
+      const gpuIndex = gpus.length;
       const gpu: GpuTelemetry = {
-        index: i,
-        name: parts[0] || `NVIDIA GPU ${i}`,
+        index: gpuIndex,
+        name: parts[0] || `NVIDIA GPU ${gpuIndex}`,
         vendor: "nvidia",
         utilizationPercent: Math.max(0, Math.min(100, round1(util))),
         vramUsedBytes: Math.round(usedMiB * 1024 * 1024),
@@ -789,29 +799,48 @@ function probeNvidiaSmi(runNvidiaSmi?: () => string | null): GpuTelemetry[] {
 }
 
 export async function readNativeGpus(deps: ReadNativeGpusDeps = {}): Promise<GpuTelemetry[]> {
+  let rawControllers: NativeGpuController[] = [];
   let controllers: NativeGpuController[] = [];
   try {
     const graphics = await (deps.readGraphics ? deps.readGraphics() : si.graphics());
-    controllers = graphics.controllers.filter(
+    rawControllers = graphics.controllers;
+    controllers = rawControllers.filter(
       (ctrl) =>
-        (ctrl.vram ?? 0) > 0 ||
-        (ctrl.memoryTotal ?? 0) > 0 ||
-        (typeof ctrl.utilizationGpu === "number" && Number.isFinite(ctrl.utilizationGpu)),
+        (ctrl.vram ?? 0) > 0 || (ctrl.memoryTotal ?? 0) > 0 || hasValidUtilization(ctrl),
     );
   } catch {
+    rawControllers = [];
     controllers = [];
   }
 
-  const hasMissingUtilization =
+  const needsNvidiaSmi =
     controllers.length === 0 ||
-    controllers.some(
-      (ctrl) => typeof ctrl.utilizationGpu !== "number" || !Number.isFinite(ctrl.utilizationGpu),
-    );
+    rawControllers.some((ctrl) => isNvidiaController(ctrl) && !hasValidUtilization(ctrl));
 
-  if (hasMissingUtilization) {
+  if (needsNvidiaSmi) {
     const nvidiaGpus = probeNvidiaSmi(deps.runNvidiaSmi);
     if (nvidiaGpus.length > 0) {
-      return nvidiaGpus;
+      if (controllers.length === 0) {
+        return nvidiaGpus.map((gpu, index) => ({ ...gpu, index }));
+      }
+      const merged: GpuTelemetry[] = [];
+      let nvidiaCursor = 0;
+      for (const ctrl of controllers) {
+        if (isNvidiaController(ctrl)) {
+          const replacement = nvidiaGpus[nvidiaCursor];
+          if (replacement) {
+            merged.push({ ...replacement, index: merged.length });
+            nvidiaCursor += 1;
+          }
+        } else {
+          merged.push(mapGraphicsController(ctrl, merged.length));
+        }
+      }
+      while (nvidiaCursor < nvidiaGpus.length) {
+        merged.push({ ...nvidiaGpus[nvidiaCursor]!, index: merged.length });
+        nvidiaCursor += 1;
+      }
+      return merged;
     }
   }
 
