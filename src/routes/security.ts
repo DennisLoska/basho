@@ -114,7 +114,10 @@ function wantsJson(c: Context, forceJson = false): boolean {
 async function readBoundedText(
   request: Request,
   maxBytes: number,
-): Promise<{ ok: true; text: string } | { ok: false; status: 400 | 413; message: string }> {
+): Promise<
+  | { ok: true; text: string; byteLength: number }
+  | { ok: false; status: 400 | 413; message: string }
+> {
   const clHeader = request.headers.get("content-length");
   if (clHeader !== null) {
     const parsedLen = Number(clHeader);
@@ -125,7 +128,7 @@ async function readBoundedText(
 
   const body = request.body;
   if (!body) {
-    return { ok: true, text: "" };
+    return { ok: true, text: "", byteLength: 0 };
   }
 
   const reader = body.getReader();
@@ -156,7 +159,7 @@ async function readBoundedText(
 
   try {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(merged);
-    return { ok: true, text };
+    return { ok: true, text, byteLength: total };
   } catch {
     return { ok: false, status: 400, message: "Invalid UTF-8 form body." };
   }
@@ -622,7 +625,7 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
           : c.text(read.message, read.status);
       }
 
-      if (read.text.trim().length > 0) {
+      if (read.byteLength > 0) {
         const parsed = parseLoginBody(
           c.req.raw.headers.get("content-type"),
           read.text,

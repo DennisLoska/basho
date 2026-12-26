@@ -1043,6 +1043,83 @@ test("tokenless login validates non-empty bodies (415 content-type, 400 duplicat
   });
 });
 
+test("tokenless login rejects whitespace-only and UTF-8 BOM-only bodies while allowing 0-byte empty body", async () => {
+  await withDemoApp(async ({ app }) => {
+    const bomOnly = new Uint8Array([0xef, 0xbb, 0xbf]);
+
+    for (const path of ["/api/security/login", "/security/login"]) {
+      const whitespacePlain = await app.request(`${LOCAL_ORIGIN}${path}`, {
+        method: "POST",
+        headers: {
+          origin: LOCAL_ORIGIN,
+          "content-type": "text/plain",
+        },
+        body: "   ",
+      });
+      expect(whitespacePlain.status).toBe(415);
+      expect(whitespacePlain.headers.get("cache-control")).toContain("no-store");
+
+      const bomPlain = await app.request(`${LOCAL_ORIGIN}${path}`, {
+        method: "POST",
+        headers: {
+          origin: LOCAL_ORIGIN,
+          "content-type": "text/plain",
+        },
+        body: bomOnly,
+      });
+      expect(bomPlain.status).toBe(415);
+      expect(bomPlain.headers.get("cache-control")).toContain("no-store");
+
+      const whitespaceJson = await app.request(`${LOCAL_ORIGIN}${path}`, {
+        method: "POST",
+        headers: {
+          origin: LOCAL_ORIGIN,
+          "content-type": "application/json",
+        },
+        body: "   ",
+      });
+      expect(whitespaceJson.status).toBe(400);
+      expect(whitespaceJson.headers.get("cache-control")).toContain("no-store");
+
+      const bomJson = await app.request(`${LOCAL_ORIGIN}${path}`, {
+        method: "POST",
+        headers: {
+          origin: LOCAL_ORIGIN,
+          "content-type": "application/json",
+        },
+        body: bomOnly,
+      });
+      expect(bomJson.status).toBe(400);
+      expect(bomJson.headers.get("cache-control")).toContain("no-store");
+    }
+
+    // 0-byte empty body still succeeds on both routes
+    const emptyApi = await app.request(`${LOCAL_ORIGIN}/api/security/login`, {
+      method: "POST",
+      headers: {
+        origin: LOCAL_ORIGIN,
+        "content-type": "text/plain",
+      },
+      body: new Uint8Array(0),
+    });
+    expect(emptyApi.status).toBe(200);
+    const emptyApiBody = (await emptyApi.json()) as SecurityLoginDto;
+    expect(emptyApiBody.ok).toBe(true);
+    expect(emptyApiBody.authenticated).toBe(true);
+
+    const emptyForm = await app.request(`${LOCAL_ORIGIN}/security/login`, {
+      method: "POST",
+      headers: {
+        origin: LOCAL_ORIGIN,
+        "content-type": "text/plain",
+      },
+      body: new Uint8Array(0),
+    });
+    expect(emptyForm.status).toBe(303);
+    expect(emptyForm.headers.get("location")).toBe("/security");
+  });
+});
+
 test("login rejects duplicate JSON keys, >64 JSON fields, and unexpected JSON/form fields without issuing a session cookie", async () => {
   let peerIdx = 1;
   await withDemoApp(
