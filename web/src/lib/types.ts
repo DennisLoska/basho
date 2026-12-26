@@ -14,6 +14,7 @@ import type {
   LockdownProposal,
   PostureCheck,
   PostureSnapshot,
+  ScanIntensity,
   SecurityAlert,
   SecurityEvent,
   SecurityFinding,
@@ -37,6 +38,7 @@ export type {
   LockdownProposal,
   PostureCheck,
   PostureSnapshot,
+  ScanIntensity,
   SecurityAlert,
   SecurityEvent,
   SecurityFinding,
@@ -85,6 +87,8 @@ export interface SecurityViewDto {
     mode: LockdownMode;
     criteria: Record<CriterionId, boolean>;
     scanIntervalMinutes: number;
+    scheduledScansPaused: boolean;
+    scanIntensity: ScanIntensity;
     aiSystemPrompt: string | null;
     defaultAiSystemPrompt: string;
   };

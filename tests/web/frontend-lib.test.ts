@@ -39,6 +39,8 @@ function makeBaseView(overrides: Partial<SecurityViewDto> = {}): SecurityViewDto
     settings: {
       mode: "approve",
       scanIntervalMinutes: 60,
+      scheduledScansPaused: false,
+      scanIntensity: "standard",
       criteria: {
         firewall_ufw: true,
         network_exposure: true,

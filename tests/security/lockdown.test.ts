@@ -95,6 +95,8 @@ function makeSettings(overrides: Partial<SecuritySettings> = {}): SecuritySettin
   return {
     mode: "approve",
     scanIntervalMinutes: 60,
+    scheduledScansPaused: false,
+    scanIntensity: "standard",
     criteria: Object.fromEntries(criterionIds.map((id) => [id, true])) as Record<
       CriterionId,
       boolean

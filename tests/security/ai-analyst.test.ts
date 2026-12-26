@@ -60,6 +60,8 @@ function makeSettings(ai: Partial<SecuritySettings["ai"]> = {}): SecuritySetting
   return {
     mode: "approve",
     scanIntervalMinutes: 60,
+    scheduledScansPaused: false,
+    scanIntensity: "standard",
     criteria: Object.fromEntries(criterionIds.map((id) => [id, true])) as Record<
       CriterionId,
       boolean
@@ -1888,5 +1890,65 @@ describe("AiAnalyst provider backoff and degradation", () => {
         expect(parsed.evidence[0]!.facts.kernelUpdateCount).toBe(1);
       }
     }
+  });
+
+  test("scanIntensity quick, standard, and deep enforce distinct tool-round and tool-call budgets", async () => {
+    const makeRepeatingClient = (requests: AiTurnRequest[]): AiProviderClient => {
+      let toolTurn = 0;
+      return {
+        async complete(request) {
+          requests.push(request);
+          if (request.tools.length === 0) {
+            return finalTurn();
+          }
+          toolTurn += 1;
+          if (toolTurn === 1) {
+            return {
+              calls: [
+                call("c1", "read_posture_detail", { criterionId: "ssh_hardening" }),
+                call("c2", "read_posture_detail", { criterionId: "firewall_ufw" }),
+                call("c3", "read_posture_detail", { criterionId: "ssh_hardening" }),
+              ],
+            };
+          }
+          return {
+            calls: [call(`c${toolTurn + 2}`, "read_posture_detail", { criterionId: "ssh_hardening" })],
+          };
+        },
+      };
+    };
+
+    const quickRequests: AiTurnRequest[] = [];
+    const quickAnalyst = new AiAnalyst({
+      client: makeRepeatingClient(quickRequests),
+      clock: clockAt(NOW),
+      getScanIntensity: () => "quick",
+    });
+    const quickRes = await quickAnalyst.investigate(
+      "scan-quick",
+      makeBroker({ evidence: postureEvidence() }),
+    );
+    expect(quickRes.status).toBe("ready");
+    // Quick profile caps at 1 tool round and 2 tool calls, then 1 final verdict call.
+    expect(quickRequests).toHaveLength(2);
+    expect(quickRes.trail.steps.filter((s) => s.tool === "read_posture_detail")).toHaveLength(2);
+    expect(String(quickRequests[0]!.messages[0]!.content)).toContain("Quick scan intensity");
+
+    const deepRequests: AiTurnRequest[] = [];
+    const deepAnalyst = new AiAnalyst({
+      client: makeRepeatingClient(deepRequests),
+      clock: clockAt(NOW),
+    });
+    const deepRes = await deepAnalyst.investigate(
+      "scan-deep",
+      makeBroker({ evidence: postureEvidence() }),
+      undefined,
+      { intensity: "deep" },
+    );
+    expect(deepRes.status).toBe("ready");
+    // Deep profile allows 5 tool rounds (all 5 scripted tool turns + 1 final verdict call).
+    expect(deepRequests).toHaveLength(6);
+    expect(deepRes.trail.steps.filter((s) => s.tool === "read_posture_detail")).toHaveLength(7);
+    expect(String(deepRequests[0]!.messages[0]!.content)).toContain("Deep scan intensity");
   });
 });

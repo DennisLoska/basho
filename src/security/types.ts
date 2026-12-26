@@ -16,6 +16,9 @@ export type Severity = "info" | "warning" | "critical" | "breach";
 export const lockdownModes = ["monitor", "approve", "auto-lockdown"] as const;
 export type LockdownMode = (typeof lockdownModes)[number];
 
+export const scanIntensities = ["quick", "standard", "deep"] as const;
+export type ScanIntensity = (typeof scanIntensities)[number];
+
 export const aiProviderKinds = ["kerf", "openai-compatible"] as const;
 export type AiProviderKind = (typeof aiProviderKinds)[number];
 
@@ -239,6 +242,8 @@ export const MAX_AI_SYSTEM_PROMPT_CHARS = 8_000;
 export interface RuntimeOverrides {
   mode?: LockdownMode;
   scanIntervalMinutes?: number;
+  scheduledScansPaused?: boolean;
+  scanIntensity?: ScanIntensity;
   criteria?: Partial<Record<CriterionId, boolean>>;
   aiSystemPrompt?: string | null;
 }
@@ -253,6 +258,8 @@ export interface ProcessSettings {
 export interface SecuritySettings {
   mode: LockdownMode;
   scanIntervalMinutes: number;
+  scheduledScansPaused: boolean;
+  scanIntensity: ScanIntensity;
   criteria: Record<CriterionId, boolean>;
   expectedPorts: number[];
   workloads: EnrolledWorkload[];

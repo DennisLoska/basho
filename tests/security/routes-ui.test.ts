@@ -1776,6 +1776,44 @@ test("settings updates interval and criteria with JSON negotiation and rejects i
     const unknownBody = (await unknown.json()) as SecurityMutationDto;
     expect(unknownBody.ok).toBe(false);
     expect(unknownBody.view).toBeDefined();
+
+    // Pause scheduled scans via POST /security/settings -> nextScanAt becomes null.
+    const pausedRes = await app.request(
+      `${LOCAL_ORIGIN}/security/settings`,
+      mutation({ scheduledScansPaused: "true", scanIntensity: "deep" }, { cookie, csrf, json: true }),
+    );
+    expect(pausedRes.status).toBe(200);
+    const pausedBody = (await pausedRes.json()) as SecurityMutationDto;
+    expect(pausedBody.ok).toBe(true);
+    expect(pausedBody.view?.settings.scheduledScansPaused).toBe(true);
+    expect(pausedBody.view?.settings.scanIntensity).toBe("deep");
+    expect(pausedBody.view?.nextScanAt).toBeNull();
+
+    // Resume scheduled scans and set intensity to quick -> nextScanAt is restored.
+    const resumedRes = await app.request(
+      `${LOCAL_ORIGIN}/security/settings`,
+      mutation({ scheduledScansPaused: "false", scanIntensity: "quick" }, { cookie, csrf, json: true }),
+    );
+    expect(resumedRes.status).toBe(200);
+    const resumedBody = (await resumedRes.json()) as SecurityMutationDto;
+    expect(resumedBody.ok).toBe(true);
+    expect(resumedBody.view?.settings.scheduledScansPaused).toBe(false);
+    expect(resumedBody.view?.settings.scanIntensity).toBe("quick");
+    expect(resumedBody.view?.nextScanAt).not.toBeNull();
+
+    // Reject invalid scheduledScansPaused and scanIntensity values.
+    const badPause = await app.request(
+      `${LOCAL_ORIGIN}/security/settings`,
+      mutation({ scheduledScansPaused: "maybe" }, { cookie, csrf, json: true }),
+    );
+    expect(badPause.status).toBe(400);
+
+    const badIntensity = await app.request(
+      `${LOCAL_ORIGIN}/security/settings`,
+      mutation({ scanIntensity: "maximum" }, { cookie, csrf, json: true }),
+    );
+    expect(badIntensity.status).toBe(400);
+    expect(runtime.view().settings.scanIntensity).toBe("quick");
   });
 });
 

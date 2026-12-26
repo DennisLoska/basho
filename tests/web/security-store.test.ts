@@ -7,6 +7,7 @@ import type {
   AlertChannel,
   CriterionId,
   LockdownMode,
+  ScanIntensity,
   SecurityDotState,
   SecuritySessionDto,
   SecurityViewDto,
@@ -50,16 +51,20 @@ interface SecurityStoreLike {
   setDraftMode: (mode: LockdownMode) => void;
   draftScanIntervalMinutes: Accessor<string>;
   setDraftScanIntervalMinutes: (value: string) => void;
+  draftScanIntensity: Accessor<ScanIntensity>;
+  setDraftScanIntensity: (intensity: ScanIntensity) => void;
   draftCriteria: Accessor<Record<CriterionId, boolean>>;
   setDraftCriterion: (id: CriterionId, enabled: boolean) => void;
   draftChannel: Accessor<AlertChannel>;
   setDraftChannel: (channel: AlertChannel) => void;
+  resetSettingsDraft: () => void;
   refreshSession: () => Promise<SecuritySessionDto | null>;
   refreshStatus: () => Promise<SecurityViewDto | null>;
   retry: () => Promise<SecurityViewDto | null>;
   triggerScan: () => Promise<ActionResultLike>;
   updateMode: (mode: LockdownMode) => Promise<ActionResultLike>;
   saveSettings: () => Promise<ActionResultLike>;
+  setScheduledScansPaused: (paused: boolean) => Promise<ActionResultLike>;
   saveAuditSystemPrompt: (systemPrompt: string | null) => Promise<ActionResultLike>;
   resetAuditSystemPrompt: () => Promise<ActionResultLike>;
   sendTestAlert: (channel?: AlertChannel) => Promise<ActionResultLike>;
@@ -114,6 +119,8 @@ function makeView(overrides: Partial<SecurityViewDto> = {}): SecurityViewDto {
     settings: {
       mode: "approve",
       scanIntervalMinutes: 60,
+      scheduledScansPaused: false,
+      scanIntensity: "standard",
       criteria: {
         firewall_ufw: true,
         network_exposure: true,
@@ -576,6 +583,8 @@ describe("web/src/stores/security hardening", () => {
           settings: {
             mode: "approve",
             scanIntervalMinutes: 15,
+            scheduledScansPaused: false,
+            scanIntensity: "standard",
             criteria: {
               firewall_ufw: true,
               network_exposure: true,
@@ -2140,5 +2149,109 @@ describe("web/src/stores/security hardening", () => {
     const providerListMatch = source.match(/<ProviderStatusList[\s\S]*?\/>/);
     expect(providerListMatch).not.toBeNull();
     expect(providerListMatch![0]).not.toContain("onRefresh=");
+  });
+
+  test("setScheduledScansPaused and saveSettings(scanIntensity) mutate /security/settings and preserve in-flight edits", async () => {
+    const saveDeferred = deferred<Response>();
+    const postedBodies: Array<{ url: string; body: string }> = [];
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      if (typeof init?.body === "string") {
+        postedBodies.push({ url, body: init.body });
+      }
+      if (url === "/api/security/session") {
+        return jsonResponse(makeSession());
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView({ nextScanAt: Date.now() + 3_600_000 }));
+      }
+      if (url === "/security/settings") {
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (body.includes("scheduledScansPaused=true")) {
+          return jsonResponse({
+            ok: true,
+            message: "Security settings saved.",
+            view: makeView({
+              nextScanAt: null,
+              settings: { ...makeView().settings, scheduledScansPaused: true },
+            }),
+          });
+        }
+        if (body.includes("scheduledScansPaused=false")) {
+          return jsonResponse({
+            ok: true,
+            message: "Security settings saved.",
+            view: makeView({
+              nextScanAt: Date.now() + 3_600_000,
+              settings: { ...makeView().settings, scheduledScansPaused: false },
+            }),
+          });
+        }
+        return saveDeferred.promise;
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store } = createTestStore("/settings");
+    await flushMicrotasks();
+
+    // Pause scheduled scans immediately
+    const pauseRes = await store.setScheduledScansPaused(true);
+    expect(pauseRes.ok).toBe(true);
+    expect(store.view()?.settings.scheduledScansPaused).toBe(true);
+    expect(store.view()?.nextScanAt).toBeNull();
+
+    // Resume scheduled scans
+    const resumeRes = await store.setScheduledScansPaused(false);
+    expect(resumeRes.ok).toBe(true);
+    expect(store.view()?.settings.scheduledScansPaused).toBe(false);
+    expect(store.view()?.nextScanAt).not.toBeNull();
+
+    // Update scanIntensity via draft + saveSettings and edit in-flight
+    store.setDraftScanIntensity("deep");
+    expect(store.isDirty("scanIntensity")).toBe(true);
+    const savePromise = store.saveSettings();
+    store.setDraftScanIntensity("quick");
+
+    saveDeferred.resolve(
+      jsonResponse({
+        ok: true,
+        message: "Security settings saved.",
+        view: makeView({
+          settings: { ...makeView().settings, scanIntensity: "deep" },
+        }),
+      }),
+    );
+    const saveRes = await savePromise;
+    expect(saveRes.ok).toBe(true);
+    expect(postedBodies.some((p) => p.body.includes("scanIntensity=deep"))).toBe(true);
+    // In-flight edit to "quick" stays preserved and dirty
+    expect(store.draftScanIntensity()).toBe("quick");
+    expect(store.isDirty("scanIntensity")).toBe(true);
+
+    // Reset clears scanIntensity dirty state back to saved "deep"
+    store.resetSettingsDraft();
+    expect(store.isDirty("scanIntensity")).toBe(false);
+    expect(store.draftScanIntensity()).toBe("deep");
+  });
+
+  test("security settings live under dedicated /settings tab and are removed from /security view", async () => {
+    const settingsSource = await Bun.file(
+      new URL("../../web/src/views/SettingsView.tsx", import.meta.url),
+    ).text();
+    const securitySource = await Bun.file(
+      new URL("../../web/src/views/SecurityView.tsx", import.meta.url),
+    ).text();
+    const controlsSource = await Bun.file(
+      new URL("../../web/src/components/security/SecurityControlsBar.tsx", import.meta.url),
+    ).text();
+
+    expect(settingsSource).toContain('value="security"');
+    expect(settingsSource).toContain("Security &amp; Schedule");
+    expect(securitySource).not.toContain("SecuritySettingsPanel");
+    expect(controlsSource).not.toContain("Set Mode");
+    expect(controlsSource).not.toContain("Test Alert");
+    expect(controlsSource).not.toContain("Lockdown Mode");
   });
 });

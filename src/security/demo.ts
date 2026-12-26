@@ -736,6 +736,8 @@ export function createDemoSecurityRuntime(): SecurityRuntime {
         mode: currentSettings.mode,
         criteria: { ...currentSettings.criteria },
         scanIntervalMinutes: currentSettings.scanIntervalMinutes,
+        scheduledScansPaused: currentSettings.scheduledScansPaused,
+        scanIntensity: currentSettings.scanIntensity,
         aiSystemPrompt: currentSettings.ai.systemPrompt ?? null,
         defaultAiSystemPrompt: DEFAULT_AUDIT_SYSTEM_PROMPT,
       },
@@ -770,6 +772,8 @@ export function createDemoSecurityRuntime(): SecurityRuntime {
       mode: currentSettings.mode,
       criteria: { ...currentSettings.criteria },
       scanIntervalMinutes: currentSettings.scanIntervalMinutes,
+      scheduledScansPaused: currentSettings.scheduledScansPaused,
+      scanIntensity: currentSettings.scanIntensity,
       aiSystemPrompt: currentSettings.ai.systemPrompt ?? null,
       defaultAiSystemPrompt: DEFAULT_AUDIT_SYSTEM_PROMPT,
     },
@@ -811,7 +815,9 @@ export function createDemoSecurityRuntime(): SecurityRuntime {
 
     start(): void {
       if (stopped) return;
-      if (nextScanAt === null) {
+      if (currentSettings.scheduledScansPaused) {
+        nextScanAt = null;
+      } else if (nextScanAt === null) {
         nextScanAt = now + DEMO_NEXT_SCAN_OFFSET_MS;
       }
     },
@@ -858,7 +864,9 @@ export function createDemoSecurityRuntime(): SecurityRuntime {
       scanSeq += 1;
       const scan = buildDemoScan(`demo-scan-${scanSeq}`, trigger, now, currentSettings);
       store.saveScan(scan);
-      nextScanAt = now + currentSettings.scanIntervalMinutes * MINUTE_MS;
+      nextScanAt = currentSettings.scheduledScansPaused
+        ? null
+        : now + currentSettings.scanIntervalMinutes * MINUTE_MS;
       emit({ kind: "scan" });
       return scan;
     },
@@ -873,7 +881,9 @@ export function createDemoSecurityRuntime(): SecurityRuntime {
       store.writeOverrides(nextOverrides);
       currentSettings = nextSettings;
       currentOverrides = nextOverrides;
-      nextScanAt = now + currentSettings.scanIntervalMinutes * MINUTE_MS;
+      nextScanAt = currentSettings.scheduledScansPaused
+        ? null
+        : now + currentSettings.scanIntervalMinutes * MINUTE_MS;
       emit({ kind: "settings" });
     },
 
