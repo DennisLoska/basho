@@ -82,7 +82,7 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
 
         <nav
           aria-label="Main navigation"
-          class="order-3 w-full min-w-0 xl:order-2 xl:w-auto"
+          class="order-3 hidden w-full min-w-0 md:block xl:order-2 xl:w-auto"
         >
           <Tabs
             value={activeValue()}

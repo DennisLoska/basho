@@ -1816,17 +1816,30 @@ describe("web/src/stores/security hardening", () => {
     expect(store.view()?.hostLabel).toBe("recovered-host");
   });
 
-  test("AppHeader replaces AppShell sidebar with Tabs nav, compact SystemStatusStrip, and right-aligned ThemeSwitcher", () => {
+  test("AppHeader replaces AppShell sidebar with Tabs nav, compact SystemStatusStrip, right-aligned ThemeSwitcher, and mobile sticky footer nav", () => {
     const appSource = readFileSync(join(process.cwd(), "web/src/App.tsx"), "utf8");
     const headerSource = readFileSync(
       join(process.cwd(), "web/src/components/AppHeader.tsx"),
       "utf8",
     );
+    const mobileNavSource = readFileSync(
+      join(process.cwd(), "web/src/components/MobileBottomNav.tsx"),
+      "utf8",
+    );
+    const resourcesSource = readFileSync(
+      join(process.cwd(), "web/src/views/ResourcesView.tsx"),
+      "utf8",
+    );
     expect(appSource).not.toContain("AppShell");
     expect(appSource).toContain("<AppHeader");
+    expect(appSource).toContain("<MobileBottomNav");
+    expect(appSource).toContain(
+      'class="bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-4"',
+    );
     expect(appSource).toContain('title="Security Auditor"');
 
     expect(headerSource).toContain('src="/favicon.svg"');
+    expect(headerSource).toContain("hidden w-full min-w-0 md:block");
     expect(headerSource).toContain("<Tabs");
     expect(headerSource).toContain("<TabsList");
     expect(headerSource).toContain("<TabsTrigger");
@@ -1838,6 +1851,12 @@ describe("web/src/stores/security hardening", () => {
     expect(headerSource).toContain("<SystemStatusStrip");
     expect(headerSource).toContain('variant="compact"');
     expect(headerSource).toContain('<ThemeSwitcher align="end" />');
+
+    expect(mobileNavSource).toContain("sticky bottom-0");
+    expect(mobileNavSource).toContain("md:hidden");
+    expect(mobileNavSource).toContain("HEADER_NAV_ITEMS");
+
+    expect(resourcesSource).not.toContain("SystemStatusStrip");
 
     const chatViewSource = readFileSync(join(process.cwd(), "web/src/views/ChatView.tsx"), "utf8");
     expect(chatViewSource).toContain("collapsible");

@@ -20,6 +20,7 @@ import {
   Toaster,
 } from "@pelen/kit/ui";
 import { AppHeader } from "./components/AppHeader";
+import { MobileBottomNav } from "./components/MobileBottomNav";
 import { createAuthorizedPelenFetch } from "./lib/pelen-fetch";
 import { AppLink, currentPath, navigate, useHistorySync } from "./lib/router";
 import {
@@ -237,6 +238,10 @@ function AppContent(): JSX.Element {
             </Match>
           </Switch>
         </main>
+        <MobileBottomNav
+          currentPath={currentPath()}
+          securityDot={security.dot()}
+        />
       </div>
 
       <ChatLauncher
@@ -244,6 +249,7 @@ function AppContent(): JSX.Element {
         open={chatOpen()}
         onOpen={() => setChatOpen(true)}
         label="Open Security Auditor"
+        class="bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-4"
       />
       <ChatSidebar
         open={chatOpen() && !hideChatDrawer()}
