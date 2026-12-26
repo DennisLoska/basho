@@ -225,6 +225,9 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
   };
 
   let viewRevision = 0;
+  let authGeneration = 0;
+  let sessionSeq = 0;
+  let busySeq = 0;
   let statusAbortController: AbortController | null = null;
   let authStopped = false;
   let statusInFlight: Promise<SecurityViewDto | null> | null = null;
@@ -242,6 +245,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
   };
 
   const invalidateStatusAndStopAuth = (): void => {
+    authGeneration += 1;
     authStopped = true;
     pendingStatusRefresh = false;
     viewRevision += 1;
@@ -302,6 +306,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
 
     const run = (async (): Promise<SecurityViewDto | null> => {
       let latest: SecurityViewDto | null = view();
+      let currentReqAuthGen = authGeneration;
       let currentReqRevision = 0;
       try {
         do {
@@ -311,7 +316,9 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
             break;
           }
           pendingStatusRefresh = false;
+          const reqAuthGen = authGeneration;
           const reqRevision = ++viewRevision;
+          currentReqAuthGen = reqAuthGen;
           currentReqRevision = reqRevision;
           const controller = new AbortController();
           statusAbortController = controller;
@@ -328,21 +335,33 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
             break;
           }
           if (res.status === 401) {
-            if (reqRevision === viewRevision && !authStopped) {
+            if (reqAuthGen === authGeneration && !authStopped) {
               markUnauthenticated(true);
               latest = null;
               pendingStatusRefresh = false;
+            } else {
+              latest = authStopped || !authenticated() ? null : view();
             }
             break;
           }
           if (res.ok && res.data) {
-            if (reqRevision === viewRevision && !authStopped && authenticated()) {
+            if (
+              reqAuthGen === authGeneration &&
+              reqRevision === viewRevision &&
+              !authStopped &&
+              authenticated()
+            ) {
               applyView(res.data);
               latest = res.data;
             } else {
               latest = authStopped || !authenticated() ? null : view();
             }
-          } else if (reqRevision === viewRevision && !authStopped && authenticated()) {
+          } else if (
+            reqAuthGen === authGeneration &&
+            reqRevision === viewRevision &&
+            !authStopped &&
+            authenticated()
+          ) {
             setError(`Unable to load security status (HTTP ${res.status}).`);
           }
         } while (pendingStatusRefresh && !authStopped && authenticated());
@@ -350,7 +369,13 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         const isAbort =
           (err instanceof DOMException && err.name === "AbortError") ||
           (err instanceof Error && err.name === "AbortError");
-        if (!isAbort && currentReqRevision === viewRevision && !authStopped && authenticated()) {
+        if (
+          !isAbort &&
+          currentReqAuthGen === authGeneration &&
+          currentReqRevision === viewRevision &&
+          !authStopped &&
+          authenticated()
+        ) {
           setError(err instanceof Error ? err.message : "Unable to load security status.");
         }
         if (authStopped || !authenticated()) {
@@ -371,8 +396,15 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
   };
 
   const refreshSession = async (): Promise<SecuritySessionDto | null> => {
+    const reqAuthGen = authGeneration;
+    const reqSessionSeq = ++sessionSeq;
+    let stale = false;
     try {
       const nextSession = await fetchSecuritySession();
+      if (reqAuthGen !== authGeneration || reqSessionSeq !== sessionSeq) {
+        stale = true;
+        return null;
+      }
       if (!nextSession.authenticated) {
         invalidateStatusAndStopAuth();
         setSession(nextSession);
@@ -390,10 +422,14 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       }
       return nextSession;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to check security session.");
+      if (reqAuthGen !== authGeneration || reqSessionSeq !== sessionSeq) {
+        stale = true;
+      } else {
+        setError(err instanceof Error ? err.message : "Unable to check security session.");
+      }
       return null;
     } finally {
-      if (!session()?.authenticated || activePath() !== "/security") {
+      if (!stale && (!session()?.authenticated || activePath() !== "/security")) {
         setLoading(false);
       }
     }
@@ -411,7 +447,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       const next = await refreshSession();
       if (next?.authenticated && activePath() === "/security") {
         await refreshStatus();
-      } else {
+      } else if (!session()?.authenticated || activePath() !== "/security") {
         setLoading(false);
       }
     })();
@@ -513,25 +549,33 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         if (closed || source !== es) return;
         closeSource();
         void (async () => {
+          const reqAuthGen = authGeneration;
+          const reqSessionSeq = ++sessionSeq;
           try {
             const probed = await fetchSecuritySession();
-            if (closed) return;
-            if (!probed.authenticated) {
-              invalidateStatusAndStopAuth();
+            if (closed || reqAuthGen !== authGeneration) return;
+            if (reqSessionSeq === sessionSeq) {
+              if (!probed.authenticated) {
+                invalidateStatusAndStopAuth();
+                setSession(probed);
+                setDot(probed.dot);
+                if (activePath() === "/security") {
+                  navigate("/security/login", { replace: true });
+                }
+                return;
+              }
+              authStopped = false;
               setSession(probed);
               setDot(probed.dot);
-              if (activePath() === "/security") {
-                navigate("/security/login", { replace: true });
-              }
+            } else if (!authenticated()) {
               return;
             }
-            authStopped = false;
-            setSession(probed);
-            setDot(probed.dot);
           } catch {
-            if (closed) return;
+            if (closed || reqAuthGen !== authGeneration) return;
           }
-          scheduleReconnect();
+          if (!closed && reqAuthGen === authGeneration && authenticated()) {
+            scheduleReconnect();
+          }
         })();
       };
 
@@ -570,9 +614,18 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       onSuccess?: () => void;
     },
   ): Promise<ActionResult> => {
+    const reqAuthGen = authGeneration;
+    const myBusySeq = ++busySeq;
     setBusyAction(actionKey);
     try {
       const res = await postSecurityMutation(path, fields, csrfToken());
+
+      if (reqAuthGen !== authGeneration) {
+        return {
+          ok: false,
+          error: res.data?.error ?? "Session changed before request completed.",
+        };
+      }
 
       if (res.ok && res.data?.ok) {
         updateSessionCsrf(res.data.csrfToken);
@@ -605,12 +658,14 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         const msg =
           res.data?.error ?? "Authorization or CSRF check failed. Session state refreshed.";
         const refreshed = await refreshSession();
-        if (refreshed && !refreshed.authenticated) {
-          toast({
-            title: "Session expired",
-            description: "Please sign in again to continue.",
-            variant: "warning",
-          });
+        if (reqAuthGen !== authGeneration) {
+          if (refreshed && !refreshed.authenticated) {
+            toast({
+              title: "Session expired",
+              description: "Please sign in again to continue.",
+              variant: "warning",
+            });
+          }
           return { ok: false, error: msg };
         }
         toast({
@@ -665,14 +720,18 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       return { ok: false, error: msg };
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Network request failed.";
-      toast({
-        title: "Network error",
-        description: msg,
-        variant: "destructive",
-      });
+      if (reqAuthGen === authGeneration) {
+        toast({
+          title: "Network error",
+          description: msg,
+          variant: "destructive",
+        });
+      }
       return { ok: false, error: msg };
     } finally {
-      setBusyAction(null);
+      if (busySeq === myBusySeq) {
+        setBusyAction(null);
+      }
     }
   };
 
@@ -680,6 +739,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     runMutation("scan", "/security/scan", {}, { successTitle: "Scan queued" });
 
   const updateMode = async (mode: LockdownMode): Promise<ActionResult> => {
+    const reqAuthGen = authGeneration;
     const submittedMode = mode;
     setDraftMode(submittedMode);
     const result = await runMutation(
@@ -695,7 +755,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         },
       },
     );
-    if (!result.ok && draftMode() === submittedMode) {
+    if (reqAuthGen === authGeneration && !result.ok && draftMode() === submittedMode) {
       clearDirty("mode");
       const current = view();
       if (current) {
@@ -797,11 +857,13 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     );
 
   const submitLogin = async (token: string): Promise<ActionResult> => {
+    const myBusySeq = ++busySeq;
     setBusyAction("login");
     try {
       const res = await loginSecurity(token);
       if (res.ok && res.data?.ok) {
         const nextDot = res.data.dot ?? deriveDotFromView(res.data.view ?? null);
+        authGeneration += 1;
         authStopped = false;
         abortStatusFetch();
         setSession((prev) => ({
@@ -860,7 +922,9 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       const msg = err instanceof Error ? err.message : "Network error while signing in.";
       return { ok: false, error: msg };
     } finally {
-      setBusyAction(null);
+      if (busySeq === myBusySeq) {
+        setBusyAction(null);
+      }
     }
   };
 

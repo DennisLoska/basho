@@ -6,6 +6,7 @@ import type {
   AlertChannel,
   CriterionId,
   LockdownMode,
+  SecurityDotState,
   SecuritySessionDto,
   SecurityViewDto,
 } from "../../web/src/lib/types";
@@ -32,8 +33,10 @@ interface ActionResultLike {
 
 interface SecurityStoreLike {
   view: Accessor<SecurityViewDto | null>;
+  dot: Accessor<SecurityDotState>;
   error: Accessor<string | null>;
   authenticated: Accessor<boolean>;
+  csrfToken: Accessor<string | null>;
   isDirty: (key: string) => boolean;
   draftMode: Accessor<LockdownMode>;
   setDraftMode: (mode: LockdownMode) => void;
@@ -535,5 +538,157 @@ describe("web/src/stores/security hardening", () => {
       description: "Origin header rejected",
       variant: "destructive",
     });
+  });
+
+  test("honors refreshStatus 401 even after a concurrent mutation advances viewRevision", async () => {
+    const delayedStatus = deferred<Response>();
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        return jsonResponse(makeSession({ csrfToken: "csrf-1" }));
+      }
+      if (url === "/api/security/status") {
+        return delayedStatus.promise;
+      }
+      if (url === "/security/scan") {
+        return jsonResponse({
+          ok: true,
+          message: "Scan queued",
+          view: makeView({ hostLabel: "fresh-mutation-view", scanRunning: true }),
+          csrfToken: "csrf-2",
+          dot: { active: true, severity: "warning", count: 1 },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store } = createTestStore();
+    await store.refreshSession();
+
+    const statusPromise = store.refreshStatus();
+    const scanRes = await store.triggerScan();
+    expect(scanRes.ok).toBe(true);
+    expect(store.authenticated()).toBe(true);
+    expect(store.view()?.hostLabel).toBe("fresh-mutation-view");
+
+    // Concurrent mutation advanced viewRevision, but refreshStatus 401 in the same authGeneration must still clear auth.
+    delayedStatus.resolve(jsonResponse({ error: "Unauthorized" }, 401));
+    await statusPromise;
+
+    expect(store.authenticated()).toBe(false);
+    expect(store.view()).toBeNull();
+    expect(store.csrfToken()).toBeNull();
+    expect(store.dot()).toEqual({ active: false, count: 0 });
+  });
+
+  test("discards delayed authenticated refreshSession response that resolves after a 401", async () => {
+    const delayedSession = deferred<Response>();
+    let delaySessionFetch = false;
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        if (delaySessionFetch) {
+          return delayedSession.promise;
+        }
+        return jsonResponse(
+          makeSession({
+            csrfToken: "csrf-1",
+            dot: { active: true, severity: "warning", count: 2 },
+          }),
+        );
+      }
+      if (url === "/security/scan") {
+        return jsonResponse({ ok: false, error: "Session expired" }, 401);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store } = createTestStore();
+    await store.refreshSession();
+    expect(store.authenticated()).toBe(true);
+
+    delaySessionFetch = true;
+    const delayedSessionPromise = store.refreshSession();
+
+    const scanRes = await store.triggerScan();
+    expect(scanRes.ok).toBe(false);
+    expect(store.authenticated()).toBe(false);
+    expect(store.view()).toBeNull();
+    expect(store.csrfToken()).toBeNull();
+    expect(store.dot()).toEqual({ active: false, count: 0 });
+
+    delayedSession.resolve(
+      jsonResponse(
+        makeSession({
+          authenticated: true,
+          csrfToken: "stale-csrf",
+          dot: { active: true, severity: "critical", count: 5 },
+        }),
+      ),
+    );
+    const staleResult = await delayedSessionPromise;
+
+    expect(staleResult).toBeNull();
+    expect(store.authenticated()).toBe(false);
+    expect(store.view()).toBeNull();
+    expect(store.csrfToken()).toBeNull();
+    expect(store.dot()).toEqual({ active: false, count: 0 });
+  });
+
+  test("discards delayed 200 mutation response after a 401 without restoring view, dot, csrfToken, or dirty state", async () => {
+    const delayedSettings = deferred<Response>();
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        return jsonResponse(makeSession({ csrfToken: "csrf-1" }));
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView({ hostLabel: "initial-view" }));
+      }
+      if (url === "/security/settings") {
+        return delayedSettings.promise;
+      }
+      if (url === "/security/scan") {
+        return jsonResponse({ ok: false, error: "Session expired" }, 401);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store } = createTestStore();
+    await store.refreshSession();
+    await store.refreshStatus();
+
+    store.setDraftScanIntervalMinutes("15");
+    expect(store.isDirty("scanIntervalMinutes")).toBe(true);
+
+    const settingsPromise = store.saveSettings();
+
+    const scanRes = await store.triggerScan();
+    expect(scanRes.ok).toBe(false);
+    expect(store.authenticated()).toBe(false);
+    expect(store.view()).toBeNull();
+    expect(store.dot()).toEqual({ active: false, count: 0 });
+    expect(store.csrfToken()).toBeNull();
+
+    delayedSettings.resolve(
+      jsonResponse({
+        ok: true,
+        message: "Settings saved",
+        csrfToken: "resurrected-csrf",
+        dot: { active: true, severity: "critical", count: 3 },
+        view: makeView({ hostLabel: "resurrected-view" }),
+      }),
+    );
+    const settingsRes = await settingsPromise;
+
+    expect(settingsRes.ok).toBe(false);
+    expect(store.authenticated()).toBe(false);
+    expect(store.view()).toBeNull();
+    expect(store.dot()).toEqual({ active: false, count: 0 });
+    expect(store.csrfToken()).toBeNull();
+    expect(store.isDirty("scanIntervalMinutes")).toBe(true);
   });
 });
