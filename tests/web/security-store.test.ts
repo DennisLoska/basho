@@ -1810,6 +1810,12 @@ describe("web/src/stores/security hardening", () => {
   test("AppShell brand uses the /favicon.svg app icon instead of generic IconMonitor", () => {
     const appSource = readFileSync(join(process.cwd(), "web/src/App.tsx"), "utf8");
     expect(appSource).toContain('src="/favicon.svg"');
+    expect(appSource).toContain('{ href: "/chat", label: "Chat", icon: IconMessage }');
+    expect(appSource).toContain('title="Security Auditor"');
+
+    const chatViewSource = readFileSync(join(process.cwd(), "web/src/views/ChatView.tsx"), "utf8");
+    expect(chatViewSource).toContain("collapsible");
+    expect(chatViewSource).not.toMatch(/<ChatPanel[\s\S]*?\btitle=/);
   });
 
   test("navigating to /settings hydrates status and saves/resets the audit system prompt with CSRF", async () => {

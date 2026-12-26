@@ -23,10 +23,37 @@ export interface ChatViewProps {
   hostLabel?: string;
 }
 
+const HISTORY_COLLAPSED_STORAGE_KEY = "basho-chat-history-collapsed";
+
+function readInitialHistoryCollapsed(): boolean {
+  try {
+    return typeof localStorage !== "undefined" &&
+      localStorage.getItem(HISTORY_COLLAPSED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
 export function ChatView(props: ChatViewProps): JSX.Element {
   const sessionsApi = createChatSessionsApi(props.authorizedFetch);
   const [historyOpen, setHistoryOpen] = createSignal(false);
+  const [historyCollapsed, setHistoryCollapsed] = createSignal(readInitialHistoryCollapsed());
   const [selecting, setSelecting] = createSignal(false);
+
+  const handleCollapsedChange = (next: boolean): void => {
+    if (historyOpen()) {
+      if (next) setHistoryOpen(false);
+      return;
+    }
+    setHistoryCollapsed(next);
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(HISTORY_COLLAPSED_STORAGE_KEY, next ? "1" : "0");
+      }
+    } catch {
+      // Ignore storage quota or privacy-mode failures.
+    }
+  };
 
   const [sessions, { refetch }] = createResource(async () => {
     try {
@@ -148,8 +175,13 @@ export function ChatView(props: ChatViewProps): JSX.Element {
       </div>
 
       <aside
-        class="min-h-0 w-full flex-1 flex-col border-r border-border bg-card/40 xl:flex xl:w-72 xl:flex-none"
-        classList={{ hidden: !historyOpen(), flex: historyOpen() }}
+        class="min-h-0 w-full flex-1 flex-col border-r border-border bg-card/40 transition-[width] duration-150 xl:flex xl:flex-none"
+        classList={{
+          hidden: !historyOpen(),
+          flex: historyOpen(),
+          "xl:w-72": !historyCollapsed(),
+          "xl:w-12": historyCollapsed(),
+        }}
       >
         <ChatSessionList
           class="min-h-0 flex-1"
@@ -161,6 +193,9 @@ export function ChatView(props: ChatViewProps): JSX.Element {
           onDelete={(id) => void handleDeleteSession(id)}
           onBulkDelete={(ids) => void handleBulkDelete(ids)}
           confirmDelete
+          collapsible
+          collapsed={!historyOpen() && historyCollapsed()}
+          onCollapsedChange={handleCollapsedChange}
           loading={sessions.state === "pending" || selecting()}
         />
       </aside>
@@ -173,12 +208,6 @@ export function ChatView(props: ChatViewProps): JSX.Element {
           chat={props.chat}
           variant="page"
           showUsage
-          title={
-            <span class="inline-flex items-center gap-2">
-              <IconShield size={16} class="text-primary" />
-              <span>Security Auditor</span>
-            </span>
-          }
           suggestions={AUDITOR_CHAT_SUGGESTIONS}
           emptyState={
             <div class="grid max-w-md justify-items-center gap-3">
