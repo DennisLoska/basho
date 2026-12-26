@@ -4,8 +4,6 @@ import {
   Alert,
   AlertDescription,
   AlertTitle,
-  AppShell,
-  Badge,
   Button,
   ChatLauncher,
   ChatPanel,
@@ -13,22 +11,15 @@ import {
   createPelenChat,
   createSystemTelemetry,
   EmptyState,
-  IconCpu,
-  IconMessage,
   IconMonitor,
   IconRefresh,
-  IconServer,
   IconShield,
-  IconSliders,
   PelenApiProvider,
   Skeleton,
-  SystemStatusStrip,
-  ThemeSwitcher,
   toast,
   Toaster,
-  type NavSection,
 } from "@pelen/kit/ui";
-import { severityBadgeVariant } from "./lib/format";
+import { AppHeader } from "./components/AppHeader";
 import { createAuthorizedPelenFetch } from "./lib/pelen-fetch";
 import { AppLink, currentPath, navigate, useHistorySync } from "./lib/router";
 import {
@@ -120,32 +111,7 @@ function AppContent(): JSX.Element {
     }
   });
 
-  const nav: NavSection[] = [
-    {
-      title: "Host",
-      items: [
-        { href: "/", label: "Resources", icon: IconCpu, match: "exact" },
-        { href: "/services", label: "Services", icon: IconServer },
-        {
-          href: "/security",
-          label: "Security",
-          icon: IconShield,
-          badge: (
-            <Show when={security.dot().active && security.dot().count > 0}>
-              <Badge
-                variant={severityBadgeVariant(security.dot().severity ?? "info")}
-                class="px-1.5 py-0 font-mono text-[10px] tabular-nums"
-              >
-                {security.dot().count}
-              </Badge>
-            </Show>
-          ),
-        },
-        { href: "/chat", label: "Chat", icon: IconMessage },
-        { href: "/settings", label: "Settings", icon: IconSliders },
-      ],
-    },
-  ];
+  const isFullViewportView = () => currentPath() === "/chat";
 
   const renderProtectedFallback = (): JSX.Element => (
     <Show
@@ -182,107 +148,96 @@ function AppContent(): JSX.Element {
 
   return (
     <>
-      <AppShell
-        brand={
-          <span class="inline-flex items-center gap-2 font-semibold tracking-tight">
-            <img
-              src="/favicon.svg"
-              alt=""
-              width="20"
-              height="20"
-              class="size-5 shrink-0 rounded"
-            />
-            <span>Basho</span>
-            <Show when={security.session()?.demo}>
-              <Badge variant="info" class="px-1.5 py-0 text-[10px] font-semibold tracking-wider">
-                DEMO
-              </Badge>
-            </Show>
-          </span>
-        }
-        currentPath={currentPath()}
-        link={AppLink}
-        nav={nav}
-        footer={
-          <div class="flex flex-col gap-2">
-            <SystemStatusStrip
-              telemetry={telemetry}
-              variant="compact"
-              onClick={() => navigate("/")}
-              class="w-full"
-            />
-            <ThemeSwitcher align="start" />
-          </div>
+      <div
+        class={
+          isFullViewportView()
+            ? "flex h-dvh flex-col overflow-hidden bg-background text-foreground"
+            : "flex min-h-dvh flex-col bg-background text-foreground"
         }
       >
-        <Switch
-          fallback={
-            <div class="mx-auto flex min-h-[60vh] w-full max-w-2xl items-center justify-center px-4 py-12">
-              <EmptyState
-                icon={<IconMonitor size={24} />}
-                title="Page not found"
-                description="The requested route does not exist."
-                action={<Button onClick={() => navigate("/")}>Go to Resources</Button>}
-              />
-            </div>
+        <AppHeader
+          currentPath={currentPath()}
+          telemetry={telemetry}
+          securityDot={security.dot()}
+          demo={security.session()?.demo}
+          onNavigate={(path) => navigate(path)}
+        />
+        <main
+          class={
+            isFullViewportView()
+              ? "flex min-h-0 flex-1 flex-col overflow-hidden"
+              : "flex-1"
           }
         >
-          <Match when={currentPath() === "/"}>
-            <ResourcesView
-              telemetry={telemetry}
-              reconnecting={telemetryStreamState().reconnecting}
-              streamError={telemetryStreamState().error}
-              demo={security.session()?.demo}
-            />
-          </Match>
-          <Match when={currentPath() === "/services"}>
-            <ServicesView />
-          </Match>
-          <Match when={currentPath() === "/security/login"}>
-            <SecurityLoginView security={security} />
-          </Match>
-          <Match when={currentPath() === "/security"}>
-            <Show
-              when={security.session()?.authenticated === true}
-              fallback={renderProtectedFallback()}
-            >
-              <SecurityView
-                security={security}
-                onOpenAuditorChat={() => setChatOpen(true)}
-                onOpenSecuritySettings={() => {
-                  setSettingsTab("security");
-                  navigate("/settings");
-                }}
+          <Switch
+            fallback={
+              <div class="mx-auto flex min-h-[60vh] w-full max-w-2xl items-center justify-center px-4 py-12">
+                <EmptyState
+                  icon={<IconMonitor size={24} />}
+                  title="Page not found"
+                  description="The requested route does not exist."
+                  action={<Button onClick={() => navigate("/")}>Go to Resources</Button>}
+                />
+              </div>
+            }
+          >
+            <Match when={currentPath() === "/"}>
+              <ResourcesView
+                telemetry={telemetry}
+                reconnecting={telemetryStreamState().reconnecting}
+                streamError={telemetryStreamState().error}
+                demo={security.session()?.demo}
               />
-            </Show>
-          </Match>
-          <Match when={currentPath() === "/chat"}>
-            <Show
-              when={security.session()?.authenticated === true}
-              fallback={renderProtectedFallback()}
-            >
-              <ChatView
-                chat={auditorChat}
-                authorizedFetch={authorizedFetch}
-                hostLabel={security.view()?.hostLabel}
-              />
-            </Show>
-          </Match>
-          <Match when={currentPath() === "/settings"}>
-            <Show
-              when={security.session()?.authenticated === true}
-              fallback={renderProtectedFallback()}
-            >
-              <SettingsView
-                security={security}
-                authorizedFetch={authorizedFetch}
-                activeTab={settingsTab}
-                onTabChange={setSettingsTab}
-              />
-            </Show>
-          </Match>
-        </Switch>
-      </AppShell>
+            </Match>
+            <Match when={currentPath() === "/services"}>
+              <ServicesView />
+            </Match>
+            <Match when={currentPath() === "/security/login"}>
+              <SecurityLoginView security={security} />
+            </Match>
+            <Match when={currentPath() === "/security"}>
+              <Show
+                when={security.session()?.authenticated === true}
+                fallback={renderProtectedFallback()}
+              >
+                <SecurityView
+                  security={security}
+                  onOpenAuditorChat={() => setChatOpen(true)}
+                  onOpenSecuritySettings={() => {
+                    setSettingsTab("security");
+                    navigate("/settings");
+                  }}
+                />
+              </Show>
+            </Match>
+            <Match when={currentPath() === "/chat"}>
+              <Show
+                when={security.session()?.authenticated === true}
+                fallback={renderProtectedFallback()}
+              >
+                <ChatView
+                  chat={auditorChat}
+                  authorizedFetch={authorizedFetch}
+                  hostLabel={security.view()?.hostLabel}
+                />
+              </Show>
+            </Match>
+            <Match when={currentPath() === "/settings"}>
+              <Show
+                when={security.session()?.authenticated === true}
+                fallback={renderProtectedFallback()}
+              >
+                <SettingsView
+                  security={security}
+                  authorizedFetch={authorizedFetch}
+                  activeTab={settingsTab}
+                  onTabChange={setSettingsTab}
+                />
+              </Show>
+            </Match>
+          </Switch>
+        </main>
+      </div>
 
       <ChatLauncher
         hidden={hideChatDrawer()}

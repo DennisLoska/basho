@@ -158,7 +158,7 @@ export function ChatView(props: ChatViewProps): JSX.Element {
   };
 
   return (
-    <div class="flex h-[calc(100dvh-3.5rem)] min-h-0 flex-col md:h-dvh xl:flex-row">
+    <div class="flex min-h-0 flex-1 flex-col xl:flex-row">
       <div class="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3 xl:hidden">
         <Button
           size="sm"

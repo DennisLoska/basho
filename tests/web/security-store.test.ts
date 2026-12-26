@@ -1816,14 +1816,32 @@ describe("web/src/stores/security hardening", () => {
     expect(store.view()?.hostLabel).toBe("recovered-host");
   });
 
-  test("AppShell brand uses the /favicon.svg app icon instead of generic IconMonitor", () => {
+  test("AppHeader replaces AppShell sidebar with Tabs nav, compact SystemStatusStrip, and right-aligned ThemeSwitcher", () => {
     const appSource = readFileSync(join(process.cwd(), "web/src/App.tsx"), "utf8");
-    expect(appSource).toContain('src="/favicon.svg"');
-    expect(appSource).toContain('{ href: "/chat", label: "Chat", icon: IconMessage }');
+    const headerSource = readFileSync(
+      join(process.cwd(), "web/src/components/AppHeader.tsx"),
+      "utf8",
+    );
+    expect(appSource).not.toContain("AppShell");
+    expect(appSource).toContain("<AppHeader");
     expect(appSource).toContain('title="Security Auditor"');
+
+    expect(headerSource).toContain('src="/favicon.svg"');
+    expect(headerSource).toContain("<Tabs");
+    expect(headerSource).toContain("<TabsList");
+    expect(headerSource).toContain("<TabsTrigger");
+    expect(headerSource).toContain('{ href: "/", label: "Resources", icon: IconCpu }');
+    expect(headerSource).toContain('{ href: "/services", label: "Services", icon: IconServer }');
+    expect(headerSource).toContain('{ href: "/security", label: "Security", icon: IconShield }');
+    expect(headerSource).toContain('{ href: "/chat", label: "Chat", icon: IconMessage }');
+    expect(headerSource).toContain('{ href: "/settings", label: "Settings", icon: IconSliders }');
+    expect(headerSource).toContain("<SystemStatusStrip");
+    expect(headerSource).toContain('variant="compact"');
+    expect(headerSource).toContain('<ThemeSwitcher align="end" />');
 
     const chatViewSource = readFileSync(join(process.cwd(), "web/src/views/ChatView.tsx"), "utf8");
     expect(chatViewSource).toContain("collapsible");
+    expect(chatViewSource).toContain("flex min-h-0 flex-1 flex-col xl:flex-row");
     expect(chatViewSource).not.toMatch(/<ChatPanel[\s\S]*?\btitle=/);
   });
 
