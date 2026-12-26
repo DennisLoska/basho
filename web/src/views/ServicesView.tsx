@@ -15,7 +15,7 @@ import {
   Select,
   type DataTableColumn,
 } from "@pelen/kit/ui";
-import { isDemoFixtureHost, rewriteServiceUrl } from "../lib/format";
+import { classifyServiceProbeStatus, rewriteServiceUrl } from "../lib/format";
 import { fetchServices } from "../lib/security-api";
 import type { ServiceEntryDto } from "../lib/types";
 
@@ -73,24 +73,23 @@ export function ServicesView(): JSX.Element {
   let loadSeq = 0;
   let disposed = false;
 
-  const runProbes = (list: ServiceEntryDto[], isDemo: boolean) => {
+  const runProbes = (list: ServiceEntryDto[]) => {
     probeController?.abort();
     const controller = new AbortController();
     probeController = controller;
 
     const initial: Record<string, ProbeStatus> = {};
     const host = typeof window !== "undefined" ? window.location.hostname : "localhost";
+    const isDemo = demo() === true;
 
     for (const svc of list) {
       const targetUrl = rewriteServiceUrl(svc.url, host);
       const targetHost = extractHost(targetUrl);
-      if (isDemoFixtureHost(targetHost)) {
-        initial[svc.url] = "demo";
-      } else if (isDemo) {
-        initial[svc.url] = isSameOriginAsPage(targetUrl) ? "online" : "demo";
-      } else {
-        initial[svc.url] = "checking";
-      }
+      initial[svc.url] = classifyServiceProbeStatus(
+        targetHost,
+        isDemo,
+        isSameOriginAsPage(targetUrl),
+      );
     }
     setStatusMap(initial);
 
@@ -129,7 +128,7 @@ export function ServicesView(): JSX.Element {
       if (disposed || seq !== loadSeq) return;
       setServices(payload.services);
       setDemo(payload.demo);
-      runProbes(payload.services, payload.demo);
+      runProbes(payload.services);
     } catch (err) {
       if (disposed || seq !== loadSeq) return;
       setError(err instanceof Error ? err.message : "Unable to load services.");

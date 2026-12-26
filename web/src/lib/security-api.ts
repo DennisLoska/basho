@@ -51,10 +51,13 @@ export async function fetchSecuritySession(): Promise<SecuritySessionDto> {
   return (await res.json()) as SecuritySessionDto;
 }
 
-export async function fetchSecurityStatus(): Promise<ApiResult<SecurityViewDto>> {
+export async function fetchSecurityStatus(
+  signal?: AbortSignal,
+): Promise<ApiResult<SecurityViewDto>> {
   const res = await fetch("/api/security/status", {
     credentials: "same-origin",
     headers: { Accept: "application/json" },
+    ...(signal ? { signal } : {}),
   });
   const data = await parseJsonSafe<SecurityViewDto>(res);
   return { status: res.status, ok: res.ok, data };

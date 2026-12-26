@@ -123,18 +123,16 @@ function PostureCheckCard(props: PostureCheckCardProps): JSX.Element {
                 <span class="text-xs font-medium text-muted-foreground">Evidence:</span>
                 <For each={props.check.evidenceIds}>
                   {(evId) => (
-                    <button
+                    <Button
                       type="button"
-                      class="cursor-pointer rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      variant="outline"
+                      size="sm"
+                      touchTarget="compact"
+                      class="h-6 px-2 font-mono text-[11px]"
                       onClick={() => props.onInspectEvidence(evId)}
                     >
-                      <Badge
-                        variant="outline"
-                        class="font-mono text-[11px] hover:bg-accent hover:text-accent-foreground"
-                      >
-                        {evId}
-                      </Badge>
-                    </button>
+                      {evId}
+                    </Button>
                   )}
                 </For>
               </div>
@@ -301,18 +299,16 @@ export function SecurityAuditTab(props: SecurityAuditTabProps): JSX.Element {
                             </span>
                             <For each={finding.evidenceIds}>
                               {(evId) => (
-                                <button
+                                <Button
                                   type="button"
-                                  class="cursor-pointer rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                  variant="outline"
+                                  size="sm"
+                                  touchTarget="compact"
+                                  class="h-6 px-2 font-mono text-[11px]"
                                   onClick={() => setInspectedEvidenceId(evId)}
                                 >
-                                  <Badge
-                                    variant="outline"
-                                    class="font-mono text-[11px] hover:bg-accent hover:text-accent-foreground"
-                                  >
-                                    {evId}
-                                  </Badge>
-                                </button>
+                                  {evId}
+                                </Button>
                               )}
                             </For>
                           </div>

@@ -224,6 +224,35 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     }
   };
 
+  let viewRevision = 0;
+  let statusAbortController: AbortController | null = null;
+  let authStopped = false;
+  let statusInFlight: Promise<SecurityViewDto | null> | null = null;
+  let statusRunSeq = 0;
+  let statusInFlightId = 0;
+  let pendingStatusRefresh = false;
+
+  const abortStatusFetch = (): void => {
+    if (statusAbortController) {
+      statusAbortController.abort();
+      statusAbortController = null;
+    }
+    statusInFlight = null;
+    statusInFlightId = 0;
+  };
+
+  const invalidateStatusAndStopAuth = (): void => {
+    authStopped = true;
+    pendingStatusRefresh = false;
+    viewRevision += 1;
+    abortStatusFetch();
+    setView(null);
+  };
+
+  onCleanup(() => {
+    invalidateStatusAndStopAuth();
+  });
+
   const applyView = (nextView: SecurityViewDto, explicitDot?: SecurityDotState): void => {
     const now = Date.now();
     setClockOffsetMs(nextView.serverNow - now);
@@ -234,7 +263,16 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     syncDraftsFromView(nextView);
   };
 
+  const applyAuthoritativeView = (
+    nextView: SecurityViewDto,
+    explicitDot?: SecurityDotState,
+  ): void => {
+    viewRevision += 1;
+    applyView(nextView, explicitDot);
+  };
+
   const markUnauthenticated = (redirectIfOnSecurity = true): void => {
+    invalidateStatusAndStopAuth();
     setSession((prev) => ({
       authenticated: false,
       tokenConfigured: prev?.tokenConfigured ?? true,
@@ -244,46 +282,86 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       demo: prev?.demo ?? false,
       dot: { active: false, count: 0 },
     }));
-    setView(null);
     setDot({ active: false, count: 0 });
     if (redirectIfOnSecurity && activePath() === "/security") {
       navigate("/security/login", { replace: true });
     }
   };
 
-  let statusInFlight: Promise<SecurityViewDto | null> | null = null;
-  let pendingStatusRefresh = false;
-
   const refreshStatus = (): Promise<SecurityViewDto | null> => {
+    if (authStopped || !authenticated()) {
+      return Promise.resolve(null);
+    }
     if (statusInFlight) {
       pendingStatusRefresh = true;
       return statusInFlight;
     }
 
+    const runId = ++statusRunSeq;
+    statusInFlightId = runId;
+
     const run = (async (): Promise<SecurityViewDto | null> => {
       let latest: SecurityViewDto | null = view();
+      let currentReqRevision = 0;
       try {
         do {
-          pendingStatusRefresh = false;
-          const res = await fetchSecurityStatus();
-          if (res.status === 401) {
-            markUnauthenticated(true);
-            latest = null;
+          if (authStopped || !authenticated()) {
             pendingStatusRefresh = false;
+            latest = null;
+            break;
+          }
+          pendingStatusRefresh = false;
+          const reqRevision = ++viewRevision;
+          currentReqRevision = reqRevision;
+          const controller = new AbortController();
+          statusAbortController = controller;
+          let res: Awaited<ReturnType<typeof fetchSecurityStatus>>;
+          try {
+            res = await fetchSecurityStatus(controller.signal);
+          } finally {
+            if (statusAbortController === controller) {
+              statusAbortController = null;
+            }
+          }
+          if (controller.signal.aborted) {
+            latest = authStopped || !authenticated() ? null : view();
+            break;
+          }
+          if (res.status === 401) {
+            if (reqRevision === viewRevision && !authStopped) {
+              markUnauthenticated(true);
+              latest = null;
+              pendingStatusRefresh = false;
+            }
             break;
           }
           if (res.ok && res.data) {
-            applyView(res.data);
-            latest = res.data;
-          } else {
+            if (reqRevision === viewRevision && !authStopped && authenticated()) {
+              applyView(res.data);
+              latest = res.data;
+            } else {
+              latest = authStopped || !authenticated() ? null : view();
+            }
+          } else if (reqRevision === viewRevision && !authStopped && authenticated()) {
             setError(`Unable to load security status (HTTP ${res.status}).`);
           }
-        } while (pendingStatusRefresh);
+        } while (pendingStatusRefresh && !authStopped && authenticated());
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Unable to load security status.");
+        const isAbort =
+          (err instanceof DOMException && err.name === "AbortError") ||
+          (err instanceof Error && err.name === "AbortError");
+        if (!isAbort && currentReqRevision === viewRevision && !authStopped && authenticated()) {
+          setError(err instanceof Error ? err.message : "Unable to load security status.");
+        }
+        if (authStopped || !authenticated()) {
+          latest = null;
+        }
       } finally {
-        statusInFlight = null;
-        setLoading(false);
+        if (statusInFlightId === runId) {
+          statusInFlight = null;
+          statusInFlightId = 0;
+          setLoading(false);
+        }
       }
       return latest;
     })();
@@ -295,15 +373,20 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
   const refreshSession = async (): Promise<SecuritySessionDto | null> => {
     try {
       const nextSession = await fetchSecuritySession();
-      setSession(nextSession);
-      setDot(nextSession.dot);
       if (!nextSession.authenticated) {
-        setView(null);
+        invalidateStatusAndStopAuth();
+        setSession(nextSession);
+        setDot(nextSession.dot);
         if (activePath() === "/security") {
           navigate("/security/login", { replace: true });
         }
-      } else if (activePath() === "/security/login") {
-        navigate("/security", { replace: true });
+      } else {
+        authStopped = false;
+        setSession(nextSession);
+        setDot(nextSession.dot);
+        if (activePath() === "/security/login") {
+          navigate("/security", { replace: true });
+        }
       }
       return nextSession;
     } catch (err) {
@@ -433,13 +516,18 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
           try {
             const probed = await fetchSecuritySession();
             if (closed) return;
-            setSession(probed);
-            setDot(probed.dot);
             if (!probed.authenticated) {
-              setView(null);
-              navigate("/security/login", { replace: true });
+              invalidateStatusAndStopAuth();
+              setSession(probed);
+              setDot(probed.dot);
+              if (activePath() === "/security") {
+                navigate("/security/login", { replace: true });
+              }
               return;
             }
+            authStopped = false;
+            setSession(probed);
+            setDot(probed.dot);
           } catch {
             if (closed) return;
           }
@@ -490,7 +578,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         updateSessionCsrf(res.data.csrfToken);
         opts.onSuccess?.();
         if (res.data.view) {
-          applyView(res.data.view, res.data.dot);
+          applyAuthoritativeView(res.data.view, res.data.dot);
         } else if (res.data.dot) {
           setDot(res.data.dot);
         }
@@ -538,7 +626,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
           res.data?.error ?? "State changed before your request completed. View refreshed.";
         updateSessionCsrf(res.data?.csrfToken);
         if (res.data?.view) {
-          applyView(res.data.view, res.data.dot);
+          applyAuthoritativeView(res.data.view, res.data.dot);
         } else if (res.data?.dot) {
           setDot(res.data.dot);
         }
@@ -564,7 +652,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
 
       updateSessionCsrf(res.data?.csrfToken);
       if (res.data?.view) {
-        applyView(res.data.view, res.data.dot);
+        applyAuthoritativeView(res.data.view, res.data.dot);
       } else if (res.data?.dot) {
         setDot(res.data.dot);
       }
@@ -592,17 +680,22 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     runMutation("scan", "/security/scan", {}, { successTitle: "Scan queued" });
 
   const updateMode = async (mode: LockdownMode): Promise<ActionResult> => {
-    setDraftMode(mode);
+    const submittedMode = mode;
+    setDraftMode(submittedMode);
     const result = await runMutation(
       "mode",
       "/security/mode",
-      { mode },
+      { mode: submittedMode },
       {
         successTitle: "Lockdown mode updated",
-        onSuccess: () => clearDirty("mode"),
+        onSuccess: () => {
+          if (draftMode() === submittedMode) {
+            clearDirty("mode");
+          }
+        },
       },
     );
-    if (!result.ok) {
+    if (!result.ok && draftMode() === submittedMode) {
       clearDirty("mode");
       const current = view();
       if (current) {
@@ -614,18 +707,20 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
 
   const saveSettings = (input?: SaveSettingsInput) => {
     const fields: Record<string, string> = {};
-    const interval =
+    const submittedInterval =
       input?.scanIntervalMinutes !== undefined
-        ? String(input.scanIntervalMinutes)
+        ? String(input.scanIntervalMinutes).trim()
         : draftScanIntervalMinutes().trim();
-    if (interval.length > 0) {
-      fields.scanIntervalMinutes = interval;
+    if (submittedInterval.length > 0) {
+      fields.scanIntervalMinutes = submittedInterval;
     }
 
     const criteriaSource = input?.criteria ?? draftCriteria();
+    const submittedCriteria: Partial<Record<CriterionId, boolean>> = {};
     for (const id of CRITERION_IDS) {
       const val = criteriaSource[id];
       if (typeof val === "boolean") {
+        submittedCriteria[id] = val;
         fields[`criteria.${id}`] = val ? "on" : "off";
       }
     }
@@ -633,19 +728,39 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     return runMutation("settings", "/security/settings", fields, {
       successTitle: "Settings saved",
       onSuccess: () => {
-        clearDirty("scanIntervalMinutes");
-        clearDirtyPrefix("criteria.");
+        if (
+          submittedInterval.length > 0 &&
+          draftScanIntervalMinutes().trim() === submittedInterval
+        ) {
+          clearDirty("scanIntervalMinutes");
+        }
+        const liveCriteria = draftCriteria();
+        for (const id of CRITERION_IDS) {
+          if (
+            submittedCriteria[id] !== undefined &&
+            liveCriteria[id] === submittedCriteria[id]
+          ) {
+            clearDirty(`criteria.${id}`);
+          }
+        }
       },
     });
   };
 
   const sendTestAlert = (channel?: AlertChannel) => {
-    const chosen = channel ?? draftChannel();
+    const submittedChannel = channel ?? draftChannel();
     return runMutation(
       "test-alert",
       "/security/test-alert",
-      { channel: chosen },
-      { successTitle: "Test alert queued" },
+      { channel: submittedChannel },
+      {
+        successTitle: "Test alert queued",
+        onSuccess: () => {
+          if (draftChannel() === submittedChannel) {
+            clearDirty("channel");
+          }
+        },
+      },
     );
   };
 
@@ -687,6 +802,8 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       const res = await loginSecurity(token);
       if (res.ok && res.data?.ok) {
         const nextDot = res.data.dot ?? deriveDotFromView(res.data.view ?? null);
+        authStopped = false;
+        abortStatusFetch();
         setSession((prev) => ({
           authenticated: true,
           tokenConfigured: prev?.tokenConfigured ?? true,
@@ -697,9 +814,11 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
           dot: nextDot,
         }));
         if (res.data.view) {
-          applyView(res.data.view, nextDot);
+          applyAuthoritativeView(res.data.view, nextDot);
         } else {
+          viewRevision += 1;
           setDot(nextDot);
+          setError(null);
         }
         toast({
           title: "Security unlocked",
@@ -709,6 +828,18 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         navigate("/security", { replace: true });
         void refreshSession();
         return { ok: true };
+      }
+
+      if (res.status === 403) {
+        const msg = res.data?.error ?? "Sign-in blocked by server security policy (HTTP 403).";
+        setError(msg);
+        void refreshSession();
+        toast({
+          title: "Sign-in blocked",
+          description: msg,
+          variant: "destructive",
+        });
+        return { ok: false, error: msg };
       }
 
       if (res.status === 429) {

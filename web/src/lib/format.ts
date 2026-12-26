@@ -134,6 +134,16 @@ export function isDemoFixtureHost(hostname: string): boolean {
   );
 }
 
+export function classifyServiceProbeStatus(
+  targetHost: string,
+  isDemo: boolean,
+  isSameOrigin: boolean,
+): "checking" | "online" | "demo" {
+  if (!isDemo) return "checking";
+  if (isDemoFixtureHost(targetHost)) return "demo";
+  return isSameOrigin ? "online" : "demo";
+}
+
 export function rewriteServiceUrl(rawUrl: string, windowHostname: string): string {
   try {
     const parsed = new URL(rawUrl);

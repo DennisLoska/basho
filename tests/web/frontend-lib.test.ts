@@ -3,6 +3,7 @@ import type { SystemSnapshot } from "@pelen/kit/system";
 import {
   actionStateVariant,
   checkStatusVariant,
+  classifyServiceProbeStatus,
   derivePostureSummary,
   deriveUpdatesSummary,
   formatDurationMs,
@@ -223,6 +224,17 @@ describe("web/src/lib/format", () => {
     expect(isDemoFixtureHost("[2001:db8::1]")).toBe(true);
     expect(isDemoFixtureHost("127.0.0.1")).toBe(false);
     expect(isDemoFixtureHost("100.64.0.5")).toBe(false);
+
+    // Non-demo services must never be suppressed from reachability probing even on RFC 5737 hosts.
+    expect(classifyServiceProbeStatus("198.51.100.42", false, false)).toBe("checking");
+    expect(classifyServiceProbeStatus("192.0.2.12", false, true)).toBe("checking");
+    expect(classifyServiceProbeStatus("localhost", false, true)).toBe("checking");
+
+    // Demo mode classifies fixture hosts and non-same-origin hosts as "demo", same-origin as "online".
+    expect(classifyServiceProbeStatus("198.51.100.42", true, false)).toBe("demo");
+    expect(classifyServiceProbeStatus("198.51.100.42", true, true)).toBe("demo");
+    expect(classifyServiceProbeStatus("localhost", true, true)).toBe("online");
+    expect(classifyServiceProbeStatus("localhost", true, false)).toBe("demo");
   });
 
   test("derives updates summary from both criterionId and live PostureCollector criterion facts", () => {
