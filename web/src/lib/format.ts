@@ -144,6 +144,17 @@ export function classifyServiceProbeStatus(
   return isSameOrigin ? "online" : "demo";
 }
 
+export function isSafeHttpUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export function rewriteServiceUrl(rawUrl: string, windowHostname: string): string {
   try {
     const parsed = new URL(rawUrl);
@@ -172,8 +183,11 @@ export function derivePostureSummary(view: SecurityViewDto): {
 } {
   const scan = view.latestScan;
   const checks = scan?.snapshot.checks ?? [];
+  const passCount = checks.filter((c) => c.status === "pass").length;
   const failCount = checks.filter((c) => c.status === "fail").length;
   const warnCount = checks.filter((c) => c.status === "warn").length;
+  const unknownCount = checks.filter((c) => c.status === "unknown").length;
+  const disabledCount = checks.filter((c) => c.status === "disabled").length;
   const findingCount = scan?.findings.length ?? 0;
   const verdict = scan?.verdict?.kind;
 
@@ -192,10 +206,20 @@ export function derivePostureSummary(view: SecurityViewDto): {
     };
   }
   if (scan) {
+    if (passCount > 0) {
+      return {
+        label: "HEALTHY",
+        tone: "normal",
+        subtext: `${checks.length} checks · ${findingCount} findings`,
+      };
+    }
     return {
-      label: "HEALTHY",
-      tone: "normal",
-      subtext: `${checks.length} checks · ${findingCount} findings`,
+      label: "DEGRADED",
+      tone: "warning",
+      subtext:
+        checks.length === 0
+          ? `0 active checks · ${findingCount} findings`
+          : `${unknownCount} unknown · ${disabledCount} disabled · 0 passing`,
     };
   }
   return {

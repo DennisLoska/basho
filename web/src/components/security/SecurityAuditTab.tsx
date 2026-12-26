@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show, type JSX } from "solid-js";
 import {
   Badge,
   Button,
@@ -51,19 +51,17 @@ function coverageBadgeVariant(coverage: Coverage): "success" | "warning" | "seco
 
 interface PostureCheckCardProps {
   check: PostureCheck;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   onInspectEvidence: (evidenceId: string) => void;
 }
 
 function PostureCheckCard(props: PostureCheckCardProps): JSX.Element {
-  const [open, setOpen] = createSignal(
-    props.check.status === "fail" || props.check.status === "warn",
-  );
-
   const coverageEntries = createMemo(() => Object.entries(props.check.sourceCoverage));
 
   return (
     <Card>
-      <Collapsible open={open()} onOpenChange={setOpen}>
+      <Collapsible open={props.open} onOpenChange={props.onOpenChange}>
         <CollapsibleTrigger class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg p-4 text-left transition-colors hover:bg-accent/40">
           <div class="flex min-w-0 flex-wrap items-center gap-2">
             <Badge variant={checkStatusVariant(props.check.status)} class="uppercase">
@@ -79,7 +77,7 @@ function PostureCheckCard(props: PostureCheckCardProps): JSX.Element {
           <IconChevronDown
             size={16}
             class={
-              open()
+              props.open
                 ? "shrink-0 rotate-180 text-muted-foreground transition-transform duration-150"
                 : "shrink-0 text-muted-foreground transition-transform duration-150"
             }
@@ -146,9 +144,41 @@ function PostureCheckCard(props: PostureCheckCardProps): JSX.Element {
 
 export function SecurityAuditTab(props: SecurityAuditTabProps): JSX.Element {
   const [inspectedEvidenceId, setInspectedEvidenceId] = createSignal<string | null>(null);
+  const [expanded, setExpanded] = createSignal<Set<string>>(new Set());
+  const seenCheckIds = new Set<string>();
 
   const activeView = createMemo(() => props.view ?? props.security.view());
   const latestScan = createMemo(() => activeView()?.latestScan ?? null);
+
+  createEffect(() => {
+    const checks = latestScan()?.snapshot.checks ?? [];
+    const toAutoExpand: string[] = [];
+    for (const check of checks) {
+      if (!seenCheckIds.has(check.id)) {
+        seenCheckIds.add(check.id);
+        if (check.status === "fail" || check.status === "warn") {
+          toAutoExpand.push(check.id);
+        }
+      }
+    }
+    if (toAutoExpand.length > 0) {
+      setExpanded((prev) => {
+        const next = new Set(prev);
+        for (const id of toAutoExpand) next.add(id);
+        return next;
+      });
+    }
+  });
+
+  const setCheckOpen = (id: string, open: boolean): void => {
+    setExpanded((prev) => {
+      if (prev.has(id) === open) return prev;
+      const next = new Set(prev);
+      if (open) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
 
   const evidenceMap = createMemo(() => {
     const map = new Map<string, Evidence>();
@@ -240,6 +270,8 @@ export function SecurityAuditTab(props: SecurityAuditTabProps): JSX.Element {
                   {(check) => (
                     <PostureCheckCard
                       check={check}
+                      open={expanded().has(check.id)}
+                      onOpenChange={(open) => setCheckOpen(check.id, open)}
                       onInspectEvidence={setInspectedEvidenceId}
                     />
                   )}

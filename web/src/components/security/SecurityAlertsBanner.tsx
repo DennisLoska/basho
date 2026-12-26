@@ -118,16 +118,14 @@ export function SecurityAlertsBanner(props: SecurityAlertsBannerProps): JSX.Elem
                   <AlertDescription class="mt-1 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                     <p class="text-foreground">{alert.summary}</p>
                     <div class="flex shrink-0 flex-wrap items-center gap-2">
-                      <Show when={alert.proposalId}>
-                        {(proposalId) => (
+                      <Show when={linkedProposal()}>
+                        {(proposal) => (
                           <Button
                             size="sm"
                             variant="destructive"
-                            onClick={() => jumpToProposal(proposalId())}
+                            onClick={() => jumpToProposal(proposal().id)}
                           >
-                            <span>
-                              {linkedProposal() ? "Review Proposal" : "Jump to Proposal"}
-                            </span>
+                            <span>Review Proposal</span>
                             <IconArrowRight size={14} />
                           </Button>
                         )}
@@ -187,6 +185,8 @@ export function SecurityAlertsBanner(props: SecurityAlertsBannerProps): JSX.Elem
         <div class="flex flex-col gap-2">
           <For each={secondaryAlerts()}>
             {(alert) => {
+              const linkedProposal = () =>
+                alert.proposalId ? pendingProposalsById().get(alert.proposalId) : undefined;
               const isDismissing = () => props.security.busyAction() === `dismiss:${alert.id}`;
               return (
                 <Alert variant={alert.severity === "warning" ? "warning" : "info"}>
@@ -207,12 +207,12 @@ export function SecurityAlertsBanner(props: SecurityAlertsBannerProps): JSX.Elem
                   <AlertDescription class="mt-1 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                     <p class="text-foreground">{alert.summary}</p>
                     <div class="flex shrink-0 flex-wrap items-center gap-2">
-                      <Show when={alert.proposalId}>
-                        {(proposalId) => (
+                      <Show when={linkedProposal()}>
+                        {(proposal) => (
                           <Button
                             size="sm"
                             variant="outline"
-                            onClick={() => jumpToProposal(proposalId())}
+                            onClick={() => jumpToProposal(proposal().id)}
                           >
                             <span>Jump to Proposal</span>
                             <IconArrowRight size={14} />

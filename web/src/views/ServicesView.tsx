@@ -15,7 +15,7 @@ import {
   Select,
   type DataTableColumn,
 } from "@pelen/kit/ui";
-import { classifyServiceProbeStatus, rewriteServiceUrl } from "../lib/format";
+import { classifyServiceProbeStatus, isSafeHttpUrl, rewriteServiceUrl } from "../lib/format";
 import { fetchServices } from "../lib/security-api";
 import type { ServiceEntryDto } from "../lib/types";
 
@@ -27,6 +27,7 @@ interface ServiceRow {
   description: string;
   rawUrl: string;
   resolvedUrl: string;
+  safeUrl: boolean;
   port: string;
   status: ProbeStatus;
 }
@@ -34,6 +35,7 @@ interface ServiceRow {
 const PROBE_TIMEOUT_MS = 2_500;
 
 function extractPort(url: string): string {
+  if (!isSafeHttpUrl(url)) return "-";
   try {
     const parsed = new URL(url);
     if (parsed.port) return parsed.port;
@@ -84,6 +86,10 @@ export function ServicesView(): JSX.Element {
 
     for (const svc of list) {
       const targetUrl = rewriteServiceUrl(svc.url, host);
+      if (!isSafeHttpUrl(targetUrl)) {
+        initial[svc.url] = "offline";
+        continue;
+      }
       const targetHost = extractHost(targetUrl);
       initial[svc.url] = classifyServiceProbeStatus(
         targetHost,
@@ -96,6 +102,7 @@ export function ServicesView(): JSX.Element {
     for (const svc of list) {
       if (initial[svc.url] !== "checking") continue;
       const targetUrl = rewriteServiceUrl(svc.url, host);
+      if (!isSafeHttpUrl(targetUrl)) continue;
       void (async () => {
         const itemAc = new AbortController();
         const timer = setTimeout(() => itemAc.abort(), PROBE_TIMEOUT_MS);
@@ -152,15 +159,20 @@ export function ServicesView(): JSX.Element {
   const rows = createMemo<ServiceRow[]>(() => {
     const host = typeof window !== "undefined" ? window.location.hostname : "localhost";
     const statuses = statusMap();
-    return services().map((svc) => ({
-      id: svc.url,
-      name: svc.name,
-      description: svc.description,
-      rawUrl: svc.url,
-      resolvedUrl: rewriteServiceUrl(svc.url, host),
-      port: extractPort(svc.url),
-      status: statuses[svc.url] ?? "checking",
-    }));
+    return services().map((svc) => {
+      const resolvedUrl = rewriteServiceUrl(svc.url, host);
+      const safeUrl = isSafeHttpUrl(resolvedUrl);
+      return {
+        id: svc.url,
+        name: svc.name,
+        description: svc.description,
+        rawUrl: svc.url,
+        resolvedUrl,
+        safeUrl,
+        port: safeUrl ? extractPort(resolvedUrl) : "-",
+        status: safeUrl ? (statuses[svc.url] ?? "checking") : "offline",
+      };
+    });
   });
 
   const filteredRows = createMemo(() => {
@@ -233,15 +245,25 @@ export function ServicesView(): JSX.Element {
       header: "Endpoint",
       accessor: (r) => r.resolvedUrl,
       cell: (r) => (
-        <a
-          href={r.resolvedUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          class="inline-flex items-center gap-1 font-mono text-xs text-primary hover:underline"
+        <Show
+          when={r.safeUrl}
+          fallback={
+            <span class="inline-flex items-center gap-1.5 font-mono text-xs text-muted-foreground">
+              <Badge variant="warning">Unsafe URL</Badge>
+              <span class="max-w-[200px] truncate">{r.resolvedUrl}</span>
+            </span>
+          }
         >
-          <span class="max-w-[240px] truncate">{r.resolvedUrl}</span>
-          <IconExternalLink size={12} />
-        </a>
+          <a
+            href={r.resolvedUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex items-center gap-1 font-mono text-xs text-primary hover:underline"
+          >
+            <span class="max-w-[240px] truncate">{r.resolvedUrl}</span>
+            <IconExternalLink size={12} />
+          </a>
+        </Show>
       ),
     },
   ];

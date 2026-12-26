@@ -32,11 +32,16 @@ interface ActionResultLike {
 }
 
 interface SecurityStoreLike {
+  session: Accessor<SecuritySessionDto | null>;
   view: Accessor<SecurityViewDto | null>;
   dot: Accessor<SecurityDotState>;
+  loading: Accessor<boolean>;
   error: Accessor<string | null>;
+  busy: Accessor<boolean>;
+  busyAction: Accessor<string | null>;
   authenticated: Accessor<boolean>;
   csrfToken: Accessor<string | null>;
+  nowTick: Accessor<number>;
   isDirty: (key: string) => boolean;
   draftMode: Accessor<LockdownMode>;
   setDraftMode: (mode: LockdownMode) => void;
@@ -48,11 +53,13 @@ interface SecurityStoreLike {
   setDraftChannel: (channel: AlertChannel) => void;
   refreshSession: () => Promise<SecuritySessionDto | null>;
   refreshStatus: () => Promise<SecurityViewDto | null>;
+  retry: () => Promise<SecurityViewDto | null>;
   triggerScan: () => Promise<ActionResultLike>;
   updateMode: (mode: LockdownMode) => Promise<ActionResultLike>;
   saveSettings: () => Promise<ActionResultLike>;
   sendTestAlert: (channel?: AlertChannel) => Promise<ActionResultLike>;
   approveProposal: (id: string, revision: number) => Promise<ActionResultLike>;
+  dismissAlert: (id: string) => Promise<ActionResultLike>;
   submitLogin: (token: string) => Promise<ActionResultLike>;
 }
 
@@ -174,7 +181,141 @@ describe("web/src raw HTML interactive control guard", () => {
 
 describe("web/src/stores/security hardening", () => {
   const originalFetch = globalThis.fetch;
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const originalEventSource = (globalThis as { EventSource?: unknown }).EventSource;
+  const originalDateNow = Date.now;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
   let disposers: Array<() => void> = [];
+
+  class MockEventSource {
+    static instances: MockEventSource[] = [];
+    readonly url: string;
+    closed = false;
+    private listeners = new Map<string, Set<(event?: unknown) => void>>();
+
+    constructor(url: string) {
+      this.url = url;
+      MockEventSource.instances.push(this);
+    }
+
+    addEventListener(type: string, fn: (event?: unknown) => void): void {
+      let set = this.listeners.get(type);
+      if (!set) {
+        set = new Set();
+        this.listeners.set(type, set);
+      }
+      set.add(fn);
+    }
+
+    removeEventListener(type: string, fn: (event?: unknown) => void): void {
+      this.listeners.get(type)?.delete(fn);
+    }
+
+    emit(type: string, event?: unknown): void {
+      for (const fn of [...(this.listeners.get(type) ?? [])]) {
+        fn(event);
+      }
+    }
+
+    close(): void {
+      this.closed = true;
+    }
+  }
+
+  function installMockBrowser() {
+    MockEventSource.instances = [];
+    const listeners = new Map<string, Set<(event?: unknown) => void>>();
+    const replaceStateCalls: string[] = [];
+    const pushStateCalls: string[] = [];
+
+    const mockWin = {
+      location: { pathname: "/security" },
+      history: {
+        replaceState(_state: unknown, _title: string, url?: string | URL | null) {
+          if (url !== undefined && url !== null) replaceStateCalls.push(String(url));
+        },
+        pushState(_state: unknown, _title: string, url?: string | URL | null) {
+          if (url !== undefined && url !== null) pushStateCalls.push(String(url));
+        },
+      },
+      addEventListener(type: string, fn: (event?: unknown) => void) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: (event?: unknown) => void) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatch(type: string, event?: unknown) {
+        for (const fn of [...(listeners.get(type) ?? [])]) {
+          fn(event);
+        }
+      },
+      listenerCount(type: string): number {
+        return listeners.get(type)?.size ?? 0;
+      },
+      replaceStateCalls,
+      pushStateCalls,
+    };
+
+    (globalThis as { window?: unknown }).window = mockWin;
+    (globalThis as { EventSource?: unknown }).EventSource = MockEventSource;
+    return mockWin;
+  }
+
+  function installFakeTimers() {
+    let nextId = 1;
+    const timeouts = new Map<number, { delay: number; fn: () => void }>();
+    const intervals = new Map<number, { delay: number; fn: () => void }>();
+    const scheduledTimeoutDelays: number[] = [];
+
+    globalThis.setTimeout = ((fn: () => void, delay = 0) => {
+      const id = nextId++;
+      timeouts.set(id, { delay, fn });
+      scheduledTimeoutDelays.push(delay);
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+
+    globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+      timeouts.delete(id as unknown as number);
+    }) as typeof clearTimeout;
+
+    globalThis.setInterval = ((fn: () => void, delay = 0) => {
+      const id = nextId++;
+      intervals.set(id, { delay, fn });
+      return id as unknown as ReturnType<typeof setInterval>;
+    }) as typeof setInterval;
+
+    globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
+      intervals.delete(id as unknown as number);
+    }) as typeof clearInterval;
+
+    return {
+      timeouts,
+      intervals,
+      scheduledTimeoutDelays,
+      runNextTimeout(): number | null {
+        const entry = timeouts.entries().next();
+        if (entry.done) return null;
+        const [id, item] = entry.value;
+        timeouts.delete(id);
+        item.fn();
+        return item.delay;
+      },
+    };
+  }
+
+  async function flushMicrotasks(turns = 6): Promise<void> {
+    for (let i = 0; i < turns; i += 1) {
+      await Promise.resolve();
+    }
+  }
 
   function mockFetch(
     handler: (input: string | URL | Request, init?: RequestInit) => Promise<Response> | Response,
@@ -207,6 +348,21 @@ describe("web/src/stores/security hardening", () => {
     for (const d of disposers) d();
     disposers = [];
     globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+    if (originalEventSource === undefined) {
+      delete (globalThis as { EventSource?: unknown }).EventSource;
+    } else {
+      (globalThis as { EventSource?: unknown }).EventSource = originalEventSource;
+    }
+    Date.now = originalDateNow;
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
   });
 
   test("delayed refreshStatus does not overwrite a fresh mutation or 409 conflict view", async () => {
@@ -690,5 +846,464 @@ describe("web/src/stores/security hardening", () => {
     expect(store.dot()).toEqual({ active: false, count: 0 });
     expect(store.csrfToken()).toBeNull();
     expect(store.isDirty("scanIntervalMinutes")).toBe(true);
+  });
+
+  test("mounting directly on /security performs a single status hydration and opens one /sse/security stream", async () => {
+    installMockBrowser();
+    let sessionCalls = 0;
+    let statusCalls = 0;
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        sessionCalls += 1;
+        return jsonResponse(makeSession());
+      }
+      if (url === "/api/security/status") {
+        statusCalls += 1;
+        return jsonResponse(makeView({ hostLabel: "direct-mount-host" }));
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store } = createTestStore("/security");
+    await flushMicrotasks();
+
+    expect(sessionCalls).toBe(1);
+    expect(statusCalls).toBe(1);
+    expect(store.view()?.hostLabel).toBe("direct-mount-host");
+    expect(store.loading()).toBe(false);
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(MockEventSource.instances[0]!.url).toBe("/sse/security");
+    expect(MockEventSource.instances[0]!.closed).toBe(false);
+  });
+
+  test("SSE security event triggers a single debounced status refresh", async () => {
+    installMockBrowser();
+    const timers = installFakeTimers();
+    let statusCalls = 0;
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        return jsonResponse(makeSession());
+      }
+      if (url === "/api/security/status") {
+        statusCalls += 1;
+        return jsonResponse(makeView({ hostLabel: `status-${statusCalls}` }));
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store } = createTestStore("/security");
+    await flushMicrotasks();
+    expect(statusCalls).toBe(1);
+    expect(MockEventSource.instances).toHaveLength(1);
+
+    const es = MockEventSource.instances[0]!;
+    es.emit("security");
+    es.emit("security");
+    es.emit("security");
+
+    // Still 1 status call before debounce timer fires, and only 1 active debounce timeout.
+    expect(statusCalls).toBe(1);
+    expect(timers.timeouts.size).toBe(1);
+
+    const delay = timers.runNextTimeout();
+    expect(delay).toBe(150);
+    await flushMicrotasks();
+
+    expect(statusCalls).toBe(2);
+    expect(store.view()?.hostLabel).toBe("status-2");
+  });
+
+  test("SSE error probes session, reconnects with exponential backoff, and stops on expiry", async () => {
+    const win = installMockBrowser();
+    const timers = installFakeTimers();
+    let authenticated = true;
+    let sessionProbes = 0;
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        sessionProbes += 1;
+        return jsonResponse(
+          makeSession({
+            authenticated,
+            canMutate: authenticated,
+            csrfToken: authenticated ? "csrf-1" : null,
+            expiresAt: authenticated ? Date.now() + 60_000 : null,
+          }),
+        );
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView({ hostLabel: "sse-backoff-host" }));
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store } = createTestStore("/security");
+    await flushMicrotasks();
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(sessionProbes).toBe(1);
+
+    // First SSE error while still authenticated -> probe + 1000ms backoff reconnect.
+    MockEventSource.instances[0]!.emit("error");
+    expect(MockEventSource.instances[0]!.closed).toBe(true);
+    await flushMicrotasks();
+    expect(sessionProbes).toBe(2);
+    expect(timers.timeouts.size).toBe(1);
+    expect(timers.runNextTimeout()).toBe(1_000);
+    expect(MockEventSource.instances).toHaveLength(2);
+
+    // Second SSE error while still authenticated -> probe + 2000ms backoff reconnect.
+    MockEventSource.instances[1]!.emit("error");
+    expect(MockEventSource.instances[1]!.closed).toBe(true);
+    await flushMicrotasks();
+    expect(sessionProbes).toBe(3);
+    expect(timers.timeouts.size).toBe(1);
+    expect(timers.runNextTimeout()).toBe(2_000);
+    expect(MockEventSource.instances).toHaveLength(3);
+
+    // Third SSE error after session expired -> stops reconnecting and redirects to login.
+    authenticated = false;
+    MockEventSource.instances[2]!.emit("error");
+    expect(MockEventSource.instances[2]!.closed).toBe(true);
+    await flushMicrotasks();
+
+    expect(sessionProbes).toBe(4);
+    expect(store.authenticated()).toBe(false);
+    expect(store.view()).toBeNull();
+    expect(timers.timeouts.size).toBe(0);
+    expect(MockEventSource.instances).toHaveLength(3);
+    expect(win.replaceStateCalls).toContain("/security/login");
+  });
+
+  test("pagehide followed by persisted pageshow revalidates session, restarts countdown, and reconnects SSE", async () => {
+    const win = installMockBrowser();
+    const timers = installFakeTimers();
+    let sessionCalls = 0;
+    let statusCalls = 0;
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        sessionCalls += 1;
+        return jsonResponse(makeSession({ csrfToken: `csrf-${sessionCalls}` }));
+      }
+      if (url === "/api/security/status") {
+        statusCalls += 1;
+        return jsonResponse(makeView({ hostLabel: `host-${statusCalls}` }));
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store, dispose } = createTestStore("/security");
+    await flushMicrotasks();
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(MockEventSource.instances[0]!.closed).toBe(false);
+    expect(timers.intervals.size).toBe(1);
+    expect(sessionCalls).toBe(1);
+    expect(statusCalls).toBe(1);
+
+    // Entering bfcache closes SSE and pauses countdown timer.
+    win.dispatch("pagehide", { persisted: true });
+    expect(MockEventSource.instances[0]!.closed).toBe(true);
+    expect(timers.intervals.size).toBe(0);
+
+    // Non-persisted pageshow is ignored.
+    win.dispatch("pageshow", { persisted: false });
+    await flushMicrotasks();
+    expect(sessionCalls).toBe(1);
+    expect(MockEventSource.instances).toHaveLength(1);
+
+    // Restoring from bfcache revalidates session, restarts countdown, and opens a fresh EventSource.
+    win.dispatch("pageshow", { persisted: true });
+    await flushMicrotasks();
+    expect(sessionCalls).toBe(2);
+    expect(store.csrfToken()).toBe("csrf-2");
+    expect(timers.intervals.size).toBe(1);
+    expect(MockEventSource.instances).toHaveLength(2);
+    expect(MockEventSource.instances[1]!.closed).toBe(false);
+    expect(statusCalls).toBe(2);
+
+    // Cleanup removes window listeners.
+    dispose();
+    expect(win.listenerCount("pageshow")).toBe(0);
+    expect(win.listenerCount("pagehide")).toBe(0);
+    expect(MockEventSource.instances[1]!.closed).toBe(true);
+  });
+
+  test("expired expiresAt on returning to or leaving /security clears cached view and csrfToken before rendering or opening SSE", async () => {
+    const win = installMockBrowser();
+    let nowMs = 1_800_000_000_000;
+    Date.now = () => nowMs;
+
+    const revalidateDeferred = deferred<Response>();
+    let sessionCalls = 0;
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        sessionCalls += 1;
+        if (sessionCalls === 1) {
+          return jsonResponse(
+            makeSession({
+              csrfToken: "csrf-initial",
+              expiresAt: nowMs + 10_000,
+            }),
+          );
+        }
+        return revalidateDeferred.promise;
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView({ hostLabel: "cached-host" }));
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store, setPath } = createTestStore("/security");
+    await flushMicrotasks();
+    expect(store.view()?.hostLabel).toBe("cached-host");
+    expect(store.csrfToken()).toBe("csrf-initial");
+    expect(MockEventSource.instances).toHaveLength(1);
+
+    // Leave /security while session is still valid -> SSE closes, cached view stays.
+    setPath("/services");
+    expect(MockEventSource.instances[0]!.closed).toBe(true);
+    expect(store.view()?.hostLabel).toBe("cached-host");
+
+    // Advance past expiresAt and return to /security.
+    nowMs += 20_000;
+    setPath("/security");
+
+    // Immediately before refreshSession resolves: cached view & csrfToken are cleared and SSE is NOT opened.
+    expect(store.view()).toBeNull();
+    expect(store.csrfToken()).toBeNull();
+    expect(store.authenticated()).toBe(false);
+    expect(store.loading()).toBe(true);
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(sessionCalls).toBe(2);
+
+    revalidateDeferred.resolve(
+      jsonResponse(
+        makeSession({
+          authenticated: false,
+          canMutate: false,
+          csrfToken: null,
+          expiresAt: null,
+        }),
+      ),
+    );
+    await flushMicrotasks();
+
+    expect(store.authenticated()).toBe(false);
+    expect(store.view()).toBeNull();
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(win.replaceStateCalls).toContain("/security/login");
+
+    // Also verify leaving /security when session is already expired clears cached view/csrfToken and revalidates.
+    const leaveRevalidate = deferred<Response>();
+    let leaveSessionCalls = 0;
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        leaveSessionCalls += 1;
+        if (leaveSessionCalls === 1) {
+          return jsonResponse(makeSession({ csrfToken: "csrf-leave", expiresAt: nowMs + 5_000 }));
+        }
+        return leaveRevalidate.promise;
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView({ hostLabel: "leave-cached-host" }));
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const second = createTestStore("/security");
+    await flushMicrotasks();
+    expect(second.store.view()?.hostLabel).toBe("leave-cached-host");
+    expect(second.store.csrfToken()).toBe("csrf-leave");
+
+    nowMs += 10_000;
+    second.setPath("/services");
+
+    expect(second.store.view()).toBeNull();
+    expect(second.store.csrfToken()).toBeNull();
+    expect(leaveSessionCalls).toBe(2);
+
+    leaveRevalidate.resolve(
+      jsonResponse(makeSession({ authenticated: false, canMutate: false, csrfToken: null, expiresAt: null })),
+    );
+    await flushMicrotasks();
+    expect(second.store.authenticated()).toBe(false);
+  });
+
+  test("out-of-order concurrent mutations keep newer view, dot, and csrfToken while tracking accurate busy() state", async () => {
+    const firstMutation = deferred<Response>();
+    const secondMutation = deferred<Response>();
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        return jsonResponse(makeSession({ csrfToken: "csrf-initial" }));
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView({ hostLabel: "initial-host" }));
+      }
+      if (url === "/security/scan") {
+        return firstMutation.promise;
+      }
+      if (url === "/security/alerts/a1/dismiss") {
+        return secondMutation.promise;
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store } = createTestStore();
+    await store.refreshSession();
+    await store.refreshStatus();
+    expect(store.busy()).toBe(false);
+
+    const p1 = store.triggerScan();
+    expect(store.busy()).toBe(true);
+    expect(store.busyAction()).toBe("scan");
+
+    const p2 = store.dismissAlert("a1");
+    expect(store.busy()).toBe(true);
+    expect(store.busyAction()).toBe("dismiss:a1");
+
+    // Newer mutation (p2) resolves FIRST.
+    secondMutation.resolve(
+      jsonResponse({
+        ok: true,
+        message: "Alert dismissed",
+        csrfToken: "csrf-newer",
+        dot: { active: true, severity: "warning", count: 1 },
+        view: makeView({ hostLabel: "newer-mutation-view" }),
+      }),
+    );
+    const r2 = await p2;
+    expect(r2.ok).toBe(true);
+    expect(store.view()?.hostLabel).toBe("newer-mutation-view");
+    expect(store.csrfToken()).toBe("csrf-newer");
+    expect(store.dot()).toEqual({ active: true, severity: "warning", count: 1 });
+    // First mutation is still in flight -> busy() MUST remain true!
+    expect(store.busy()).toBe(true);
+    expect(store.busyAction()).toBe("scan");
+
+    // Older mutation (p1) resolves SECOND -> MUST NOT overwrite newer view, dot, or csrfToken!
+    firstMutation.resolve(
+      jsonResponse({
+        ok: true,
+        message: "Scan queued",
+        csrfToken: "csrf-older",
+        dot: { active: true, severity: "critical", count: 9 },
+        view: makeView({ hostLabel: "older-mutation-view" }),
+      }),
+    );
+    const r1 = await p1;
+    expect(r1.ok).toBe(true);
+    expect(store.view()?.hostLabel).toBe("newer-mutation-view");
+    expect(store.csrfToken()).toBe("csrf-newer");
+    expect(store.dot()).toEqual({ active: true, severity: "warning", count: 1 });
+    expect(store.busy()).toBe(false);
+    expect(store.busyAction()).toBeNull();
+  });
+
+  test("delayed login completion after store disposal does not mutate state, emit toasts, or navigate", async () => {
+    const win = installMockBrowser();
+    const delayedLogin = deferred<Response>();
+    let loginSignal: AbortSignal | undefined;
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        return jsonResponse(
+          makeSession({ authenticated: false, canMutate: false, csrfToken: null, expiresAt: null }),
+        );
+      }
+      if (url === "/api/security/login") {
+        loginSignal = init?.signal ?? undefined;
+        return delayedLogin.promise;
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store, dispose } = createTestStore("/security/login");
+    await flushMicrotasks();
+    win.replaceStateCalls.length = 0;
+
+    const loginPromise = store.submitLogin("valid-token");
+    expect(loginSignal).toBeDefined();
+    expect(loginSignal?.aborted).toBe(false);
+
+    dispose();
+    expect(loginSignal?.aborted).toBe(true);
+
+    delayedLogin.resolve(
+      jsonResponse({
+        ok: true,
+        authenticated: true,
+        csrfToken: "zombie-csrf",
+        expiresAt: Date.now() + 60_000,
+        view: makeView({ hostLabel: "zombie-login-view" }),
+        dot: { active: true, severity: "info", count: 1 },
+      }),
+    );
+
+    const res = await loginPromise;
+    await flushMicrotasks();
+
+    expect(res.ok).toBe(false);
+    expect(store.authenticated()).toBe(false);
+    expect(store.view()).toBeNull();
+    expect(store.csrfToken()).toBeNull();
+    expect(recordedToasts).toEqual([]);
+    expect(win.replaceStateCalls).toEqual([]);
+  });
+
+  test("retry() runs refreshSession() before refreshStatus() and recovers after initial session failure", async () => {
+    const callOrder: string[] = [];
+    let failSession = true;
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        callOrder.push("session");
+        if (failSession) {
+          return Promise.reject(new Error("Session endpoint offline"));
+        }
+        return jsonResponse(makeSession({ csrfToken: "csrf-recovered" }));
+      }
+      if (url === "/api/security/status") {
+        callOrder.push("status");
+        return jsonResponse(makeView({ hostLabel: "recovered-host" }));
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store } = createTestStore("/security");
+    await flushMicrotasks();
+
+    expect(store.authenticated()).toBe(false);
+    expect(store.view()).toBeNull();
+    expect(store.loading()).toBe(false);
+    expect(store.error()).toBe("Session endpoint offline");
+    expect(callOrder).toEqual(["session"]);
+
+    callOrder.length = 0;
+    failSession = false;
+
+    const recovered = await store.retry();
+    await flushMicrotasks();
+
+    expect(callOrder).toEqual(["session", "status"]);
+    expect(recovered?.hostLabel).toBe("recovered-host");
+    expect(store.authenticated()).toBe(true);
+    expect(store.csrfToken()).toBe("csrf-recovered");
+    expect(store.view()?.hostLabel).toBe("recovered-host");
+    expect(store.error()).toBeNull();
+    expect(store.loading()).toBe(false);
   });
 });

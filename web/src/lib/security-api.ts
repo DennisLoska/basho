@@ -40,10 +40,11 @@ export async function fetchServices(forceRefresh = false): Promise<ServicesRespo
   return (await res.json()) as ServicesResponseDto;
 }
 
-export async function fetchSecuritySession(): Promise<SecuritySessionDto> {
+export async function fetchSecuritySession(signal?: AbortSignal): Promise<SecuritySessionDto> {
   const res = await fetch("/api/security/session", {
     credentials: "same-origin",
     headers: { Accept: "application/json" },
+    ...(signal ? { signal } : {}),
   });
   if (!res.ok) {
     throw new Error(`Failed to fetch security session (HTTP ${res.status})`);
@@ -63,7 +64,10 @@ export async function fetchSecurityStatus(
   return { status: res.status, ok: res.ok, data };
 }
 
-export async function loginSecurity(token: string): Promise<ApiResult<SecurityLoginResponseDto>> {
+export async function loginSecurity(
+  token: string,
+  signal?: AbortSignal,
+): Promise<ApiResult<SecurityLoginResponseDto>> {
   const res = await fetch("/api/security/login", {
     method: "POST",
     credentials: "same-origin",
@@ -72,6 +76,7 @@ export async function loginSecurity(token: string): Promise<ApiResult<SecurityLo
       Accept: "application/json",
     },
     body: JSON.stringify({ token }),
+    ...(signal ? { signal } : {}),
   });
   const retryAfterSec = parseRetryAfterSec(res);
   const data = await parseJsonSafe<SecurityLoginResponseDto>(res);
@@ -87,6 +92,7 @@ export async function postSecurityMutation(
   path: string,
   fields: Record<string, string>,
   csrfToken: string | null,
+  signal?: AbortSignal,
 ): Promise<ApiResult<SecurityMutationResponseDto>> {
   const params = new URLSearchParams(fields);
   if (csrfToken) {
@@ -104,6 +110,7 @@ export async function postSecurityMutation(
     credentials: "same-origin",
     headers,
     body: params.toString(),
+    ...(signal ? { signal } : {}),
   });
   const retryAfterSec = parseRetryAfterSec(res);
   const data = await parseJsonSafe<SecurityMutationResponseDto>(res);

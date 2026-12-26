@@ -20,11 +20,19 @@ import { formatUptimeSec } from "../lib/format";
 
 export interface ResourcesViewProps {
   telemetry: SystemTelemetryController;
+  reconnecting?: boolean;
+  streamError?: string | null;
   demo?: boolean;
 }
 
 export function ResourcesView(props: ResourcesViewProps): JSX.Element {
   const snap = () => props.telemetry.snapshot();
+  const isReconnecting = () =>
+    !props.telemetry.paused() && (props.reconnecting === true || Boolean(props.telemetry.error()));
+  const activeErrorMessage = () => {
+    if (props.telemetry.paused()) return null;
+    return props.streamError ?? props.telemetry.error()?.message ?? null;
+  };
 
   return (
     <div class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6">
@@ -47,8 +55,20 @@ export function ResourcesView(props: ResourcesViewProps): JSX.Element {
         }
         actions={
           <>
-            <Badge variant={props.telemetry.paused() ? "secondary" : "success"}>
-              {props.telemetry.paused() ? "Paused" : "Live"}
+            <Badge
+              variant={
+                props.telemetry.paused()
+                  ? "secondary"
+                  : isReconnecting()
+                    ? "warning"
+                    : "success"
+              }
+            >
+              {props.telemetry.paused()
+                ? "Paused"
+                : isReconnecting()
+                  ? "Reconnecting"
+                  : "Live"}
             </Badge>
             <Button
               variant="outline"
@@ -74,12 +94,12 @@ export function ResourcesView(props: ResourcesViewProps): JSX.Element {
         }
       />
 
-      <Show when={props.telemetry.error()}>
-        {(err) => (
+      <Show when={activeErrorMessage()}>
+        {(msg) => (
           <Alert variant="warning" class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex flex-col gap-1">
               <AlertTitle>Telemetry stream reconnecting</AlertTitle>
-              <AlertDescription>{err().message}</AlertDescription>
+              <AlertDescription>{msg()}</AlertDescription>
             </div>
             <Button
               variant="outline"

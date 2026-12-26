@@ -13,12 +13,16 @@ import {
   isDemoFixtureHost,
   isLanBoundExposure,
   isLoopbackAddress,
+  isSafeHttpUrl,
   reachabilityVariant,
   rewriteServiceUrl,
   severityBadgeVariant,
 } from "../../web/src/lib/format";
 import { loginSecurity, postSecurityMutation } from "../../web/src/lib/security-api";
-import { createReconnectingTelemetryClient } from "../../web/src/lib/telemetry";
+import {
+  createReconnectingTelemetryClient,
+  type ReconnectingTelemetryState,
+} from "../../web/src/lib/telemetry";
 import type { ExposureEntry, SecurityViewDto } from "../../web/src/lib/types";
 
 function makeBaseView(overrides: Partial<SecurityViewDto> = {}): SecurityViewDto {
@@ -159,6 +163,21 @@ describe("web/src/lib/format", () => {
       "https://grafana.internal/dash",
     );
     expect(rewriteServiceUrl("not a url", "100.64.0.5")).toBe("not a url");
+  });
+
+  test("isSafeHttpUrl accepts only http and https URLs and rejects javascript, data, file, and invalid URLs", () => {
+    expect(isSafeHttpUrl("http://localhost:8188")).toBe(true);
+    expect(isSafeHttpUrl("https://studio.tailnet.ts.net:8443/ui?tab=1")).toBe(true);
+    expect(isSafeHttpUrl("  HTTP://127.0.0.1:6969/  ")).toBe(true);
+
+    expect(isSafeHttpUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafeHttpUrl("JAVASCRIPT:alert(document.cookie)")).toBe(false);
+    expect(isSafeHttpUrl("data:text/html,<script>alert(1)</script>")).toBe(false);
+    expect(isSafeHttpUrl("file:///etc/passwd")).toBe(false);
+    expect(isSafeHttpUrl("ftp://192.168.1.10/pub")).toBe(false);
+    expect(isSafeHttpUrl("//evil.example/path")).toBe(false);
+    expect(isSafeHttpUrl("")).toBe(false);
+    expect(isSafeHttpUrl("not-a-url")).toBe(false);
   });
 
   test("identifies loopback addresses, LAN-bound exposures, and RFC 5737 demo fixture hosts", () => {
@@ -466,6 +485,60 @@ describe("web/src/lib/format", () => {
     });
     expect(derivePostureSummary(alertBreachView).label).toBe("BREACH");
     expect(derivePostureSummary(alertBreachView).tone).toBe("critical");
+
+    // Disabled/unknown-only scans (or empty check lists) must NOT report HEALTHY.
+    const disabledUnknownOnlyView = makeBaseView({
+      latestScan: {
+        ...healthyView.latestScan!,
+        snapshot: {
+          id: "snap-degraded",
+          capturedAt: 1,
+          checks: [
+            {
+              id: "firewall_ufw",
+              category: "firewall",
+              title: "UFW",
+              status: "disabled",
+              summary: "Disabled by operator",
+              evidenceIds: [],
+              sourceCoverage: {},
+            },
+            {
+              id: "ssh_hardening",
+              category: "auth",
+              title: "SSH",
+              status: "unknown",
+              summary: "Collector unavailable",
+              evidenceIds: [],
+              sourceCoverage: { sshd: "unavailable" },
+            },
+          ],
+          evidence: [],
+        },
+        verdict: { kind: "healthy", confidence: 0.5, summary: "No findings" },
+      },
+    });
+    const degradedSummary = derivePostureSummary(disabledUnknownOnlyView);
+    expect(degradedSummary.label).not.toBe("HEALTHY");
+    expect(degradedSummary.label).toBe("DEGRADED");
+    expect(degradedSummary.tone).toBe("warning");
+    expect(degradedSummary.subtext).toContain("1 unknown");
+    expect(degradedSummary.subtext).toContain("1 disabled");
+
+    const emptyChecksView = makeBaseView({
+      latestScan: {
+        ...healthyView.latestScan!,
+        snapshot: {
+          id: "snap-empty",
+          capturedAt: 1,
+          checks: [],
+          evidence: [],
+        },
+      },
+    });
+    const emptySummary = derivePostureSummary(emptyChecksView);
+    expect(emptySummary.label).toBe("DEGRADED");
+    expect(emptySummary.tone).toBe("warning");
   });
 
   test("maps severity, check status, reachability, and action state to badge variants", () => {
@@ -596,6 +669,81 @@ describe("web/src/lib/telemetry", () => {
     expect(empty).toEqual([]);
     expect(streamCalls).toBe(1);
     expect(sleepCalls).toBe(1);
+  });
+
+  test("onStateChange reports reconnecting error on stream drop and clears on snapshot recovery or abort", async () => {
+    const states: ReconnectingTelemetryState[] = [];
+    let attempt = 0;
+
+    const client = createReconnectingTelemetryClient({
+      baseClient: {
+        async snapshot() {
+          return makeSnapshot(1);
+        },
+        async *stream() {
+          attempt += 1;
+          if (attempt === 1) {
+            throw new Error("SSE stream dropped");
+          }
+          if (attempt === 2) {
+            yield makeSnapshot(100);
+            // Stream ends cleanly without throwing (server EOF)
+            return;
+          }
+          yield makeSnapshot(200);
+        },
+      },
+      initialDelayMs: 500,
+      maxDelayMs: 2_000,
+      sleep: async () => {},
+      onStateChange: (state) => {
+        states.push({ ...state });
+      },
+    });
+
+    const ac = new AbortController();
+    const received: number[] = [];
+    for await (const snap of client.stream!(ac.signal)) {
+      received.push(snap.timestamp);
+      if (received.length === 2) ac.abort();
+    }
+
+    expect(received).toEqual([100, 200]);
+    expect(states).toEqual([
+      { reconnecting: true, error: "SSE stream dropped" },
+      { reconnecting: false, error: null },
+      { reconnecting: true, error: "Telemetry stream ended. Reconnecting..." },
+      { reconnecting: false, error: null },
+    ]);
+
+    // Pausing/aborting during backoff must also clear reconnecting state.
+    const abortStates: ReconnectingTelemetryState[] = [];
+    const abortAc = new AbortController();
+    const abortClient = createReconnectingTelemetryClient({
+      baseClient: {
+        async snapshot() {
+          return makeSnapshot(1);
+        },
+        async *stream() {
+          throw new Error("connection lost");
+        },
+      },
+      initialDelayMs: 500,
+      sleep: async () => {
+        abortAc.abort();
+      },
+      onStateChange: (state) => {
+        abortStates.push({ ...state });
+      },
+    });
+
+    for await (const _snap of abortClient.stream!(abortAc.signal)) {
+      // no snapshots expected
+    }
+    expect(abortStates).toEqual([
+      { reconnecting: true, error: "connection lost" },
+      { reconnecting: false, error: null },
+    ]);
   });
 });
 

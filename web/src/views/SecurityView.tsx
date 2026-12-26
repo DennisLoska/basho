@@ -80,8 +80,8 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
     () => exposure().filter((entry) => isLanBoundExposure(entry)).length,
   );
 
-  const signalEventsCount = createMemo(
-    () => (view()?.events ?? []).filter((ev) => !ev.isNoise).length,
+  const signalEventsCount = createMemo(() =>
+    (view()?.hourly ?? []).reduce((acc, b) => acc + b.signal, 0),
   );
 
   const findingsCount = createMemo(() => view()?.latestScan?.findings.length ?? 0);
@@ -193,7 +193,7 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => void props.security.refreshStatus()}
+              onClick={() => void props.security.retry()}
             >
               <IconRefresh size={14} />
               <span>Retry</span>

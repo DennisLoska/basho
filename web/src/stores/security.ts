@@ -4,6 +4,7 @@ import {
   createSignal,
   onCleanup,
   onMount,
+  untrack,
   type Accessor,
 } from "solid-js";
 import { toast } from "@pelen/kit/ui";
@@ -47,6 +48,7 @@ export interface SecurityStore {
   dot: Accessor<SecurityDotState>;
   loading: Accessor<boolean>;
   error: Accessor<string | null>;
+  busy: Accessor<boolean>;
   busyAction: Accessor<string | null>;
   authenticated: Accessor<boolean>;
   canMutate: Accessor<boolean>;
@@ -68,6 +70,7 @@ export interface SecurityStore {
   resetSettingsDraft: () => void;
   refreshSession: () => Promise<SecuritySessionDto | null>;
   refreshStatus: () => Promise<SecurityViewDto | null>;
+  retry: () => Promise<SecurityViewDto | null>;
   triggerScan: () => Promise<ActionResult>;
   updateMode: (mode: LockdownMode) => Promise<ActionResult>;
   saveSettings: (input?: SaveSettingsInput) => Promise<ActionResult>;
@@ -114,13 +117,21 @@ function deriveDotFromView(view: SecurityViewDto | null): SecurityDotState {
   return { active: true, severity, count };
 }
 
+function isSessionExpired(sess: SecuritySessionDto | null): boolean {
+  return Boolean(
+    sess && sess.authenticated && sess.expiresAt !== null && Date.now() >= sess.expiresAt,
+  );
+}
+
 export function createSecurityStore(activePath: Accessor<string>): SecurityStore {
   const [session, setSession] = createSignal<SecuritySessionDto | null>(null);
   const [view, setView] = createSignal<SecurityViewDto | null>(null);
   const [dot, setDot] = createSignal<SecurityDotState>({ active: false, count: 0 });
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
+  const [pendingMutationCount, setPendingMutationCount] = createSignal(0);
   const [busyAction, setBusyAction] = createSignal<string | null>(null);
+  const [sseReconnectNonce, setSseReconnectNonce] = createSignal(0);
 
   const [nowTick, setNowTick] = createSignal<number>(Date.now());
   const [clockOffsetMs, setClockOffsetMs] = createSignal<number>(0);
@@ -132,6 +143,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     createSignal<Record<CriterionId, boolean>>(defaultCriteria());
   const [draftChannel, setDraftChannelSignal] = createSignal<AlertChannel>("in-app");
 
+  const busy = createMemo(() => pendingMutationCount() > 0);
   const authenticated = createMemo(() => session()?.authenticated === true);
   const canMutate = createMemo(() => session()?.canMutate === true);
   const csrfToken = createMemo(() => session()?.csrfToken ?? null);
@@ -224,16 +236,62 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     }
   };
 
+  let disposed = false;
   let viewRevision = 0;
   let authGeneration = 0;
   let sessionSeq = 0;
-  let busySeq = 0;
+  let loginSeq = 0;
+  let mutationSeq = 0;
+  let latestAppliedMutationSeq = 0;
+  let busyIdSeq = 0;
+  const activeBusyEntries: Array<{ id: number; actionKey: string }> = [];
   let statusAbortController: AbortController | null = null;
+  let sessionAbortController: AbortController | null = null;
+  let loginAbortController: AbortController | null = null;
+  const mutationAbortControllers = new Set<AbortController>();
   let authStopped = false;
   let statusInFlight: Promise<SecurityViewDto | null> | null = null;
   let statusRunSeq = 0;
   let statusInFlightId = 0;
   let pendingStatusRefresh = false;
+  let tickTimer: ReturnType<typeof setInterval> | null = null;
+
+  const stopClockTimer = (): void => {
+    if (tickTimer !== null) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+  };
+
+  const startClockTimer = (): void => {
+    if (typeof window === "undefined" || disposed) return;
+    stopClockTimer();
+    setNowTick(Date.now());
+    tickTimer = setInterval(() => {
+      setNowTick(Date.now());
+    }, CLOCK_TICK_MS);
+  };
+
+  const beginBusy = (actionKey: string): number => {
+    const id = ++busyIdSeq;
+    activeBusyEntries.push({ id, actionKey });
+    setPendingMutationCount(activeBusyEntries.length);
+    setBusyAction(actionKey);
+    return id;
+  };
+
+  const endBusy = (id: number): void => {
+    const idx = activeBusyEntries.findIndex((entry) => entry.id === id);
+    if (idx !== -1) {
+      activeBusyEntries.splice(idx, 1);
+    }
+    setPendingMutationCount(activeBusyEntries.length);
+    setBusyAction(
+      activeBusyEntries.length > 0
+        ? activeBusyEntries[activeBusyEntries.length - 1]!.actionKey
+        : null,
+    );
+  };
 
   const abortStatusFetch = (): void => {
     if (statusAbortController) {
@@ -254,6 +312,21 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
   };
 
   onCleanup(() => {
+    disposed = true;
+    loginSeq += 1;
+    stopClockTimer();
+    if (loginAbortController) {
+      loginAbortController.abort();
+      loginAbortController = null;
+    }
+    if (sessionAbortController) {
+      sessionAbortController.abort();
+      sessionAbortController = null;
+    }
+    for (const controller of mutationAbortControllers) {
+      controller.abort();
+    }
+    mutationAbortControllers.clear();
     invalidateStatusAndStopAuth();
   });
 
@@ -293,7 +366,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
   };
 
   const refreshStatus = (): Promise<SecurityViewDto | null> => {
-    if (authStopped || !authenticated()) {
+    if (disposed || authStopped || !authenticated()) {
       return Promise.resolve(null);
     }
     if (statusInFlight) {
@@ -310,7 +383,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       let currentReqRevision = 0;
       try {
         do {
-          if (authStopped || !authenticated()) {
+          if (disposed || authStopped || !authenticated()) {
             pendingStatusRefresh = false;
             latest = null;
             break;
@@ -330,8 +403,8 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
               statusAbortController = null;
             }
           }
-          if (controller.signal.aborted) {
-            latest = authStopped || !authenticated() ? null : view();
+          if (disposed || controller.signal.aborted) {
+            latest = disposed || authStopped || !authenticated() ? null : view();
             break;
           }
           if (res.status === 401) {
@@ -364,12 +437,13 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
           ) {
             setError(`Unable to load security status (HTTP ${res.status}).`);
           }
-        } while (pendingStatusRefresh && !authStopped && authenticated());
+        } while (pendingStatusRefresh && !disposed && !authStopped && authenticated());
       } catch (err) {
         const isAbort =
           (err instanceof DOMException && err.name === "AbortError") ||
           (err instanceof Error && err.name === "AbortError");
         if (
+          !disposed &&
           !isAbort &&
           currentReqAuthGen === authGeneration &&
           currentReqRevision === viewRevision &&
@@ -378,14 +452,16 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         ) {
           setError(err instanceof Error ? err.message : "Unable to load security status.");
         }
-        if (authStopped || !authenticated()) {
+        if (disposed || authStopped || !authenticated()) {
           latest = null;
         }
       } finally {
         if (statusInFlightId === runId) {
           statusInFlight = null;
           statusInFlightId = 0;
-          setLoading(false);
+          if (!disposed) {
+            setLoading(false);
+          }
         }
       }
       return latest;
@@ -396,12 +472,16 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
   };
 
   const refreshSession = async (): Promise<SecuritySessionDto | null> => {
+    if (disposed) return null;
     const reqAuthGen = authGeneration;
     const reqSessionSeq = ++sessionSeq;
+    sessionAbortController?.abort();
+    const controller = new AbortController();
+    sessionAbortController = controller;
     let stale = false;
     try {
-      const nextSession = await fetchSecuritySession();
-      if (reqAuthGen !== authGeneration || reqSessionSeq !== sessionSeq) {
+      const nextSession = await fetchSecuritySession(controller.signal);
+      if (disposed || reqAuthGen !== authGeneration || reqSessionSeq !== sessionSeq) {
         stale = true;
         return null;
       }
@@ -422,42 +502,95 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       }
       return nextSession;
     } catch (err) {
-      if (reqAuthGen !== authGeneration || reqSessionSeq !== sessionSeq) {
+      if (
+        disposed ||
+        reqAuthGen !== authGeneration ||
+        reqSessionSeq !== sessionSeq ||
+        controller.signal.aborted
+      ) {
         stale = true;
       } else {
         setError(err instanceof Error ? err.message : "Unable to check security session.");
       }
       return null;
     } finally {
-      if (!stale && (!session()?.authenticated || activePath() !== "/security")) {
+      if (sessionAbortController === controller) {
+        sessionAbortController = null;
+      }
+      if (!disposed && !stale && (!session()?.authenticated || activePath() !== "/security")) {
         setLoading(false);
       }
     }
   };
 
-  onMount(() => {
-    if (typeof window !== "undefined") {
-      const tickTimer = setInterval(() => {
-        setNowTick(Date.now());
-      }, CLOCK_TICK_MS);
-      onCleanup(() => clearInterval(tickTimer));
+  const retry = async (): Promise<SecurityViewDto | null> => {
+    if (disposed) return null;
+    setError(null);
+    setLoading(true);
+    const nextSession = await refreshSession();
+    if (disposed) return null;
+    if (nextSession?.authenticated) {
+      if (statusInFlight) {
+        return statusInFlight;
+      }
+      return refreshStatus();
     }
+    setLoading(false);
+    return null;
+  };
 
+  const onPageShow = (event: PageTransitionEvent): void => {
+    if (!event.persisted || disposed) return;
+    startClockTimer();
     void (async () => {
       const next = await refreshSession();
+      if (disposed) return;
       if (next?.authenticated && activePath() === "/security") {
-        await refreshStatus();
-      } else if (!session()?.authenticated || activePath() !== "/security") {
-        setLoading(false);
+        startClockTimer();
+        setSseReconnectNonce((n) => n + 1);
+        if (!statusInFlight) {
+          void refreshStatus();
+        }
       }
     })();
+  };
+
+  onMount(() => {
+    if (typeof window !== "undefined") {
+      startClockTimer();
+      window.addEventListener("pagehide", stopClockTimer);
+      window.addEventListener("pageshow", onPageShow);
+      onCleanup(() => {
+        stopClockTimer();
+        window.removeEventListener("pagehide", stopClockTimer);
+        window.removeEventListener("pageshow", onPageShow);
+      });
+    }
+
+    void refreshSession();
   });
 
   // React to route changes and auth state for status hydration + login redirects.
+  let previousPath: string | null = null;
   createEffect(() => {
     const path = activePath();
+    const enteringSecurity = path === "/security" && previousPath !== "/security";
+    const leavingSecurity = previousPath === "/security" && path !== "/security";
+    previousPath = path;
+
     const sess = session();
     if (!sess) return;
+
+    if ((enteringSecurity || leavingSecurity) && isSessionExpired(sess)) {
+      invalidateStatusAndStopAuth();
+      setSession(null);
+      setDot({ active: false, count: 0 });
+      if (path === "/security") {
+        setLoading(true);
+      }
+      void refreshSession();
+      return;
+    }
 
     if (path === "/security") {
       if (!sess.authenticated) {
@@ -473,12 +606,17 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
 
   // Manage /sse/security EventSource only while authenticated on /security.
   createEffect(() => {
-    const shouldConnect = activePath() === "/security" && authenticated();
+    sseReconnectNonce();
+    const shouldConnect =
+      activePath() === "/security" &&
+      authenticated() &&
+      !untrack(() => isSessionExpired(session()));
     if (!shouldConnect) return;
     if (typeof window === "undefined" || typeof EventSource === "undefined") return;
 
     let closed = false;
     let source: EventSource | null = null;
+    let probeAbortController: AbortController | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let backoffMs = SSE_INITIAL_BACKOFF_MS;
@@ -508,52 +646,55 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       clearDebounce();
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
-        if (!closed) {
+        if (!closed && !disposed) {
           void refreshStatus();
         }
       }, SSE_DEBOUNCE_MS);
     };
 
     const scheduleReconnect = () => {
-      if (closed) return;
+      if (closed || disposed) return;
       clearReconnect();
       const delay = backoffMs;
       backoffMs = Math.min(SSE_MAX_BACKOFF_MS, backoffMs * 2);
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
-        if (!closed) {
+        if (!closed && !disposed) {
           connect();
         }
       }, delay);
     };
 
     const connect = () => {
-      if (closed) return;
+      if (closed || disposed) return;
       closeSource();
 
       const es = new EventSource("/sse/security");
       source = es;
 
       const onSecurityEvent = () => {
-        if (closed || source !== es) return;
+        if (closed || disposed || source !== es) return;
         backoffMs = SSE_INITIAL_BACKOFF_MS;
         scheduleDebouncedRefresh();
       };
 
       const onOpen = () => {
-        if (closed || source !== es) return;
+        if (closed || disposed || source !== es) return;
         backoffMs = SSE_INITIAL_BACKOFF_MS;
       };
 
       const onError = () => {
-        if (closed || source !== es) return;
+        if (closed || disposed || source !== es) return;
         closeSource();
         void (async () => {
           const reqAuthGen = authGeneration;
           const reqSessionSeq = ++sessionSeq;
+          probeAbortController?.abort();
+          const controller = new AbortController();
+          probeAbortController = controller;
           try {
-            const probed = await fetchSecuritySession();
-            if (closed || reqAuthGen !== authGeneration) return;
+            const probed = await fetchSecuritySession(controller.signal);
+            if (closed || disposed || reqAuthGen !== authGeneration) return;
             if (reqSessionSeq === sessionSeq) {
               if (!probed.authenticated) {
                 invalidateStatusAndStopAuth();
@@ -571,9 +712,13 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
               return;
             }
           } catch {
-            if (closed || reqAuthGen !== authGeneration) return;
+            if (closed || disposed || reqAuthGen !== authGeneration) return;
+          } finally {
+            if (probeAbortController === controller) {
+              probeAbortController = null;
+            }
           }
-          if (!closed && reqAuthGen === authGeneration && authenticated()) {
+          if (!closed && !disposed && reqAuthGen === authGeneration && authenticated()) {
             scheduleReconnect();
           }
         })();
@@ -588,6 +733,8 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       closed = true;
       clearDebounce();
       clearReconnect();
+      probeAbortController?.abort();
+      probeAbortController = null;
       closeSource();
     };
 
@@ -614,13 +761,39 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       onSuccess?: () => void;
     },
   ): Promise<ActionResult> => {
+    if (disposed) {
+      return { ok: false, error: "Security store disposed." };
+    }
     const reqAuthGen = authGeneration;
-    const myBusySeq = ++busySeq;
-    setBusyAction(actionKey);
-    try {
-      const res = await postSecurityMutation(path, fields, csrfToken());
+    const reqMutationSeq = ++mutationSeq;
+    const myBusyId = beginBusy(actionKey);
+    const controller = new AbortController();
+    mutationAbortControllers.add(controller);
 
-      if (reqAuthGen !== authGeneration) {
+    const applyMutationStateIfLatest = (
+      nextCsrf: string | null | undefined,
+      nextView: SecurityViewDto | undefined,
+      nextDot: SecurityDotState | undefined,
+      onBeforeView?: () => void,
+    ): boolean => {
+      if (reqMutationSeq < latestAppliedMutationSeq) {
+        return false;
+      }
+      latestAppliedMutationSeq = reqMutationSeq;
+      updateSessionCsrf(nextCsrf);
+      onBeforeView?.();
+      if (nextView) {
+        applyAuthoritativeView(nextView, nextDot);
+      } else if (nextDot) {
+        setDot(nextDot);
+      }
+      return true;
+    };
+
+    try {
+      const res = await postSecurityMutation(path, fields, csrfToken(), controller.signal);
+
+      if (disposed || reqAuthGen !== authGeneration) {
         return {
           ok: false,
           error: res.data?.error ?? "Session changed before request completed.",
@@ -628,12 +801,14 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       }
 
       if (res.ok && res.data?.ok) {
-        updateSessionCsrf(res.data.csrfToken);
-        opts.onSuccess?.();
-        if (res.data.view) {
-          applyAuthoritativeView(res.data.view, res.data.dot);
-        } else if (res.data.dot) {
-          setDot(res.data.dot);
+        const applied = applyMutationStateIfLatest(
+          res.data.csrfToken,
+          res.data.view,
+          res.data.dot,
+          opts.onSuccess,
+        );
+        if (!applied) {
+          opts.onSuccess?.();
         }
         toast({
           title: opts.successTitle,
@@ -658,8 +833,8 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         const msg =
           res.data?.error ?? "Authorization or CSRF check failed. Session state refreshed.";
         const refreshed = await refreshSession();
-        if (reqAuthGen !== authGeneration) {
-          if (refreshed && !refreshed.authenticated) {
+        if (disposed || reqAuthGen !== authGeneration) {
+          if (!disposed && refreshed && !refreshed.authenticated) {
             toast({
               title: "Session expired",
               description: "Please sign in again to continue.",
@@ -679,12 +854,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       if (res.status === 409) {
         const msg =
           res.data?.error ?? "State changed before your request completed. View refreshed.";
-        updateSessionCsrf(res.data?.csrfToken);
-        if (res.data?.view) {
-          applyAuthoritativeView(res.data.view, res.data.dot);
-        } else if (res.data?.dot) {
-          setDot(res.data.dot);
-        }
+        applyMutationStateIfLatest(res.data?.csrfToken, res.data?.view, res.data?.dot);
         toast({
           title: "State updated",
           description: msg,
@@ -705,12 +875,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         return { ok: false, error: msg, retryAfterSec: res.retryAfterSec };
       }
 
-      updateSessionCsrf(res.data?.csrfToken);
-      if (res.data?.view) {
-        applyAuthoritativeView(res.data.view, res.data.dot);
-      } else if (res.data?.dot) {
-        setDot(res.data.dot);
-      }
+      applyMutationStateIfLatest(res.data?.csrfToken, res.data?.view, res.data?.dot);
       const msg = res.data?.error ?? `Request failed (HTTP ${res.status}).`;
       toast({
         title: "Request failed",
@@ -720,7 +885,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       return { ok: false, error: msg };
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Network request failed.";
-      if (reqAuthGen === authGeneration) {
+      if (!disposed && reqAuthGen === authGeneration && !controller.signal.aborted) {
         toast({
           title: "Network error",
           description: msg,
@@ -729,9 +894,8 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       }
       return { ok: false, error: msg };
     } finally {
-      if (busySeq === myBusySeq) {
-        setBusyAction(null);
-      }
+      mutationAbortControllers.delete(controller);
+      endBusy(myBusyId);
     }
   };
 
@@ -755,7 +919,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         },
       },
     );
-    if (reqAuthGen === authGeneration && !result.ok && draftMode() === submittedMode) {
+    if (!disposed && reqAuthGen === authGeneration && !result.ok && draftMode() === submittedMode) {
       clearDirty("mode");
       const current = view();
       if (current) {
@@ -857,14 +1021,24 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     );
 
   const submitLogin = async (token: string): Promise<ActionResult> => {
-    const myBusySeq = ++busySeq;
-    setBusyAction("login");
+    if (disposed) {
+      return { ok: false, error: "Security store disposed." };
+    }
+    const reqLoginSeq = ++loginSeq;
+    loginAbortController?.abort();
+    const controller = new AbortController();
+    loginAbortController = controller;
+    const myBusyId = beginBusy("login");
     try {
-      const res = await loginSecurity(token);
+      const res = await loginSecurity(token, controller.signal);
+      if (disposed || reqLoginSeq !== loginSeq || controller.signal.aborted) {
+        return { ok: false, error: "Sign-in cancelled." };
+      }
       if (res.ok && res.data?.ok) {
         const nextDot = res.data.dot ?? deriveDotFromView(res.data.view ?? null);
         authGeneration += 1;
         authStopped = false;
+        latestAppliedMutationSeq = ++mutationSeq;
         abortStatusFetch();
         setSession((prev) => ({
           authenticated: true,
@@ -919,12 +1093,16 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       const msg = res.data?.error ?? `Sign-in failed (HTTP ${res.status}).`;
       return { ok: false, error: msg };
     } catch (err) {
+      if (disposed || reqLoginSeq !== loginSeq || controller.signal.aborted) {
+        return { ok: false, error: "Sign-in cancelled." };
+      }
       const msg = err instanceof Error ? err.message : "Network error while signing in.";
       return { ok: false, error: msg };
     } finally {
-      if (busySeq === myBusySeq) {
-        setBusyAction(null);
+      if (loginAbortController === controller) {
+        loginAbortController = null;
       }
+      endBusy(myBusyId);
     }
   };
 
@@ -934,6 +1112,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     dot,
     loading,
     error,
+    busy,
     busyAction,
     authenticated,
     canMutate,
@@ -955,6 +1134,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     resetSettingsDraft,
     refreshSession,
     refreshStatus,
+    retry,
     triggerScan,
     updateMode,
     saveSettings,

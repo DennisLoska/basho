@@ -1,4 +1,4 @@
-import { createEffect, Match, Show, Switch, type JSX } from "solid-js";
+import { createEffect, createSignal, Match, Show, Switch, type JSX } from "solid-js";
 import {
   AppShell,
   Badge,
@@ -17,7 +17,10 @@ import {
 } from "@pelen/kit/ui";
 import { severityBadgeVariant } from "./lib/format";
 import { AppLink, currentPath, navigate, useHistorySync } from "./lib/router";
-import { createReconnectingTelemetryClient } from "./lib/telemetry";
+import {
+  createReconnectingTelemetryClient,
+  type ReconnectingTelemetryState,
+} from "./lib/telemetry";
 import { createSecurityStore } from "./stores/security";
 import { ResourcesView } from "./views/ResourcesView";
 import { SecurityLoginView } from "./views/SecurityLoginView";
@@ -42,9 +45,23 @@ function titleForPath(path: string): string {
 function AppContent(): JSX.Element {
   useHistorySync();
 
+  const [telemetryStreamState, setTelemetryStreamState] =
+    createSignal<ReconnectingTelemetryState>({
+      reconnecting: false,
+      error: null,
+    });
+
   const telemetry = createSystemTelemetry({
-    client: createReconnectingTelemetryClient(),
+    client: createReconnectingTelemetryClient({
+      onStateChange: (next) => setTelemetryStreamState(next),
+    }),
     historyLength: 60,
+  });
+
+  createEffect(() => {
+    if (telemetry.paused()) {
+      setTelemetryStreamState({ reconnecting: false, error: null });
+    }
   });
 
   const security = createSecurityStore(currentPath);
@@ -122,7 +139,12 @@ function AppContent(): JSX.Element {
           }
         >
           <Match when={currentPath() === "/"}>
-            <ResourcesView telemetry={telemetry} demo={security.session()?.demo} />
+            <ResourcesView
+              telemetry={telemetry}
+              reconnecting={telemetryStreamState().reconnecting}
+              streamError={telemetryStreamState().error}
+              demo={security.session()?.demo}
+            />
           </Match>
           <Match when={currentPath() === "/services"}>
             <ServicesView />
