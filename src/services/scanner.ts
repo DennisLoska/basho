@@ -53,6 +53,8 @@ interface OpenPort {
 
 let cachedResult: ServiceEntry[] | null = null;
 let lastScan = 0;
+let scanGeneration = 0;
+let cachedGeneration = 0;
 const SCAN_TTL = 30_000;
 
 function guessName(port: number, title?: string): string {
@@ -172,6 +174,8 @@ export async function scan(options?: ScanOptions): Promise<ServiceEntry[]> {
     return cachedResult;
   }
 
+  const gen = isDefaultScan ? ++scanGeneration : 0;
+
   const ports = (options?.ports ?? Array.from({ length: 9999 }, (_, i) => i + 1))
     .filter((port) => port !== 22);
   const openPorts = await scanHost("localhost", ports, options?.probe ?? probeTCP);
@@ -189,9 +193,10 @@ export async function scan(options?: ScanOptions): Promise<ServiceEntry[]> {
     });
   }
 
-  if (isDefaultScan) {
+  if (isDefaultScan && gen >= cachedGeneration) {
     cachedResult = entries;
-    lastScan = now;
+    lastScan = Date.now();
+    cachedGeneration = gen;
   }
   return entries;
 }

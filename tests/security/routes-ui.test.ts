@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, spyOn, test } from "bun:test";
 import type { SystemSnapshot } from "@pelen/kit/system";
 import { createApp, createServeOptions } from "../../src/main";
@@ -198,6 +201,7 @@ async function withDemoApp(
     clock?: { now: () => number };
     peer?: string | ((request: Request) => string | null | undefined);
     auth?: Auth;
+    clientDistDir?: string;
     getServices?: (opts?: { forceRefresh?: boolean }) => Promise<ServiceEntry[]> | ServiceEntry[];
   } = {},
 ): Promise<void> {
@@ -220,6 +224,7 @@ async function withDemoApp(
     demo: true,
     auth,
     shutdownSignal: shutdown.signal,
+    ...(config.clientDistDir ? { clientDistDir: config.clientDistDir } : {}),
     ...(config.getServices ? { getServices: config.getServices } : {}),
   });
   try {
@@ -407,6 +412,69 @@ test("scan({ forceRefresh: true }) bypasses and refreshes the 30s default scan c
   }
 });
 
+test("earlier slow scan() does not overwrite a later completed scan({ forceRefresh: true }) in cache", async () => {
+  let openPort = 8188;
+  let connectCalls = 0;
+  let resolveSlowFetchStarted!: () => void;
+  const slowFetchStarted = new Promise<void>((resolve) => {
+    resolveSlowFetchStarted = resolve;
+  });
+  let releaseSlowFetch!: () => void;
+  const slowFetchGate = new Promise<void>((resolve) => {
+    releaseSlowFetch = resolve;
+  });
+
+  const connectSpy = spyOn(Bun, "connect").mockImplementation(((opts: {
+    port: number;
+    socket?: { open?: (s: { end: () => void }) => void };
+  }) => {
+    connectCalls += 1;
+    if (opts.port === openPort) {
+      opts.socket?.open?.({ end() {} });
+      return Promise.resolve({ end() {} } as never);
+    }
+    return Promise.reject(new Error("ECONNREFUSED"));
+  }) as unknown as typeof Bun.connect);
+
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes(":8188")) {
+      resolveSlowFetchStarted();
+      await slowFetchGate;
+      return new Response("<title>Stale Service</title>");
+    }
+    if (url.includes(":9090")) {
+      return new Response("<title>Fresh Service</title>");
+    }
+    throw new Error("offline-in-test");
+  }) as unknown as typeof fetch);
+
+  try {
+    const slowScanPromise = scan({ forceRefresh: true });
+    await slowFetchStarted;
+
+    // A newer forced refresh starts and completes while the earlier scan is still in flight.
+    openPort = 9090;
+    const newerResult = await scan({ forceRefresh: true });
+    expect(newerResult.map((entry) => entry.url)).toEqual(["http://localhost:9090"]);
+
+    // Let the earlier slow scan finish after the newer forced refresh.
+    releaseSlowFetch();
+    const olderResult = await slowScanPromise;
+    expect(olderResult.map((entry) => entry.url)).toEqual(["http://localhost:8188"]);
+
+    // Cache must retain the newer forced refresh, not the stale earlier scan.
+    const callsBeforeCachedRead = connectCalls;
+    const cached = await scan();
+    expect(connectCalls).toBe(callsBeforeCachedRead);
+    expect(cached.map((entry) => entry.url)).toEqual(["http://localhost:9090"]);
+  } finally {
+    releaseSlowFetch();
+    connectSpy.mockRestore();
+    fetchSpy.mockRestore();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 3. SPA shell routes, document redirects, and removed legacy endpoints
 // ---------------------------------------------------------------------------
@@ -481,6 +549,46 @@ test("token mode redirects anonymous /security to /security/login and authed /se
     },
     { token: TOKEN },
   );
+});
+
+test("clientDistDir serves fixture index.html, /assets/app.js, and /favicon.svg", async () => {
+  const clientDistDir = mkdtempSync(join(tmpdir(), "basho-client-dist-"));
+  const fixtureHtml =
+    '<!doctype html><html><head><title>Basho Fixture</title></head><body><div id="root"></div><script type="module" src="/assets/app.js"></script></body></html>';
+  const fixtureJs = 'console.log("basho-app-fixture");';
+  const fixtureSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"></svg>';
+
+  mkdirSync(join(clientDistDir, "assets"), { recursive: true });
+  writeFileSync(join(clientDistDir, "index.html"), fixtureHtml, "utf8");
+  writeFileSync(join(clientDistDir, "assets", "app.js"), fixtureJs, "utf8");
+  writeFileSync(join(clientDistDir, "favicon.svg"), fixtureSvg, "utf8");
+
+  try {
+    await withDemoApp(
+      async ({ app }) => {
+        const indexRes = await app.request(`${LOCAL_ORIGIN}/`);
+        expect(indexRes.status).toBe(200);
+        expect(indexRes.headers.get("content-type")).toContain("text/html");
+        expect(indexRes.headers.get("cache-control")).toContain("no-store");
+        const html = await indexRes.text();
+        expect(html).toContain('<script type="module" src="/assets/app.js"></script>');
+        expect(html).toContain("Basho Fixture");
+
+        const assetRes = await app.request(`${LOCAL_ORIGIN}/assets/app.js`);
+        expect(assetRes.status).toBe(200);
+        expect(assetRes.headers.get("content-type")).toContain("javascript");
+        expect(await assetRes.text()).toBe(fixtureJs);
+
+        const iconRes = await app.request(`${LOCAL_ORIGIN}/favicon.svg`);
+        expect(iconRes.status).toBe(200);
+        expect(iconRes.headers.get("content-type")).toContain("image/svg+xml");
+        expect(await iconRes.text()).toBe(fixtureSvg);
+      },
+      { clientDistDir },
+    );
+  } finally {
+    rmSync(clientDistDir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -572,6 +680,68 @@ test("GET /api/security/session reports tokenless loopback, remote peer, Tailsca
     },
     { token: TOKEN },
   );
+});
+
+test("GET /api/security/session derives canMutate from auth.authorizeMutation for Bearer and Origin checks", async () => {
+  // (a) Valid Bearer token in token mode returns canMutate: true (and false for disallowed Origin)
+  await withDemoApp(
+    async ({ app }) => {
+      const bearerRes = await app.request(`${LOCAL_ORIGIN}/api/security/session`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(bearerRes.status).toBe(200);
+      const bearerBody = (await bearerRes.json()) as SecuritySessionDto;
+      expect(bearerBody.authenticated).toBe(true);
+      expect(bearerBody.tokenConfigured).toBe(true);
+      expect(bearerBody.canMutate).toBe(true);
+      expect(bearerBody.csrfToken).toBeNull();
+
+      const bearerEvilOrigin = await app.request(`${LOCAL_ORIGIN}/api/security/session`, {
+        headers: {
+          authorization: `Bearer ${TOKEN}`,
+          origin: "https://evil.example",
+        },
+      });
+      expect(bearerEvilOrigin.status).toBe(200);
+      const bearerEvilBody = (await bearerEvilOrigin.json()) as SecuritySessionDto;
+      expect(bearerEvilBody.authenticated).toBe(true);
+      expect(bearerEvilBody.canMutate).toBe(false);
+    },
+    { token: TOKEN },
+  );
+
+  // (b) Tokenless loopback peer with disallowed Origin returns canMutate: false
+  // (c) Tokenless loopback peer with same-origin returns canMutate: true
+  await withDemoApp(async ({ app }) => {
+    const disallowed = await app.request(`${LOCAL_ORIGIN}/api/security/session`, {
+      headers: { origin: "https://evil.example" },
+    });
+    expect(disallowed.status).toBe(200);
+    const disallowedBody = (await disallowed.json()) as SecuritySessionDto;
+    expect(disallowedBody.authenticated).toBe(true);
+    expect(disallowedBody.canMutate).toBe(false);
+
+    const sameOrigin = await app.request(`${LOCAL_ORIGIN}/api/security/session`, {
+      headers: { origin: LOCAL_ORIGIN },
+    });
+    expect(sameOrigin.status).toBe(200);
+    const sameOriginBody = (await sameOrigin.json()) as SecuritySessionDto;
+    expect(sameOriginBody.authenticated).toBe(true);
+    expect(sameOriginBody.canMutate).toBe(true);
+    expect(typeof sameOriginBody.csrfToken).toBe("string");
+
+    // Subsequent call reusing the existing cookie must preserve the same canMutate behavior.
+    const cookie = cookieHeader(sameOrigin);
+    const reusedDisallowed = await app.request(`${LOCAL_ORIGIN}/api/security/session`, {
+      headers: { cookie, origin: "https://evil.example" },
+    });
+    expect(((await reusedDisallowed.json()) as SecuritySessionDto).canMutate).toBe(false);
+
+    const reusedSameOrigin = await app.request(`${LOCAL_ORIGIN}/api/security/session`, {
+      headers: { cookie, origin: LOCAL_ORIGIN },
+    });
+    expect(((await reusedSameOrigin.json()) as SecuritySessionDto).canMutate).toBe(true);
+  });
 });
 
 test("GET /api/security/status is auth-gated, returns SecurityView JSON, is uncached, and never leaks secrets", async () => {

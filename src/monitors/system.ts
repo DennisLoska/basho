@@ -684,58 +684,71 @@ function round2(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-async function readNativeGpus(): Promise<GpuTelemetry[]> {
-  try {
-    const graphics = await si.graphics();
-    const controllers = graphics.controllers.filter(
-      (ctrl) =>
-        (ctrl.vram ?? 0) > 0 ||
-        (ctrl.memoryTotal ?? 0) > 0 ||
-        ctrl.utilizationGpu !== undefined,
-    );
-    if (controllers.length > 0) {
-      return controllers.map((ctrl, index) => {
-        const totalMiB = ctrl.memoryTotal ?? ctrl.vram ?? 0;
-        const usedMiB = ctrl.memoryUsed ?? 0;
-        const util =
-          ctrl.utilizationGpu ??
-          (totalMiB > 0 ? Math.round((usedMiB / totalMiB) * 100) : 0);
-        const entry: GpuTelemetry = {
-          index,
-          name: ctrl.model || ctrl.name || `GPU ${index}`,
-          vendor: inferGpuVendor(`${ctrl.vendor ?? ""} ${ctrl.model ?? ""}`),
-          utilizationPercent: Math.max(0, Math.min(100, round1(util))),
-          vramUsedBytes: Math.round(usedMiB * 1024 * 1024),
-          vramTotalBytes: Math.round(totalMiB * 1024 * 1024),
-        };
-        if (typeof ctrl.temperatureGpu === "number" && Number.isFinite(ctrl.temperatureGpu)) {
-          entry.temperatureC = round1(ctrl.temperatureGpu);
-        }
-        if (typeof ctrl.powerDraw === "number" && Number.isFinite(ctrl.powerDraw)) {
-          entry.powerWatts = round1(ctrl.powerDraw);
-        }
-        if (typeof ctrl.powerLimit === "number" && Number.isFinite(ctrl.powerLimit)) {
-          entry.powerLimitWatts = round1(ctrl.powerLimit);
-        }
-        if (typeof ctrl.fanSpeed === "number" && Number.isFinite(ctrl.fanSpeed)) {
-          entry.fanPercent = Math.max(0, Math.min(100, round1(ctrl.fanSpeed)));
-        }
-        return entry;
-      });
-    }
-  } catch {
-    // Fall through to nvidia-smi CLI fallback.
-  }
+export interface NativeGpuController {
+  model?: string;
+  name?: string;
+  vendor?: string;
+  vram?: number | null;
+  memoryTotal?: number | null;
+  memoryUsed?: number | null;
+  utilizationGpu?: number | null;
+  temperatureGpu?: number | null;
+  powerDraw?: number | null;
+  powerLimit?: number | null;
+  fanSpeed?: number | null;
+}
 
+export interface ReadNativeGpusDeps {
+  readGraphics?: () => Promise<{ controllers: NativeGpuController[] }>;
+  runNvidiaSmi?: () => string | null;
+}
+
+function mapGraphicsController(ctrl: NativeGpuController, index: number): GpuTelemetry {
+  const totalMiB = ctrl.memoryTotal ?? ctrl.vram ?? 0;
+  const usedMiB = ctrl.memoryUsed ?? 0;
+  const util =
+    typeof ctrl.utilizationGpu === "number" && Number.isFinite(ctrl.utilizationGpu)
+      ? ctrl.utilizationGpu
+      : 0;
+  const entry: GpuTelemetry = {
+    index,
+    name: ctrl.model || ctrl.name || `GPU ${index}`,
+    vendor: inferGpuVendor(`${ctrl.vendor ?? ""} ${ctrl.model ?? ""}`),
+    utilizationPercent: Math.max(0, Math.min(100, round1(util))),
+    vramUsedBytes: Math.round(usedMiB * 1024 * 1024),
+    vramTotalBytes: Math.round(totalMiB * 1024 * 1024),
+  };
+  if (typeof ctrl.temperatureGpu === "number" && Number.isFinite(ctrl.temperatureGpu)) {
+    entry.temperatureC = round1(ctrl.temperatureGpu);
+  }
+  if (typeof ctrl.powerDraw === "number" && Number.isFinite(ctrl.powerDraw)) {
+    entry.powerWatts = round1(ctrl.powerDraw);
+  }
+  if (typeof ctrl.powerLimit === "number" && Number.isFinite(ctrl.powerLimit)) {
+    entry.powerLimitWatts = round1(ctrl.powerLimit);
+  }
+  if (typeof ctrl.fanSpeed === "number" && Number.isFinite(ctrl.fanSpeed)) {
+    entry.fanPercent = Math.max(0, Math.min(100, round1(ctrl.fanSpeed)));
+  }
+  return entry;
+}
+
+function probeNvidiaSmi(runNvidiaSmi?: () => string | null): GpuTelemetry[] {
   try {
-    const proc = Bun.spawnSync([
-      "nvidia-smi",
-      "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed",
-      "--format=csv,noheader,nounits",
-    ]);
-    if (proc.exitCode !== 0) return [];
-    const lines = proc.stdout
-      .toString()
+    let stdout: string | null;
+    if (runNvidiaSmi) {
+      stdout = runNvidiaSmi();
+    } else {
+      const proc = Bun.spawnSync([
+        "nvidia-smi",
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed",
+        "--format=csv,noheader,nounits",
+      ]);
+      stdout = proc.exitCode === 0 ? proc.stdout.toString() : null;
+    }
+    if (!stdout) return [];
+
+    const lines = stdout
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
@@ -773,6 +786,40 @@ async function readNativeGpus(): Promise<GpuTelemetry[]> {
   } catch {
     return [];
   }
+}
+
+export async function readNativeGpus(deps: ReadNativeGpusDeps = {}): Promise<GpuTelemetry[]> {
+  let controllers: NativeGpuController[] = [];
+  try {
+    const graphics = await (deps.readGraphics ? deps.readGraphics() : si.graphics());
+    controllers = graphics.controllers.filter(
+      (ctrl) =>
+        (ctrl.vram ?? 0) > 0 ||
+        (ctrl.memoryTotal ?? 0) > 0 ||
+        (typeof ctrl.utilizationGpu === "number" && Number.isFinite(ctrl.utilizationGpu)),
+    );
+  } catch {
+    controllers = [];
+  }
+
+  const hasMissingUtilization =
+    controllers.length === 0 ||
+    controllers.some(
+      (ctrl) => typeof ctrl.utilizationGpu !== "number" || !Number.isFinite(ctrl.utilizationGpu),
+    );
+
+  if (hasMissingUtilization) {
+    const nvidiaGpus = probeNvidiaSmi(deps.runNvidiaSmi);
+    if (nvidiaGpus.length > 0) {
+      return nvidiaGpus;
+    }
+  }
+
+  if (controllers.length > 0) {
+    return controllers.map(mapGraphicsController);
+  }
+
+  return [];
 }
 
 export function createBashoSystemProbe(deps: BashoSystemProbeDeps = {}): SystemProbe {

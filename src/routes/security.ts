@@ -441,6 +441,44 @@ function parseBooleanChoice(raw: string): boolean | null {
   return null;
 }
 
+function buildMutationCheckRequest(
+  request: Request,
+  setCookieHeader?: string,
+): Request {
+  const headers = new Headers();
+  request.headers.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (
+      lower === "origin" ||
+      lower === "referer" ||
+      lower === "authorization" ||
+      lower === "forwarded" ||
+      lower === "x-real-ip" ||
+      lower.startsWith("x-forwarded-")
+    ) {
+      headers.set(key, value);
+    }
+  });
+
+  if (!headers.has("origin") && !headers.has("referer")) {
+    const reqOrigin = normalizeOrigin(request.url);
+    if (reqOrigin) {
+      headers.set("origin", reqOrigin);
+    }
+  }
+
+  const existingCookie = request.headers.get("cookie")?.trim() ?? "";
+  const newCookiePair = setCookieHeader?.split(";")[0]?.trim() ?? "";
+  const mergedCookie = [existingCookie, newCookiePair]
+    .filter((part) => part.length > 0)
+    .join("; ");
+  if (mergedCookie) {
+    headers.set("cookie", mergedCookie);
+  }
+
+  return new Request(request.url, { headers });
+}
+
 function issueCsrfForSessionCookie(
   auth: SecurityAuth,
   request: Request,
@@ -742,12 +780,20 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     if (csrf?.cookie) {
       c.header("Set-Cookie", csrf.cookie, { append: true });
     }
+    const canMutate =
+      csrf !== null
+        ? auth.authorizeMutation(
+            buildMutationCheckRequest(c.req.raw, csrf.cookie),
+            peerIp,
+            csrf.token,
+          )
+        : auth.authorizeMutation(c.req.raw, peerIp, undefined);
     const view = runtime.view();
     return c.json(
       {
         authenticated: true,
         tokenConfigured: auth.tokenConfigured,
-        canMutate: csrf !== null,
+        canMutate,
         csrfToken: csrf?.token ?? null,
         expiresAt: auth.sessionExpiresAt(c.req.raw, peerIp),
         demo: Boolean(options.demo),

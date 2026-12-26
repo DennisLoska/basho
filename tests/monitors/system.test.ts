@@ -7,6 +7,7 @@ import {
   matchPhysicalDisk,
   parseProcDiskstats,
   PerDiskIOTracker,
+  readNativeGpus,
   resolveMapperDevice,
 } from "../../src/monitors/system";
 import type {
@@ -889,5 +890,60 @@ describe("inferGpuVendor", () => {
     expect(inferGpuVendor("Apple M3 Max")).toBe("apple");
     expect(inferGpuVendor("Generic Corporation VGA")).toBe("unknown");
     expect(inferGpuVendor(undefined)).toBe("unknown");
+  });
+});
+
+describe("readNativeGpus", () => {
+  test("never substitutes VRAM occupancy for missing utilizationGpu and prefers nvidia-smi when available", async () => {
+    const controllerWithMissingUtil = {
+      model: "NVIDIA GeForce RTX 4090",
+      vendor: "NVIDIA Corporation",
+      vram: 8192,
+      memoryTotal: 8192,
+      memoryUsed: 4096, // 50% VRAM used
+      utilizationGpu: undefined,
+      temperatureGpu: 55,
+    };
+
+    // When nvidia-smi provides real telemetry, prefer it over incomplete si.graphics() data.
+    let nvidiaSmiCalls = 0;
+    const fromNvidiaSmi = await readNativeGpus({
+      readGraphics: async () => ({ controllers: [controllerWithMissingUtil] }),
+      runNvidiaSmi: () => {
+        nvidiaSmiCalls += 1;
+        return "NVIDIA GeForce RTX 4090, 14, 4096, 8192, 55, 120.5, 450.0, 35\n";
+      },
+    });
+    expect(nvidiaSmiCalls).toBe(1);
+    expect(fromNvidiaSmi).toHaveLength(1);
+    expect(fromNvidiaSmi[0]?.utilizationPercent).toBe(14);
+    expect(fromNvidiaSmi[0]?.vramUsedBytes).toBe(4096 * 1024 * 1024);
+    expect(fromNvidiaSmi[0]?.vramTotalBytes).toBe(8192 * 1024 * 1024);
+
+    // When nvidia-smi is unavailable, fall back to 0 (never 50% VRAM occupancy).
+    const fallback = await readNativeGpus({
+      readGraphics: async () => ({ controllers: [controllerWithMissingUtil] }),
+      runNvidiaSmi: () => null,
+    });
+    expect(fallback).toHaveLength(1);
+    expect(fallback[0]?.utilizationPercent).toBe(0);
+    expect(fallback[0]?.utilizationPercent).not.toBe(50);
+    expect(fallback[0]?.vramUsedBytes).toBe(4096 * 1024 * 1024);
+    expect(fallback[0]?.vramTotalBytes).toBe(8192 * 1024 * 1024);
+
+    // When si.graphics() already includes real utilizationGpu, use it without calling nvidia-smi.
+    let skippedNvidiaCalls = 0;
+    const withRealUtil = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [{ ...controllerWithMissingUtil, utilizationGpu: 37 }],
+      }),
+      runNvidiaSmi: () => {
+        skippedNvidiaCalls += 1;
+        return null;
+      },
+    });
+    expect(skippedNvidiaCalls).toBe(0);
+    expect(withRealUtil).toHaveLength(1);
+    expect(withRealUtil[0]?.utilizationPercent).toBe(37);
   });
 });

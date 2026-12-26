@@ -29,10 +29,17 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 5173,
     proxy: {
-      "/api": "http://127.0.0.1:6969",
-      "/sse": "http://127.0.0.1:6969",
+      "/api": {
+        target: "http://127.0.0.1:6969",
+        changeOrigin: false,
+      },
+      "/sse": {
+        target: "http://127.0.0.1:6969",
+        changeOrigin: false,
+      },
       "/security": {
         target: "http://127.0.0.1:6969",
+        changeOrigin: false,
         bypass(req) {
           if (req.method === "GET" && req.headers.accept?.includes("text/html")) {
             return "/index.html";
