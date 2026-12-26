@@ -1,8 +1,15 @@
+import { createAiSettingsService } from "@pelen/kit/chat/server";
 import type { SystemSnapshot } from "@pelen/kit/system";
 import type { SystemProbe, SystemProbeOptions } from "@pelen/kit/system/server";
 import type { SystemStats } from "../monitors/system";
 import type { ServiceEntry } from "../services/registry";
+import { DEFAULT_AUDIT_SYSTEM_PROMPT } from "./ai-analyst";
+import { createDemoAiRouter } from "./auditor-chat";
 import { loadSecurityConfig } from "./config";
+import {
+  createBashoAiSettingsStores,
+  createBashoChatSessionStore,
+} from "./pelen-stores";
 import {
   validateAndMergeOverrides,
   type SecurityRuntime,
@@ -729,6 +736,8 @@ export function createDemoSecurityRuntime(): SecurityRuntime {
         mode: currentSettings.mode,
         criteria: { ...currentSettings.criteria },
         scanIntervalMinutes: currentSettings.scanIntervalMinutes,
+        aiSystemPrompt: currentSettings.ai.systemPrompt ?? null,
+        defaultAiSystemPrompt: DEFAULT_AUDIT_SYSTEM_PROMPT,
       },
       aiStatus: latestScan?.aiStatus ?? "ready",
       scanRunning: false,
@@ -761,6 +770,8 @@ export function createDemoSecurityRuntime(): SecurityRuntime {
       mode: currentSettings.mode,
       criteria: { ...currentSettings.criteria },
       scanIntervalMinutes: currentSettings.scanIntervalMinutes,
+      aiSystemPrompt: currentSettings.ai.systemPrompt ?? null,
+      defaultAiSystemPrompt: DEFAULT_AUDIT_SYSTEM_PROMPT,
     },
     aiStatus: "ready",
     scanRunning: false,
@@ -774,7 +785,30 @@ export function createDemoSecurityRuntime(): SecurityRuntime {
   seedDemoEvents(store, now);
   seedDemoContainmentAndAlerts(store, initialScan, now);
 
+  const demoAi = createDemoAiRouter(() => (stopped ? (cachedView ? freezeViewForStop(cachedView) : buildFallbackStoppedView()) : readLiveView()));
+  const aiSettingsStores = createBashoAiSettingsStores<string>(store);
+  const chatSessionStore = createBashoChatSessionStore<string>(store);
+  const aiSettingsService = createAiSettingsService<string>({
+    router: demoAi.router,
+    getOverride: aiSettingsStores.getOverride,
+    setOverride: aiSettingsStores.setOverride,
+    ladderStore: aiSettingsStores.ladderStore,
+    disabledModelStore: aiSettingsStores.disabledModelStore,
+    quickPicks: demoAi.quickPicks,
+  });
+
   return {
+    pelen: {
+      router: demoAi.router,
+      aiSettingsService,
+      getOverride: aiSettingsStores.getOverride,
+      setOverride: aiSettingsStores.setOverride,
+      ladderStore: aiSettingsStores.ladderStore,
+      disabledModelStore: aiSettingsStores.disabledModelStore,
+      quickPicks: demoAi.quickPicks,
+      chatSessionStore,
+    },
+
     start(): void {
       if (stopped) return;
       if (nextScanAt === null) {

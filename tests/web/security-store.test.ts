@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Accessor } from "solid-js";
+import { createAuthorizedPelenFetch } from "../../web/src/lib/pelen-fetch";
 import type {
   AlertChannel,
   CriterionId,
@@ -59,6 +60,8 @@ interface SecurityStoreLike {
   triggerScan: () => Promise<ActionResultLike>;
   updateMode: (mode: LockdownMode) => Promise<ActionResultLike>;
   saveSettings: () => Promise<ActionResultLike>;
+  saveAuditSystemPrompt: (systemPrompt: string | null) => Promise<ActionResultLike>;
+  resetAuditSystemPrompt: () => Promise<ActionResultLike>;
   sendTestAlert: (channel?: AlertChannel) => Promise<ActionResultLike>;
   approveProposal: (id: string, revision: number) => Promise<ActionResultLike>;
   dismissAlert: (id: string) => Promise<ActionResultLike>;
@@ -121,6 +124,8 @@ function makeView(overrides: Partial<SecurityViewDto> = {}): SecurityViewDto {
         systemd_health: true,
         process_and_timers: true,
       },
+      aiSystemPrompt: null,
+      defaultAiSystemPrompt: "Default security audit prompt.",
     },
     aiStatus: "ready",
     scanRunning: false,
@@ -581,6 +586,8 @@ describe("web/src/stores/security hardening", () => {
               systemd_health: true,
               process_and_timers: true,
             },
+            aiSystemPrompt: null,
+            defaultAiSystemPrompt: "Default security audit prompt.",
           },
         }),
       }),
@@ -1803,5 +1810,313 @@ describe("web/src/stores/security hardening", () => {
   test("AppShell brand uses the /favicon.svg app icon instead of generic IconMonitor", () => {
     const appSource = readFileSync(join(process.cwd(), "web/src/App.tsx"), "utf8");
     expect(appSource).toContain('src="/favicon.svg"');
+  });
+
+  test("navigating to /settings hydrates status and saves/resets the audit system prompt with CSRF", async () => {
+    installMockBrowser();
+    const recorded: Array<{ url: string; method: string; csrf: string | null; body?: string }> = [];
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      recorded.push({
+        url,
+        method,
+        csrf: headers.get("x-csrf-token"),
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+
+      if (url === "/api/security/session") {
+        return jsonResponse(makeSession({ csrfToken: "csrf-prompt-1" }));
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView());
+      }
+      if (url === "/api/security/prompt" && method === "PUT") {
+        return jsonResponse({
+          ok: true,
+          message: "Audit system prompt saved.",
+          systemPrompt: "Custom prompt text",
+          defaultSystemPrompt: "Default security audit prompt.",
+          csrfToken: "csrf-prompt-2",
+          view: makeView({
+            settings: {
+              ...makeView().settings,
+              aiSystemPrompt: "Custom prompt text",
+            },
+          }),
+        });
+      }
+      if (url === "/api/security/prompt" && method === "DELETE") {
+        return jsonResponse({
+          ok: true,
+          message: "Audit system prompt reset to default.",
+          systemPrompt: null,
+          defaultSystemPrompt: "Default security audit prompt.",
+          csrfToken: "csrf-prompt-3",
+          view: makeView({
+            settings: {
+              ...makeView().settings,
+              aiSystemPrompt: null,
+            },
+          }),
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const { store } = createTestStore("/settings");
+    await flushMicrotasks();
+
+    expect(store.view()?.settings.aiSystemPrompt).toBeNull();
+    expect(store.view()?.settings.defaultAiSystemPrompt).toBe("Default security audit prompt.");
+
+    const saveRes = await store.saveAuditSystemPrompt("Custom prompt text");
+    expect(saveRes.ok).toBe(true);
+    expect(store.view()?.settings.aiSystemPrompt).toBe("Custom prompt text");
+    expect(store.csrfToken()).toBe("csrf-prompt-2");
+    expect(recorded.find((r) => r.method === "PUT")?.csrf).toBe("csrf-prompt-1");
+
+    const resetRes = await store.resetAuditSystemPrompt();
+    expect(resetRes.ok).toBe(true);
+    expect(store.view()?.settings.aiSystemPrompt).toBeNull();
+    expect(store.csrfToken()).toBe("csrf-prompt-3");
+    expect(recorded.find((r) => r.method === "DELETE")?.csrf).toBe("csrf-prompt-2");
+  });
+
+  test("createAuthorizedPelenFetch attaches X-CSRF-Token on unsafe methods and omits it on GET", async () => {
+    installMockBrowser();
+    const seen: Array<{ url: string; method: string; csrf: string | null; credentials?: RequestInit["credentials"] }> = [];
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      seen.push({ url, method, csrf: headers.get("x-csrf-token"), credentials: init?.credentials });
+      if (url === "/api/security/session") {
+        return jsonResponse(makeSession({ csrfToken: "csrf-pelen-42" }));
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const { store } = createTestStore("/");
+    await flushMicrotasks();
+
+    const authorizedFetch = createAuthorizedPelenFetch(store);
+    await authorizedFetch("/api/ai/settings", { method: "GET" });
+    await authorizedFetch("/api/ai/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "openai", model: "gpt-6.2-sol" }),
+    });
+
+    const getCall = seen.find((entry) => entry.url === "/api/ai/settings" && entry.method === "GET");
+    const putCall = seen.find((entry) => entry.url === "/api/ai/settings" && entry.method === "PUT");
+    expect(getCall?.csrf).toBeNull();
+    expect(getCall?.credentials).toBe("same-origin");
+    expect(putCall?.csrf).toBe("csrf-pelen-42");
+    expect(putCall?.credentials).toBe("same-origin");
+  });
+
+  test("createAuthorizedPelenFetch refreshes CSRF and retries once on HTTP 403", async () => {
+    installMockBrowser();
+    let sessionCall = 0;
+    const putTokens: Array<string | null> = [];
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (url === "/api/security/session") {
+        sessionCall += 1;
+        return jsonResponse(
+          makeSession({ csrfToken: sessionCall === 1 ? "csrf-stale" : "csrf-fresh" }),
+        );
+      }
+      if (url === "/api/ai/settings" && method === "PUT") {
+        const token = headers.get("x-csrf-token");
+        putTokens.push(token);
+        if (token === "csrf-stale") {
+          return jsonResponse({ error: { code: "unauthorized", message: "CSRF stale" } }, 403);
+        }
+        return jsonResponse({ ok: true });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const { store } = createTestStore("/");
+    await flushMicrotasks();
+
+    const authorizedFetch = createAuthorizedPelenFetch(store);
+    const res = await authorizedFetch("/api/ai/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "openai", model: "gpt-6.2-sol" }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(putTokens).toEqual(["csrf-stale", "csrf-fresh"]);
+  });
+
+  test("expired session invalidates when navigating between protected routes (/settings -> /security)", async () => {
+    installMockBrowser();
+    const now = Date.now();
+    let sessionCall = 0;
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        sessionCall += 1;
+        if (sessionCall === 1) {
+          return jsonResponse(
+            makeSession({
+              authenticated: true,
+              tokenConfigured: true,
+              expiresAt: now - 1_000,
+              csrfToken: "csrf-expired",
+            }),
+          );
+        }
+        return jsonResponse(
+          makeSession({
+            authenticated: false,
+            tokenConfigured: true,
+            canMutate: false,
+            csrfToken: null,
+            expiresAt: null,
+          }),
+        );
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView({ serverNow: now }));
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store, setPath } = createTestStore("/settings");
+    await flushMicrotasks();
+    expect(store.view()).not.toBeNull();
+
+    setPath("/security");
+    await flushMicrotasks();
+
+    expect(sessionCall).toBe(2);
+    expect(store.authenticated()).toBe(false);
+    expect(store.view()).toBeNull();
+  });
+
+  test("createAuthorizedPelenFetch coalesces concurrent 403 CSRF refreshes without aborting siblings", async () => {
+    installMockBrowser();
+    let sessionCall = 0;
+    const deleteAttempts: Array<{ url: string; csrf: string | null }> = [];
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (url === "/api/security/session") {
+        sessionCall += 1;
+        return jsonResponse(
+          makeSession({ csrfToken: sessionCall === 1 ? "csrf-old" : "csrf-rotated" }),
+        );
+      }
+      if (url.startsWith("/api/chat/sessions/") && method === "DELETE") {
+        const csrf = headers.get("x-csrf-token");
+        deleteAttempts.push({ url, csrf });
+        if (csrf === "csrf-old") {
+          return jsonResponse({ error: { code: "unauthorized", message: "CSRF stale" } }, 403);
+        }
+        return jsonResponse({ deleted: true });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const { store } = createTestStore("/");
+    await flushMicrotasks();
+
+    const authorizedFetch = createAuthorizedPelenFetch(store);
+    const [r1, r2] = await Promise.all([
+      authorizedFetch("/api/chat/sessions/s1", { method: "DELETE" }),
+      authorizedFetch("/api/chat/sessions/s2", { method: "DELETE" }),
+    ]);
+
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(sessionCall).toBe(2); // 1 initial mount + 1 coalesced refresh for both 403s
+    expect(deleteAttempts).toEqual([
+      { url: "/api/chat/sessions/s1", csrf: "csrf-old" },
+      { url: "/api/chat/sessions/s2", csrf: "csrf-old" },
+      { url: "/api/chat/sessions/s1", csrf: "csrf-rotated" },
+      { url: "/api/chat/sessions/s2", csrf: "csrf-rotated" },
+    ]);
+  });
+
+  test("saveAuditSystemPrompt retries once on stale 403 CSRF and emits session-expired toast on expired 403", async () => {
+    installMockBrowser();
+    let sessionCall = 0;
+    let promptPutCall = 0;
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (url === "/api/security/session") {
+        sessionCall += 1;
+        if (sessionCall === 1) {
+          return jsonResponse(makeSession({ csrfToken: "csrf-1" }));
+        }
+        if (sessionCall === 2) {
+          return jsonResponse(makeSession({ csrfToken: "csrf-2" }));
+        }
+        return jsonResponse(
+          makeSession({
+            authenticated: false,
+            tokenConfigured: true,
+            canMutate: false,
+            csrfToken: null,
+            expiresAt: null,
+          }),
+        );
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView());
+      }
+      if (url === "/api/security/prompt" && method === "PUT") {
+        promptPutCall += 1;
+        const csrf = headers.get("x-csrf-token");
+        if (promptPutCall === 1 && csrf === "csrf-1") {
+          return jsonResponse({ ok: false, error: "CSRF expired" }, 403);
+        }
+        if (promptPutCall === 2 && csrf === "csrf-2") {
+          return jsonResponse({
+            ok: true,
+            message: "Audit system prompt saved.",
+            csrfToken: "csrf-3",
+            view: makeView({
+              settings: { ...makeView().settings, aiSystemPrompt: "Updated prompt" },
+            }),
+          });
+        }
+        return jsonResponse({ ok: false, error: "Session expired" }, 403);
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const { store } = createTestStore("/settings");
+    await flushMicrotasks();
+
+    // Case 1: Stale CSRF rotates cleanly and succeeds on retry
+    const firstRes = await store.saveAuditSystemPrompt("Updated prompt");
+    expect(firstRes.ok).toBe(true);
+    expect(store.view()?.settings.aiSystemPrompt).toBe("Updated prompt");
+    expect(promptPutCall).toBe(2);
+
+    // Case 2: 403 caused by expired session emits warning toast rather than silent cancel
+    recordedToasts.length = 0;
+    const secondRes = await store.saveAuditSystemPrompt("Another prompt");
+    expect(secondRes.ok).toBe(false);
+    expect(secondRes.error).not.toBe("Request cancelled.");
+    expect(recordedToasts.some((t) => t.title === "Session expired")).toBe(true);
   });
 });

@@ -2,24 +2,29 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import {
   anthropic,
-  fileCooldownStore,
-  kerf,
-  KerfError,
   openai,
   openaiCompatible,
   opencodeGo,
+  pelen,
+  PelenError,
   RoutesExhaustedError,
-} from "kerf";
+} from "@pelen/kit/ai";
 import type {
   Cooldown,
   CooldownStore,
   Message,
+  ModelDefinition,
   ProviderConfig,
   RequestOptions,
+  Route,
+  Router,
   RoutingPolicy,
   ToolCall,
   ToolDefinition,
-} from "kerf";
+} from "@pelen/kit/ai";
+import { fileCooldownStore } from "@pelen/kit/ai/fs";
+import type { AiModelOverride, AiQuickPick } from "@pelen/kit/chat";
+import type { AiChatRouting } from "@pelen/kit/chat/server";
 import type { AiProviderClient, AiToolCall, AiTurnRequest, AiTurnResponse } from "./ai-analyst";
 import { isLocalOrPrivateHost, redactSecrets } from "./config";
 import type { HttpFetcher, SecuritySecrets, SecuritySettings } from "./types";
@@ -28,6 +33,21 @@ export interface AiProviderClientOptions {
   fetcher?: HttpFetcher;
   cooldowns?: CooldownStore;
   timeoutMs?: number;
+  router?: SecurityAiRouterBundle;
+  resolveRouting?: () => Promise<AiChatRouting> | AiChatRouting;
+}
+
+export interface SecurityAiRouterBundle {
+  router: Router;
+  providers: readonly ProviderConfig[];
+  configuredProviderIds: ReadonlySet<string>;
+  hasConfiguredProvider: boolean;
+  catalog: ReadonlyMap<string, readonly string[]>;
+  quickPicks: readonly AiQuickPick[];
+  defaultRoute?: AiModelOverride;
+  cooldowns: CooldownStore;
+  timeoutMs: number;
+  session?: AsyncLocalStorage<string>;
 }
 
 export type ProviderFailureReason =
@@ -62,9 +82,13 @@ export const PROVIDER_MAX_TOKENS = 4_096;
 const USER_AGENT = "basho-security-analyst/1.0";
 const LEGACY_ZEN_PATH = /\/zen\/(?:go\/)?v1(?:\/|$)/i;
 const OPENAI_GPT6_MODEL = /^gpt-6(?:$|[.-])/i;
-const OPENAI_MODELS = ["gpt-6-luna", "gpt-6.2-sol"];
-const ANTHROPIC_MODELS = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"];
-const DEFAULT_GO_MODEL = "deepseek-v4.1-flash";
+export const OPENAI_MODELS = ["gpt-6-luna", "gpt-6.2-sol"] as const;
+export const ANTHROPIC_MODELS = [
+  "claude-haiku-5-5",
+  "claude-sonnet-5-5",
+  "claude-opus-5-5",
+] as const;
+export const DEFAULT_GO_MODEL = "deepseek-v4.1-flash";
 
 const ROUTING_POLICY = {
   fallbackOn: ["rate_limited", "provider_unavailable", "timeout"],
@@ -77,22 +101,23 @@ function allowedUrl(raw: string, expectedOrigin?: string): URL {
   try {
     url = new URL(raw);
   } catch {
-    throw new KerfError("policy");
+    throw new PelenError("policy");
   }
   if (
     (url.protocol !== "https:" && url.protocol !== "http:") ||
-    url.username || url.password ||
+    url.username ||
+    url.password ||
     (expectedOrigin !== undefined && url.origin !== expectedOrigin) ||
     (url.protocol === "http:" && !isLocalOrPrivateHost(url.hostname)) ||
     LEGACY_ZEN_PATH.test(url.pathname)
   ) {
-    throw new KerfError("policy");
+    throw new PelenError("policy");
   }
   return url;
 }
 
 function isRedirectError(error: unknown): boolean {
-  // Node fetch may put the redirect rejection in a nested cause.
+  // Node/Bun fetch may put the redirect rejection in a nested cause.
   const seen = new Set<unknown>();
   let current = error;
   while (current instanceof Error && !seen.has(current)) {
@@ -137,6 +162,11 @@ function normalizeOpenAiToolTurnBody(
   };
 }
 
+function isSseContentType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  return contentType.toLowerCase().includes("text/event-stream");
+}
+
 function createSafeFetcher(
   expectedOrigin: string,
   fetcher?: HttpFetcher,
@@ -147,12 +177,17 @@ function createSafeFetcher(
     input: string | URL | Request,
     init?: RequestInit,
   ): Promise<Response> => {
-    const url = typeof input === "string"
-      ? input
-      : input instanceof URL ? input.toString() : input.url;
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
     const parsed = allowedUrl(url, expectedOrigin);
 
-    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    const headers = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined),
+    );
     const scanId = options?.session?.getStore();
     if (scanId !== undefined) headers.set("x-opencode-session", scanId);
     let nextInit: RequestInit = { ...init, headers, redirect: "error" };
@@ -167,22 +202,26 @@ function createSafeFetcher(
     try {
       response = await transport(url, nextInit);
     } catch (error) {
-      if (isRedirectError(error)) throw new KerfError("policy");
+      if (isRedirectError(error)) throw new PelenError("policy");
       throw error;
     }
     if (response.status >= 300 && response.status < 400) {
-      throw new KerfError("policy");
+      throw new PelenError("policy");
     }
     if (response.redirected) allowedUrl(response.url, expectedOrigin);
 
     if (response.status >= 200 && response.status < 300) {
+      // Allow SSE streams (used by Pelen streaming chat) through directly while
+      // still validating JSON envelopes on non-streaming responses.
+      if (isSseContentType(response.headers.get("content-type"))) {
+        return response;
+      }
       const raw = await response.text();
       try {
         validateResponseEnvelope(validateJsonObject(JSON.parse(raw)), parsed.pathname);
       } catch {
-        throw new KerfError("invalid_output");
+        throw new PelenError("invalid_output");
       }
-      // Preserve the response for Kerf's own envelope and verdict validation.
       return new Response(raw, {
         status: response.status,
         statusText: response.statusText,
@@ -197,16 +236,17 @@ function createSafeFetcher(
 function resolveModel(
   preference: string,
   catalog: ReadonlyMap<string, readonly string[]>,
-  providers: readonly ProviderConfig[],
-): RequestOptions {
+  configuredProviderIds: ReadonlySet<string>,
+): { provider: string; model: string; fallback: true } {
   const slash = preference.indexOf("/");
   const model = slash === -1 ? preference : preference.slice(slash + 1);
-  const owners = slash === -1
-    ? [...catalog].filter(([, models]) => models.includes(model)).map(([id]) => id)
-    : [preference.slice(0, slash)].filter((id) => catalog.get(id)?.includes(model));
+  const owners =
+    slash === -1
+      ? [...catalog].filter(([, models]) => models.includes(model)).map(([id]) => id)
+      : [preference.slice(0, slash)].filter((id) => catalog.get(id)?.includes(model));
   const provider = owners[0];
-  if (owners.length !== 1 || !providers.some((entry) => entry.id === provider)) {
-    throw new KerfError("route_unresolved");
+  if (owners.length !== 1 || !provider || !configuredProviderIds.has(provider)) {
+    throw new PelenError("route_unresolved");
   }
   return { provider, model, fallback: true };
 }
@@ -243,7 +283,7 @@ function translateMessages(request: AiTurnRequest): Message[] {
           content: serializeContent(message.content),
         };
       default:
-        throw new KerfError("invalid_request");
+        throw new PelenError("invalid_request");
     }
   });
 }
@@ -270,21 +310,27 @@ function translateFinalMessages(request: AiTurnRequest): Message[] {
 function translateTools(request: AiTurnRequest): ToolDefinition[] {
   return request.tools.flatMap((tool) => {
     if (tool.type !== "function") return [];
-    return [{
-      name: tool.function.name,
-      ...(tool.function.description !== undefined ? { description: tool.function.description } : {}),
-      inputSchema: tool.function.parameters ?? {
-        type: "object",
-        properties: {},
-        additionalProperties: false,
+    return [
+      {
+        name: tool.function.name,
+        ...(tool.function.description !== undefined
+          ? { description: tool.function.description }
+          : {}),
+        inputSchema: tool.function.parameters ?? {
+          type: "object",
+          properties: {},
+          additionalProperties: false,
+        },
       },
-    }];
+    ];
   });
 }
 
 function mapToolCalls(toolCalls: readonly ToolCall[]): AiToolCall[] {
   return toolCalls.map(({ id, name, arguments: args }) => ({
-    id, name, arguments: args,
+    id,
+    name,
+    arguments: args,
   }));
 }
 
@@ -294,7 +340,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function validateJsonObject(value: unknown): Record<string, unknown> {
   if (!isPlainObject(value)) {
-    throw new KerfError("invalid_output");
+    throw new PelenError("invalid_output");
   }
   return value;
 }
@@ -302,44 +348,74 @@ function validateJsonObject(value: unknown): Record<string, unknown> {
 function validateResponseEnvelope(body: Record<string, unknown>, pathname: string): void {
   if (pathname.endsWith("/chat/completions")) {
     const choices = body.choices;
-    if (!Array.isArray(choices) || choices.length === 0 || !isPlainObject(choices[0]) ||
-        !isPlainObject(choices[0].message)) {
-      throw new KerfError("invalid_output");
+    if (
+      !Array.isArray(choices) ||
+      choices.length === 0 ||
+      !isPlainObject(choices[0]) ||
+      !isPlainObject(choices[0].message)
+    ) {
+      throw new PelenError("invalid_output");
     }
     const { content, tool_calls, function_call } = choices[0].message;
-    if (content !== undefined && content !== null && typeof content !== "string" &&
-        !(Array.isArray(content) && content.every(isPlainObject))) {
-      throw new KerfError("invalid_output");
+    if (
+      content !== undefined &&
+      content !== null &&
+      typeof content !== "string" &&
+      !(Array.isArray(content) && content.every(isPlainObject))
+    ) {
+      throw new PelenError("invalid_output");
     }
-    if (tool_calls !== undefined && tool_calls !== null &&
-        !(Array.isArray(tool_calls) && tool_calls.every((call) =>
-          isPlainObject(call) && call.type === "function" &&
-          typeof call.id === "string" && isPlainObject(call.function) &&
-          typeof call.function.name === "string" && typeof call.function.arguments === "string",
-        ))) {
-      throw new KerfError("invalid_output");
+    if (
+      tool_calls !== undefined &&
+      tool_calls !== null &&
+      !(
+        Array.isArray(tool_calls) &&
+        tool_calls.every(
+          (call) =>
+            isPlainObject(call) &&
+            call.type === "function" &&
+            typeof call.id === "string" &&
+            isPlainObject(call.function) &&
+            typeof call.function.name === "string" &&
+            typeof call.function.arguments === "string",
+        )
+      )
+    ) {
+      throw new PelenError("invalid_output");
     }
-    if (choices[0].finish_reason === "function_call" ||
-        (function_call !== undefined && function_call !== null)) {
-      throw new KerfError("invalid_output");
+    if (
+      choices[0].finish_reason === "function_call" ||
+      (function_call !== undefined && function_call !== null)
+    ) {
+      throw new PelenError("invalid_output");
     }
-    if (choices[0].finish_reason === "tool_calls" &&
-        !(Array.isArray(tool_calls) && tool_calls.length > 0)) {
-      throw new KerfError("invalid_output");
+    if (
+      choices[0].finish_reason === "tool_calls" &&
+      !(Array.isArray(tool_calls) && tool_calls.length > 0)
+    ) {
+      throw new PelenError("invalid_output");
     }
   } else if (pathname.endsWith("/messages")) {
-    if (!Array.isArray(body.content) || !body.content.every((block) =>
-      isPlainObject(block) && typeof block.type === "string" &&
-      (block.type !== "text" || typeof block.text === "string") &&
-      (block.type !== "tool_use" || (
-        typeof block.id === "string" && typeof block.name === "string" && isPlainObject(block.input)
-      )),
-    )) {
-      throw new KerfError("invalid_output");
+    if (
+      !Array.isArray(body.content) ||
+      !body.content.every(
+        (block) =>
+          isPlainObject(block) &&
+          typeof block.type === "string" &&
+          (block.type !== "text" || typeof block.text === "string") &&
+          (block.type !== "tool_use" ||
+            (typeof block.id === "string" &&
+              typeof block.name === "string" &&
+              isPlainObject(block.input))),
+      )
+    ) {
+      throw new PelenError("invalid_output");
     }
-    if (body.stop_reason === "tool_use" &&
-        !body.content.some((block) => isPlainObject(block) && block.type === "tool_use")) {
-      throw new KerfError("invalid_output");
+    if (
+      body.stop_reason === "tool_use" &&
+      !body.content.some((block) => isPlainObject(block) && block.type === "tool_use")
+    ) {
+      throw new PelenError("invalid_output");
     }
   }
 }
@@ -385,39 +461,47 @@ async function normalizeError(
   if (signal.aborted) {
     return new AiProviderError("timeout", "AI provider request timed out");
   }
-  const code = error instanceof KerfError ? error.code : undefined;
+  const code = error instanceof PelenError ? error.code : undefined;
   const exhausted = error instanceof RoutesExhaustedError ? error : undefined;
   const failures = exhausted?.attempts.filter((attempt) => attempt.outcome === "failed") ?? [];
   const realFailures = failures.filter((attempt) => attempt.code !== "unsupported_capability");
   if (
-    code === "aborted" || code === "timeout" ||
+    code === "aborted" ||
+    code === "timeout" ||
     (realFailures.length > 0 && realFailures.every((attempt) => attempt.code === "timeout"))
   ) {
     return new AiProviderError("timeout", "AI provider request timed out");
   }
 
-  let rateLimited = code === "rate_limited" || failures.some((attempt) => attempt.code === "rate_limited");
+  let rateLimited =
+    code === "rate_limited" || failures.some((attempt) => attempt.code === "rate_limited");
   let hint: RetryAfterHint | undefined;
-  if (code === "rate_limited" && error instanceof KerfError) {
+  if (code === "rate_limited" && error instanceof PelenError) {
     const ms = error.retryAfterMs;
     if (typeof ms === "number" && Number.isFinite(ms) && ms >= 0) {
       hint = { kind: "seconds", seconds: ms / 1_000 };
     }
   } else if (exhausted) {
     const scopeKey = (route: { provider: string; model: string }): string =>
-      providers.find((provider) => provider.id === route.provider)?.quotaScope?.(route) ?? route.provider;
+      providers.find((provider) => provider.id === route.provider)?.quotaScope?.(route) ??
+      route.provider;
     const involved = new Set(exhausted.attempts.map((attempt) => scopeKey(attempt.route)));
-    const skipped = new Set(exhausted.attempts.flatMap((attempt) =>
-      attempt.outcome === "skipped" && attempt.reason === "cooldown"
-        ? [scopeKey(attempt.route)] : [],
-    ));
+    const skipped = new Set(
+      exhausted.attempts.flatMap((attempt) =>
+        attempt.outcome === "skipped" && attempt.reason === "cooldown"
+          ? [scopeKey(attempt.route)]
+          : [],
+      ),
+    );
     try {
       const entries = await listCooldownsBounded(cooldowns, signal, deadlineAt);
       const now = Date.now();
-      const active = entries.filter((entry) =>
-        involved.has(entry.key) && Number.isFinite(entry.until) && entry.until > now,
+      const active = entries.filter(
+        (entry) => involved.has(entry.key) && Number.isFinite(entry.until) && entry.until > now,
       );
-      rateLimited ||= active.some((entry) => skipped.has(entry.key) && entry.reason === "rate_limited");
+      rateLimited ||= active.some(
+        (entry) => skipped.has(entry.key) && entry.reason === "rate_limited",
+      );
       const activeScopes = new Set(active.map((entry) => entry.key));
       if (involved.size > 0 && [...involved].every((key) => activeScopes.has(key))) {
         hint = { kind: "date", epochMs: Math.min(...active.map((entry) => entry.until)) };
@@ -428,14 +512,101 @@ async function normalizeError(
   }
   if (signal.aborted) return new AiProviderError("timeout", "AI provider request timed out");
   if (rateLimited) return new AiProviderError("rate_limited", "AI provider rate limited", hint);
-  return new AiProviderError("provider_unavailable", redactSecrets("AI provider unavailable", secrets));
+  return new AiProviderError(
+    "provider_unavailable",
+    redactSecrets("AI provider unavailable", secrets),
+  );
 }
 
-export function createAiProviderClient(
+function modelDefs(ids: readonly string[]): ModelDefinition[] {
+  return ids.map((id) => ({
+    id,
+    capabilities: { tools: true, jsonObject: true },
+  }));
+}
+
+export function buildSecurityQuickPicks(
+  settings: SecuritySettings,
+  configuredProviderIds: ReadonlySet<string>,
+): readonly AiQuickPick[] {
+  if (settings.ai.provider === "openai-compatible") {
+    const model = settings.ai.model ?? DEFAULT_GO_MODEL;
+    const cleanModel =
+      model.startsWith("opencode-go/") && model.length > "opencode-go/".length
+        ? model.slice("opencode-go/".length)
+        : model;
+    return [
+      {
+        id: "custom-default",
+        label: cleanModel,
+        description: "Custom OpenAI-compatible endpoint",
+        provider: "openai-compatible",
+        model: cleanModel,
+      },
+    ];
+  }
+
+  const picks: AiQuickPick[] = [];
+  if (configuredProviderIds.has("opencode-go")) {
+    picks.push({
+      id: "go-deepseek-flash",
+      label: "DeepSeek V4.1 Flash",
+      description: "Default · OpenCode Go subscription",
+      provider: "opencode-go",
+      model: DEFAULT_GO_MODEL,
+    });
+  }
+  if (configuredProviderIds.has("openai")) {
+    picks.push(
+      {
+        id: "openai-luna",
+        label: "GPT-6 Luna",
+        description: "Fast · OpenAI",
+        provider: "openai",
+        model: "gpt-6-luna",
+      },
+      {
+        id: "openai-sol",
+        label: "GPT-6.2 Sol",
+        description: "Flagship · OpenAI",
+        provider: "openai",
+        model: "gpt-6.2-sol",
+      },
+    );
+  }
+  if (configuredProviderIds.has("anthropic")) {
+    picks.push(
+      {
+        id: "anthropic-haiku",
+        label: "Claude Haiku 5.5",
+        description: "Fast · Anthropic",
+        provider: "anthropic",
+        model: "claude-haiku-5-5",
+      },
+      {
+        id: "anthropic-sonnet",
+        label: "Claude Sonnet 5.5",
+        description: "Balanced · Anthropic",
+        provider: "anthropic",
+        model: "claude-sonnet-5-5",
+      },
+      {
+        id: "anthropic-opus",
+        label: "Claude Opus 5.5",
+        description: "Deep · Anthropic",
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+      },
+    );
+  }
+  return picks;
+}
+
+export function createSecurityAiRouter(
   settings: SecuritySettings,
   secrets: SecuritySecrets,
   options?: HttpFetcher | AiProviderClientOptions,
-): AiProviderClient | undefined {
+): SecurityAiRouterBundle {
   const config = typeof options === "function" ? { fetcher: options } : (options ?? {});
   const cooldowns = config.cooldowns ?? fileCooldownStore();
   const timeoutMs =
@@ -444,84 +615,211 @@ export function createAiProviderClient(
     config.timeoutMs > 0
       ? config.timeoutMs
       : PROVIDER_TIMEOUT_MS;
+
   const providers: ProviderConfig[] = [];
+  const configuredProviderIds = new Set<string>();
   const goModels = [...new Set([DEFAULT_GO_MODEL, ...(settings.ai.opencodeGoAllow ?? [])])];
   const catalog = new Map<string, readonly string[]>([
     ["opencode-go", goModels],
-    ["openai", OPENAI_MODELS],
-    ["anthropic", ANTHROPIC_MODELS],
+    ["openai", [...OPENAI_MODELS]],
+    ["anthropic", [...ANTHROPIC_MODELS]],
   ]);
   const headers = { "User-Agent": USER_AGENT };
-  const session = settings.ai.provider === "openai-compatible" && settings.ai.sessionHeader
-    ? new AsyncLocalStorage<string>() : undefined;
+  const session =
+    settings.ai.provider === "openai-compatible" && settings.ai.sessionHeader
+      ? new AsyncLocalStorage<string>()
+      : undefined;
 
   if (settings.ai.provider === "openai-compatible") {
     const apiKey = secrets.aiKey?.trim();
-    if (!apiKey) return undefined;
-    const baseURL = settings.ai.baseURL;
-    if (!baseURL) throw new AiProviderError("provider_unavailable", "AI provider requires a base URL");
-    const parsedUrl = allowedUrl(baseURL);
-    const canonicalEndpoint = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}${parsedUrl.search}`;
-    const endpointScope = `openai-compatible:${createHash("sha256").update(canonicalEndpoint).digest("hex").slice(0, 16)}`;
     const model = settings.ai.model ?? DEFAULT_GO_MODEL;
-    const defaultModel = model.startsWith("opencode-go/") && model.length > "opencode-go/".length
-      ? model.slice("opencode-go/".length) : model;
-    providers.push(openaiCompatible({
-      id: "openai-compatible", baseURL, apiKey, defaultModel, headers,
-      quotaScope: () => endpointScope,
-      fetch: createSafeFetcher(parsedUrl.origin, config.fetcher, { session }),
-    }));
-  } else {
-    if (secrets.aiKey?.trim()) {
-      providers.push(opencodeGo({
-        id: "opencode-go", apiKey: secrets.aiKey.trim(),
-        defaultModel: DEFAULT_GO_MODEL, allow: goModels, headers,
-        fetch: createSafeFetcher("https://opencode.ai", config.fetcher),
-      }));
+    const defaultModel =
+      model.startsWith("opencode-go/") && model.length > "opencode-go/".length
+        ? model.slice("opencode-go/".length)
+        : model;
+    catalog.clear();
+    catalog.set("openai-compatible", [defaultModel]);
+    if (apiKey) {
+      const baseURL = settings.ai.baseURL;
+      if (!baseURL) {
+        throw new AiProviderError("provider_unavailable", "AI provider requires a base URL");
+      }
+      const parsedUrl = allowedUrl(baseURL);
+      const canonicalEndpoint = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}${parsedUrl.search}`;
+      const endpointScope = `openai-compatible:${createHash("sha256").update(canonicalEndpoint).digest("hex").slice(0, 16)}`;
+      configuredProviderIds.add("openai-compatible");
+      providers.push(
+        openaiCompatible({
+          id: "openai-compatible",
+          baseURL,
+          apiKey,
+          defaultModel,
+          models: modelDefs([defaultModel]),
+          headers,
+          quotaScope: () => endpointScope,
+          fetch: createSafeFetcher(parsedUrl.origin, config.fetcher, { session }),
+        }),
+      );
+    } else {
+      // Without an API key, register an unconfigured provider placeholder under env: {}
+      // so AI Settings accurately reports "unconfigured" and never emits outbound
+      // requests with openaiCompatible()'s fallback "Bearer local" header.
+      providers.push(
+        openai({
+          id: "openai-compatible",
+          defaultModel,
+          allow: [defaultModel],
+          models: modelDefs([defaultModel]),
+          headers,
+        }),
+      );
     }
-    if (secrets.openaiApiKey?.trim()) {
-      providers.push(openai({
-        id: "openai", apiKey: secrets.openaiApiKey.trim(),
-        defaultModel: "gpt-6-luna", allow: OPENAI_MODELS, headers,
+  } else {
+    const goKey = secrets.aiKey?.trim();
+    const openaiKey = secrets.openaiApiKey?.trim();
+    const anthropicKey = secrets.anthropicApiKey?.trim();
+    if (goKey) configuredProviderIds.add("opencode-go");
+    if (openaiKey) configuredProviderIds.add("openai");
+    if (anthropicKey) configuredProviderIds.add("anthropic");
+
+    // Register all three providers with an isolated empty env so configured
+    // providers run in canonical fallback order while unconfigured ones render
+    // as "unconfigured" in AI Settings and are automatically skipped on fallback.
+    providers.push(
+      opencodeGo({
+        id: "opencode-go",
+        ...(goKey ? { apiKey: goKey } : {}),
+        defaultModel: DEFAULT_GO_MODEL,
+        allow: goModels,
+        models: modelDefs(goModels),
+        headers,
+        fetch: createSafeFetcher("https://opencode.ai", config.fetcher),
+      }),
+      openai({
+        id: "openai",
+        ...(openaiKey ? { apiKey: openaiKey } : {}),
+        defaultModel: "gpt-6-luna",
+        allow: [...OPENAI_MODELS],
+        models: modelDefs(OPENAI_MODELS),
+        headers,
         fetch: createSafeFetcher("https://api.openai.com", config.fetcher, {
           disableReasoningOnToolTurns: true,
         }),
-      }));
-    }
-    if (secrets.anthropicApiKey?.trim()) {
-      providers.push(anthropic({
-        id: "anthropic", apiKey: secrets.anthropicApiKey.trim(),
-        defaultModel: "claude-haiku-5-5", allow: ANTHROPIC_MODELS, headers,
+      }),
+      anthropic({
+        id: "anthropic",
+        ...(anthropicKey ? { apiKey: anthropicKey } : {}),
+        defaultModel: "claude-haiku-5-5",
+        allow: [...ANTHROPIC_MODELS],
+        models: modelDefs(ANTHROPIC_MODELS),
+        headers,
         fetch: createSafeFetcher("https://api.anthropic.com", config.fetcher),
-      }));
-    }
+      }),
+    );
   }
-  if (!providers.length) return undefined;
 
-  const router = kerf({
+  let defaultRoute: AiModelOverride | undefined;
+  if (settings.ai.provider === "kerf" && settings.ai.model !== undefined) {
+    try {
+      const resolved = resolveModel(settings.ai.model, catalog, configuredProviderIds);
+      defaultRoute = { provider: resolved.provider, model: resolved.model };
+    } catch {
+      defaultRoute = undefined;
+    }
+  } else if (settings.ai.provider === "openai-compatible" && configuredProviderIds.has("openai-compatible")) {
+    const model = settings.ai.model ?? DEFAULT_GO_MODEL;
+    const cleanModel =
+      model.startsWith("opencode-go/") && model.length > "opencode-go/".length
+        ? model.slice("opencode-go/".length)
+        : model;
+    defaultRoute = { provider: "openai-compatible", model: cleanModel };
+  }
+
+  // Fallback ladder seeds any resolved deployment defaultRoute first (followed by the
+  // remaining configured providers in canonical order) so AiAnalyst, AuditorChat, and
+  // AI Settings share the exact same deployment default while keeping fallback intact.
+  const remainingConfigured = providers
+    .map((p) => p.id!)
+    .filter((id) => configuredProviderIds.has(id) && id !== defaultRoute?.provider);
+  const configuredFallback: Array<string | Route> = defaultRoute
+    ? [defaultRoute, ...remainingConfigured]
+    : providers.map((p) => p.id!).filter((id) => configuredProviderIds.has(id));
+  const fallback: Array<string | Route> =
+    configuredFallback.length > 0 ? configuredFallback : providers.map((p) => p.id!);
+
+  const router = pelen({
     providers,
-    fallback: providers.map((provider) => provider.id!),
+    fallback,
     policy: ROUTING_POLICY,
     cooldowns,
     timeoutMs,
+    env: {},
   });
+
+  return {
+    router,
+    providers,
+    configuredProviderIds,
+    hasConfiguredProvider: configuredProviderIds.size > 0,
+    catalog,
+    quickPicks: buildSecurityQuickPicks(settings, configuredProviderIds),
+    ...(defaultRoute ? { defaultRoute } : {}),
+    cooldowns,
+    timeoutMs,
+    ...(session ? { session } : {}),
+  };
+}
+
+export function createAiProviderClient(
+  settings: SecuritySettings,
+  secrets: SecuritySecrets,
+  options?: HttpFetcher | AiProviderClientOptions,
+): AiProviderClient | undefined {
+  const config = typeof options === "function" ? { fetcher: options } : (options ?? {});
+  const bundle = config.router ?? createSecurityAiRouter(settings, secrets, config);
+  if (!bundle.hasConfiguredProvider) {
+    return undefined;
+  }
+
+  const { router, providers, configuredProviderIds, catalog, cooldowns, timeoutMs, session } = bundle;
 
   return {
     complete(request): Promise<AiTurnResponse> {
       const executeTurn = async (): Promise<AiTurnResponse> => {
         const deadlineAt = performance.now() + timeoutMs;
         try {
-          if (request.signal.aborted) throw new KerfError("aborted");
-          const preferredRoute = settings.ai.provider === "kerf" && settings.ai.model !== undefined
-            ? resolveModel(settings.ai.model, catalog, providers) : {};
+          if (request.signal.aborted) throw new PelenError("aborted");
+
+          const dynamicRouting = config.resolveRouting
+            ? await config.resolveRouting()
+            : undefined;
+
+          let routeSelection: Partial<RequestOptions> = {};
+          if (dynamicRouting?.override) {
+            routeSelection = {
+              provider: dynamicRouting.override.provider,
+              model: dynamicRouting.override.model,
+              fallback: true,
+              ...(dynamicRouting.ladder ? { ladder: dynamicRouting.ladder } : {}),
+            };
+          } else if (dynamicRouting?.ladder && dynamicRouting.ladder.length > 0) {
+            routeSelection = { ladder: dynamicRouting.ladder };
+          } else if (settings.ai.provider === "kerf" && settings.ai.model !== undefined) {
+            routeSelection = resolveModel(settings.ai.model, catalog, configuredProviderIds);
+          }
+
           const common = {
-            messages: request.tools.length > 0 ? translateMessages(request) : translateFinalMessages(request),
+            messages:
+              request.tools.length > 0
+                ? translateMessages(request)
+                : translateFinalMessages(request),
             maxTokens: PROVIDER_MAX_TOKENS,
             timeoutMs,
             signal: request.signal,
-            ...preferredRoute,
+            ...routeSelection,
             ...(settings.ai.provider === "kerf" && settings.ai.sessionHeader
-              ? { session: request.scanId } : {}),
+              ? { session: request.scanId }
+              : {}),
           };
           if (request.tools.length > 0) {
             const completion = await router.complete({
@@ -530,7 +828,10 @@ export function createAiProviderClient(
               toolChoice: "auto",
             });
             const calls = mapToolCalls(completion.toolCalls);
-            return { ...(completion.text || calls.length === 0 ? { content: completion.text } : {}), calls };
+            return {
+              ...(completion.text || calls.length === 0 ? { content: completion.text } : {}),
+              calls,
+            };
           }
 
           const result = await router.completeObject({
@@ -548,13 +849,23 @@ export function createAiProviderClient(
           }
           return { content: JSON.stringify(result.value), calls: [] };
         } catch (error) {
-          if (!request.signal.aborted &&
-              error instanceof KerfError && error.code === "invalid_output") {
+          if (
+            !request.signal.aborted &&
+            error instanceof PelenError &&
+            error.code === "invalid_output"
+          ) {
             return request.tools.length > 0
               ? { content: "", calls: [], invalidResponse: true }
               : { content: "", calls: [] };
           }
-          throw await normalizeError(error, request.signal, cooldowns, secrets, deadlineAt, providers);
+          throw await normalizeError(
+            error,
+            request.signal,
+            cooldowns,
+            secrets,
+            deadlineAt,
+            providers,
+          );
         }
       };
       return session ? session.run(request.scanId, executeTurn) : executeTurn();

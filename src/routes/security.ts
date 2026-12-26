@@ -1,10 +1,12 @@
 import { Hono, type Context } from "hono";
 import type { SecurityAuth } from "../security/auth";
+import { validateAiSystemPrompt } from "../security/config";
 import type { SecurityRuntime } from "../security/runtime";
 import {
   alertChannels,
   criterionIds,
   lockdownModes,
+  MAX_AI_SYSTEM_PROMPT_CHARS,
   type AlertChannel,
   type CriterionId,
   type LockdownMode,
@@ -17,6 +19,7 @@ import {
 } from "./pages";
 
 const MAX_FORM_BYTES = 16 * 1024;
+const MAX_PROMPT_BODY_BYTES = 64 * 1024;
 const MAX_FORM_FIELDS = 64;
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_WINDOW_MS = 5 * 60 * 1_000;
@@ -813,6 +816,130 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
   });
 
   // -------------------------------------------------------------------------
+  // Audit system prompt API routes (GET / PUT / DELETE)
+  // -------------------------------------------------------------------------
+
+  app.get("/api/security/prompt", (c) => {
+    c.header("Cache-Control", "no-store");
+    const peerIp = peer(c.req.raw);
+    if (!auth.authorizeRead(c.req.raw, peerIp)) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    const view = runtime.view();
+    return c.json(
+      {
+        systemPrompt: view.settings.aiSystemPrompt,
+        defaultSystemPrompt: view.settings.defaultAiSystemPrompt,
+        maxLength: MAX_AI_SYSTEM_PROMPT_CHARS,
+      },
+      200,
+    );
+  });
+
+  app.put("/api/security/prompt", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const peerIp = peer(c.req.raw);
+    if (!auth.authorizeRead(c.req.raw, peerIp)) {
+      return c.json({ ok: false, error: "Unauthorized" }, 401);
+    }
+    if (!auth.authorizeMutation(c.req.raw, peerIp)) {
+      return c.json({ ok: false, error: "Forbidden: authorization or CSRF check failed." }, 403);
+    }
+    if (!isJsonContentType(c.req.raw.headers.get("content-type"))) {
+      return c.json({ ok: false, error: "Expected application/json body." }, 415);
+    }
+    const read = await readBoundedText(c.req.raw, MAX_PROMPT_BODY_BYTES);
+    if (!read.ok) {
+      return c.json({ ok: false, error: read.message }, read.status);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(read.text);
+    } catch {
+      return c.json({ ok: false, error: "Invalid JSON body." }, 400);
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return c.json({ ok: false, error: "Expected JSON object with systemPrompt." }, 400);
+    }
+    const keys = Object.keys(parsed);
+    if (keys.some((k) => k !== "systemPrompt") || !Object.prototype.hasOwnProperty.call(parsed, "systemPrompt")) {
+      return c.json({ ok: false, error: "Expected JSON object containing only systemPrompt." }, 400);
+    }
+
+    const rawPrompt = (parsed as { systemPrompt: unknown }).systemPrompt;
+    let validated: string | undefined;
+    try {
+      validated = validateAiSystemPrompt(rawPrompt, "systemPrompt");
+    } catch (error) {
+      return c.json(
+        { ok: false, error: error instanceof Error ? error.message : "Invalid system prompt." },
+        400,
+      );
+    }
+
+    try {
+      runtime.updateSettings({ aiSystemPrompt: validated ?? null });
+    } catch {
+      return c.json({ ok: false, error: "Unable to save audit system prompt." }, 400);
+    }
+
+    const csrf = auth.csrfToken(c.req.raw, peerIp);
+    if (csrf?.cookie) {
+      c.header("Set-Cookie", csrf.cookie, { append: true });
+    }
+    const view = runtime.view();
+    return c.json(
+      {
+        ok: true,
+        message: validated ? "Audit system prompt saved." : "Audit system prompt reset to default.",
+        systemPrompt: view.settings.aiSystemPrompt,
+        defaultSystemPrompt: view.settings.defaultAiSystemPrompt,
+        maxLength: MAX_AI_SYSTEM_PROMPT_CHARS,
+        view,
+        csrfToken: csrf?.token ?? null,
+        dot: deriveSecurityDot(view),
+      },
+      200,
+    );
+  });
+
+  app.delete("/api/security/prompt", (c) => {
+    c.header("Cache-Control", "no-store");
+    const peerIp = peer(c.req.raw);
+    if (!auth.authorizeRead(c.req.raw, peerIp)) {
+      return c.json({ ok: false, error: "Unauthorized" }, 401);
+    }
+    if (!auth.authorizeMutation(c.req.raw, peerIp)) {
+      return c.json({ ok: false, error: "Forbidden: authorization or CSRF check failed." }, 403);
+    }
+    try {
+      runtime.updateSettings({ aiSystemPrompt: null });
+    } catch {
+      return c.json({ ok: false, error: "Unable to reset audit system prompt." }, 400);
+    }
+
+    const csrf = auth.csrfToken(c.req.raw, peerIp);
+    if (csrf?.cookie) {
+      c.header("Set-Cookie", csrf.cookie, { append: true });
+    }
+    const view = runtime.view();
+    return c.json(
+      {
+        ok: true,
+        message: "Audit system prompt reset to default.",
+        systemPrompt: view.settings.aiSystemPrompt,
+        defaultSystemPrompt: view.settings.defaultAiSystemPrompt,
+        maxLength: MAX_AI_SYSTEM_PROMPT_CHARS,
+        view,
+        csrfToken: csrf?.token ?? null,
+        dot: deriveSecurityDot(view),
+      },
+      200,
+    );
+  });
+
+  // -------------------------------------------------------------------------
   // Login routes
   // -------------------------------------------------------------------------
 
@@ -831,10 +958,10 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
   app.post("/security/login", (c) => handleLogin(c, false));
 
   // -------------------------------------------------------------------------
-  // Security SPA document route
+  // Security, Settings & Chat SPA document routes
   // -------------------------------------------------------------------------
 
-  app.get("/security", (c) => {
+  const serveProtectedSpa = (c: Context) => {
     c.header("Cache-Control", "no-store");
     const peerIp = peer(c.req.raw);
     if (!auth.authorizeRead(c.req.raw, peerIp)) {
@@ -846,7 +973,11 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
       c.header("Set-Cookie", csrf.cookie, { append: true });
     }
     return renderSpaResponse(c, loadSpaHtml);
-  });
+  };
+
+  app.get("/security", serveProtectedSpa);
+  app.get("/settings", serveProtectedSpa);
+  app.get("/chat", serveProtectedSpa);
 
   // -------------------------------------------------------------------------
   // Mutation routes (all routed through guardMutation)

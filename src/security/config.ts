@@ -6,6 +6,7 @@ import {
   alertChannels,
   criterionIds,
   lockdownModes,
+  MAX_AI_SYSTEM_PROMPT_CHARS,
 } from "./types";
 import type {
   AiProviderKind,
@@ -30,7 +31,7 @@ const REMOVED_PROVIDER_MESSAGE =
 
 const AI_PROVIDER_SET = new Set<string>(aiProviderKinds);
 const CHANNEL_SET = new Set<string>(alertChannels);
-const OVERRIDE_KEYS = new Set(["mode", "scanIntervalMinutes", "criteria"]);
+const OVERRIDE_KEYS = new Set(["mode", "scanIntervalMinutes", "criteria", "aiSystemPrompt"]);
 
 export interface LoadSecurityConfigInput {
   env?: Record<string, string | undefined>;
@@ -88,6 +89,24 @@ function validateOpencodeGoAllow(value: unknown): string[] {
     throw new Error("Invalid ai.opencodeGoAllow: expected array of non-empty strings");
   }
   return [...new Set(value.map((model) => validateModel(model, "ai.opencodeGoAllow")))];
+}
+
+export function validateAiSystemPrompt(value: unknown, label: string): string | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new Error(`Invalid ${label}: expected string or null`);
+  }
+  if (value.includes("\0")) {
+    throw new Error(`Invalid ${label}: NUL bytes are not permitted`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return undefined;
+  if (trimmed.length > MAX_AI_SYSTEM_PROMPT_CHARS) {
+    throw new Error(
+      `Invalid ${label}: must be at most ${MAX_AI_SYSTEM_PROMPT_CHARS} characters`,
+    );
+  }
+  return trimmed;
 }
 
 function validateIntRange(value: unknown, min: number, max: number, label: string): number {
@@ -579,6 +598,14 @@ export function loadSecurityConfig(
     fileAi.opencodeGoAllow !== undefined
       ? validateOpencodeGoAllow(fileAi.opencodeGoAllow)
       : undefined;
+  const fileSystemPrompt =
+    fileAi.systemPrompt !== undefined
+      ? validateAiSystemPrompt(fileAi.systemPrompt, "ai.systemPrompt")
+      : undefined;
+  const systemPrompt =
+    overrides.aiSystemPrompt !== undefined
+      ? validateAiSystemPrompt(overrides.aiSystemPrompt, "overrides.aiSystemPrompt")
+      : fileSystemPrompt;
 
   const sessionHeader = withDefault(fileAi.sessionHeader, true);
   if (typeof sessionHeader !== "boolean") {
@@ -652,6 +679,7 @@ export function loadSecurityConfig(
       ...(baseURL !== undefined ? { baseURL } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(opencodeGoAllow !== undefined ? { opencodeGoAllow } : {}),
+      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
       sessionHeader,
       confidenceThreshold,
       triageCooldownMinutes,

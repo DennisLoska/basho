@@ -85,6 +85,8 @@ export interface SecurityViewDto {
     mode: LockdownMode;
     criteria: Record<CriterionId, boolean>;
     scanIntervalMinutes: number;
+    aiSystemPrompt: string | null;
+    defaultAiSystemPrompt: string;
   };
   aiStatus: SecurityScan["aiStatus"];
   scanRunning: boolean;
@@ -125,4 +127,16 @@ export interface SecurityLoginResponseDto {
   view?: SecurityViewDto;
   dot?: SecurityDotState;
   error?: string;
+}
+
+export interface SecurityPromptResponseDto {
+  ok: boolean;
+  message?: string;
+  error?: string;
+  systemPrompt?: string | null;
+  defaultSystemPrompt?: string;
+  maxLength?: number;
+  view?: SecurityViewDto;
+  csrfToken?: string | null;
+  dot?: SecurityDotState;
 }

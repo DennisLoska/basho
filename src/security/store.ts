@@ -40,6 +40,7 @@ const MAX_EVENT_COUNT = 1_000_000_000;
 const DEFAULT_DB_PATH = "data/basho-security.db";
 const BUSY_TIMEOUT_MS = 5_000;
 const MAX_RETAINED_SCANS = 50;
+const MAX_RETAINED_CHAT_SESSIONS = 100;
 const EVENT_RETENTION_DAYS = 14;
 const ACTION_RETENTION_DAYS = 90;
 
@@ -733,6 +734,35 @@ export class SecurityStore implements SecurityStoreContract {
         }
         this.db
           .query("INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)")
+          .run(Date.now());
+      }
+
+      const hasV4 = this.db
+        .query("SELECT version FROM schema_migrations WHERE version = 4")
+        .get() as { version: number } | null;
+      if (!hasV4) {
+        this.db.run(`
+          CREATE TABLE IF NOT EXISTS chat_sessions (
+            id TEXT PRIMARY KEY,
+            principal TEXT NOT NULL,
+            title TEXT,
+            updated_at INTEGER NOT NULL
+          )
+        `);
+        this.db.run(`
+          CREATE INDEX IF NOT EXISTS idx_chat_sessions_principal_updated
+          ON chat_sessions(principal, updated_at DESC)
+        `);
+        this.db.run(`
+          CREATE TABLE IF NOT EXISTS chat_messages (
+            session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            message_json TEXT NOT NULL,
+            PRIMARY KEY (session_id, position)
+          )
+        `);
+        this.db
+          .query("INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?)")
           .run(Date.now());
       }
     });
@@ -1839,6 +1869,226 @@ export class SecurityStore implements SecurityStoreContract {
     });
   }
 
+  readSetting<T>(key: string): T | null {
+    const row = this.db
+      .query("SELECT value_json FROM runtime_settings WHERE key = ?")
+      .get(key) as { value_json: string } | null;
+    if (!row) {
+      return null;
+    }
+    return JSON.parse(row.value_json) as T;
+  }
+
+  writeSetting(key: string, value: unknown): void {
+    this.inImmediateTransaction(() => {
+      this.db
+        .query(
+          `INSERT INTO runtime_settings (key, value_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value_json = excluded.value_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(key, JSON.stringify(value), Date.now());
+    });
+  }
+
+  deleteSetting(key: string): void {
+    this.inImmediateTransaction(() => {
+      this.db.query("DELETE FROM runtime_settings WHERE key = ?").run(key);
+    });
+  }
+
+  compareAndSetSetting<T>(
+    key: string,
+    updater: (current: T | null) => { ok: true; value: T } | { ok: false },
+  ): { ok: true; value: T } | { ok: false } {
+    return this.inImmediateTransaction(() => {
+      const row = this.db
+        .query("SELECT value_json FROM runtime_settings WHERE key = ?")
+        .get(key) as { value_json: string } | null;
+      const current = row ? (JSON.parse(row.value_json) as T) : null;
+      const result = updater(current);
+      if (!result.ok) {
+        return result;
+      }
+      this.db
+        .query(
+          `INSERT INTO runtime_settings (key, value_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value_json = excluded.value_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(key, JSON.stringify(result.value), Date.now());
+      return result;
+    });
+  }
+
+  createChatSession(principal: string, title: string | null, now = Date.now()): string {
+    const id = crypto.randomUUID();
+    this.inImmediateTransaction(() => {
+      this.db
+        .query(
+          `INSERT INTO chat_sessions (id, principal, title, updated_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .run(id, principal, title, now);
+    });
+    return id;
+  }
+
+  loadChatSessionMessages(principal: string, id: string): string[] | null {
+    const session = this.db
+      .query("SELECT id FROM chat_sessions WHERE id = ? AND principal = ?")
+      .get(id, principal) as { id: string } | null;
+    if (!session) {
+      return null;
+    }
+    const rows = this.db
+      .query(
+        `SELECT message_json FROM chat_messages
+         WHERE session_id = ?
+         ORDER BY position ASC`,
+      )
+      .all(id) as { message_json: string }[];
+    return rows.map((row) => row.message_json);
+  }
+
+  appendChatSessionMessages(
+    principal: string,
+    id: string,
+    serializedMessages: readonly string[],
+    now = Date.now(),
+  ): boolean {
+    return this.inImmediateTransaction(() => {
+      const touched = this.db
+        .query(
+          `UPDATE chat_sessions SET updated_at = ?
+           WHERE id = ? AND principal = ?`,
+        )
+        .run(now, id, principal);
+      if (touched.changes === 0) {
+        return false;
+      }
+      let nextPos =
+        (
+          this.db
+            .query(
+              `SELECT COALESCE(MAX(position) + 1, 0) AS next_pos
+               FROM chat_messages
+               WHERE session_id = ?`,
+            )
+            .get(id) as { next_pos: number } | null
+        )?.next_pos ?? 0;
+
+      const insert = this.db.query(
+        `INSERT INTO chat_messages (session_id, position, message_json)
+         VALUES (?, ?, ?)`,
+      );
+      for (const messageJson of serializedMessages) {
+        insert.run(id, nextPos, messageJson);
+        nextPos += 1;
+      }
+      return true;
+    });
+  }
+
+  truncateChatSessionMessages(
+    principal: string,
+    id: string,
+    count: number,
+    now = Date.now(),
+  ): boolean {
+    return this.inImmediateTransaction(() => {
+      const touched = this.db
+        .query(
+          `UPDATE chat_sessions SET updated_at = ?
+           WHERE id = ? AND principal = ?`,
+        )
+        .run(now, id, principal);
+      if (touched.changes === 0) {
+        return false;
+      }
+      this.db
+        .query(
+          `DELETE FROM chat_messages
+           WHERE session_id = ? AND position >= ?`,
+        )
+        .run(id, Math.max(0, Math.floor(count)));
+      return true;
+    });
+  }
+
+  listChatSessions(principal: string): Array<{
+    id: string;
+    title: string | null;
+    updatedAt: number;
+    messageCount: number;
+    firstUserMessageJson: string | null;
+    assistantUsageJson: string;
+  }> {
+    const rows = this.db
+      .query(
+        `SELECT s.id,
+                s.title,
+                s.updated_at,
+                COUNT(m.position) AS message_count,
+                (
+                  SELECT m2.message_json
+                  FROM chat_messages m2
+                  WHERE m2.session_id = s.id
+                    AND json_extract(m2.message_json, '$.role') = 'user'
+                  ORDER BY m2.position ASC
+                  LIMIT 1
+                ) AS first_user_message_json,
+                json_group_array(json_extract(m.message_json, '$.usage')) FILTER (
+                  WHERE json_extract(m.message_json, '$.role') = 'assistant'
+                    AND json_extract(m.message_json, '$.usage') IS NOT NULL
+                ) AS assistant_usage_json
+         FROM chat_sessions s
+         LEFT JOIN chat_messages m ON m.session_id = s.id
+         WHERE s.principal = ?
+         GROUP BY s.id
+         ORDER BY s.updated_at DESC, s.rowid DESC`,
+      )
+      .all(principal) as Array<{
+      id: string;
+      title: string | null;
+      updated_at: number;
+      message_count: number;
+      first_user_message_json: string | null;
+      assistant_usage_json: string | null;
+    }>;
+
+    return rows.map((row) => ({
+      id: row.id,
+      title: row.title,
+      updatedAt: row.updated_at,
+      messageCount: row.message_count,
+      firstUserMessageJson: row.first_user_message_json,
+      assistantUsageJson: row.assistant_usage_json ?? "[]",
+    }));
+  }
+
+  deleteChatSession(principal: string, id: string): boolean {
+    return this.inImmediateTransaction(() => {
+      const res = this.db
+        .query("DELETE FROM chat_sessions WHERE id = ? AND principal = ?")
+        .run(id, principal);
+      return res.changes > 0;
+    });
+  }
+
+  renameChatSession(principal: string, id: string, title: string): boolean {
+    return this.inImmediateTransaction(() => {
+      const res = this.db
+        .query("UPDATE chat_sessions SET title = ? WHERE id = ? AND principal = ?")
+        .run(title, id, principal);
+      return res.changes > 0;
+    });
+  }
+
   prune(now: number): void {
     this.inImmediateTransaction(() => {
       this.db
@@ -1886,6 +2136,17 @@ export class SecurityStore implements SecurityStoreContract {
            WHERE state IN ('failed', 'rolled_back') AND updated_at < ?`,
         )
         .run(actionCutoff);
+
+      this.db
+        .query(
+          `DELETE FROM chat_sessions
+           WHERE id NOT IN (
+             SELECT id FROM chat_sessions
+             ORDER BY updated_at DESC, rowid DESC
+             LIMIT ?
+           )`,
+        )
+        .run(MAX_RETAINED_CHAT_SESSIONS);
     });
   }
 

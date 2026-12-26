@@ -15,6 +15,8 @@ import {
   fetchSecurityStatus,
   loginSecurity,
   postSecurityMutation,
+  resetSecurityPrompt,
+  saveSecurityPrompt,
 } from "../lib/security-api";
 import type {
   AlertChannel,
@@ -76,6 +78,8 @@ export interface SecurityStore {
   triggerScan: () => Promise<ActionResult>;
   updateMode: (mode: LockdownMode) => Promise<ActionResult>;
   saveSettings: (input?: SaveSettingsInput) => Promise<ActionResult>;
+  saveAuditSystemPrompt: (systemPrompt: string | null) => Promise<ActionResult>;
+  resetAuditSystemPrompt: () => Promise<ActionResult>;
   sendTestAlert: (channel?: AlertChannel) => Promise<ActionResult>;
   approveProposal: (id: string, revision: number) => Promise<ActionResult>;
   rejectProposal: (id: string, revision: number) => Promise<ActionResult>;
@@ -117,6 +121,14 @@ function deriveDotFromView(view: SecurityViewDto | null): SecurityDotState {
   }
 
   return { active: true, severity, count };
+}
+
+function isProtectedSecurityPath(path: string): boolean {
+  return path === "/security" || path === "/settings" || path === "/chat";
+}
+
+function needsStatusViewPath(path: string): boolean {
+  return path === "/security" || path === "/settings";
 }
 
 function parseSecurityEventKind(event: Event | undefined): string | null {
@@ -413,7 +425,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       dot: { active: false, count: 0 },
     }));
     setDot({ active: false, count: 0 });
-    if (redirectIfOnSecurity && activePath() === "/security") {
+    if (redirectIfOnSecurity && isProtectedSecurityPath(activePath())) {
       navigate("/security/login", { replace: true });
     }
   };
@@ -547,7 +559,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         lastRevalidatedAt = null;
         setSession(nextSession);
         setDot(nextSession.dot);
-        if (activePath() === "/security") {
+        if (isProtectedSecurityPath(activePath())) {
           navigate("/security/login", { replace: true });
         }
       } else {
@@ -576,7 +588,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       if (sessionAbortController === controller) {
         sessionAbortController = null;
       }
-      if (!disposed && !stale && (!session()?.authenticated || activePath() !== "/security")) {
+      if (!disposed && !stale && (!session()?.authenticated || !needsStatusViewPath(activePath()))) {
         setLoading(false);
       }
     }
@@ -645,8 +657,10 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
   let previousPath: string | null = null;
   createEffect(() => {
     const path = activePath();
-    const enteringSecurity = path === "/security" && previousPath !== "/security";
-    const leavingSecurity = previousPath === "/security" && path !== "/security";
+    const prevPath = previousPath;
+    const pathChanged = prevPath !== null && path !== prevPath;
+    const enteringProtected = isProtectedSecurityPath(path) && !isProtectedSecurityPath(prevPath ?? "");
+    const leavingSecurity = prevPath === "/security" && path !== "/security";
     previousPath = path;
 
     if (leavingSecurity) {
@@ -655,7 +669,7 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
 
     const sess = session();
     if (!sess) {
-      if (enteringSecurity && !sessionAbortController) {
+      if (enteringProtected && !sessionAbortController) {
         setError(null);
         setLoading(true);
         void refreshSession();
@@ -663,22 +677,26 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       return;
     }
 
-    if ((enteringSecurity || leavingSecurity) && isSessionExpired(sess)) {
+    if (
+      pathChanged &&
+      (isProtectedSecurityPath(path) || isProtectedSecurityPath(prevPath ?? "")) &&
+      isSessionExpired(sess)
+    ) {
       invalidateStatusAndStopAuth();
       lastRevalidatedAt = null;
       setSession(null);
       setDot({ active: false, count: 0 });
-      if (path === "/security") {
+      if (needsStatusViewPath(path)) {
         setLoading(true);
       }
       void refreshSession();
       return;
     }
 
-    if (path === "/security") {
+    if (isProtectedSecurityPath(path)) {
       if (!sess.authenticated) {
         navigate("/security/login", { replace: true });
-      } else if (!view()) {
+      } else if (needsStatusViewPath(path) && !view()) {
         setError(null);
         setLoading(true);
         void refreshStatus();
@@ -1082,6 +1100,132 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     });
   };
 
+  const runPromptMutation = async (
+    actionKey: string,
+    executor: (csrf: string | null, signal: AbortSignal) => ReturnType<typeof saveSecurityPrompt>,
+    successTitle: string,
+  ): Promise<ActionResult> => {
+    if (disposed) {
+      return { ok: false, error: "Security store disposed." };
+    }
+    const reqAuthGen = authGeneration;
+    const reqMutationSeq = ++mutationSeq;
+    const controller = new AbortController();
+    mutationAbortControllers.add(controller);
+    const myBusyId = beginBusy(actionKey);
+    try {
+      let token = csrfToken();
+      if (!token) {
+        const refreshed = await refreshSession();
+        token = refreshed?.csrfToken ?? csrfToken();
+      }
+      let res = await executor(token, controller.signal);
+      if (disposed || reqAuthGen !== authGeneration || authStopped || controller.signal.aborted) {
+        return { ok: false, error: "Request cancelled." };
+      }
+
+      if (res.status === 403) {
+        const refreshed = await refreshSession();
+        if (disposed || controller.signal.aborted) {
+          return { ok: false, error: "Request cancelled." };
+        }
+        if ((refreshed && !refreshed.authenticated) || authStopped || !authenticated()) {
+          const msg = res.data?.error ?? "Session expired. Please sign in again.";
+          toast({
+            title: "Session expired",
+            description: "Please sign in again to continue.",
+            variant: "warning",
+          });
+          return { ok: false, error: msg };
+        }
+        if (reqAuthGen !== authGeneration) {
+          return { ok: false, error: "Request cancelled." };
+        }
+        const freshToken = refreshed?.csrfToken ?? csrfToken();
+        if (freshToken && freshToken !== token) {
+          res = await executor(freshToken, controller.signal);
+          if (disposed || reqAuthGen !== authGeneration || authStopped || controller.signal.aborted) {
+            return { ok: false, error: "Request cancelled." };
+          }
+        }
+      }
+
+      const applyLatest = (
+        nextCsrf: string | null | undefined,
+        nextView: SecurityViewDto | undefined,
+        nextDot: SecurityDotState | undefined,
+      ): void => {
+        if (reqMutationSeq < latestAppliedMutationSeq) return;
+        latestAppliedMutationSeq = reqMutationSeq;
+        if (nextCsrf !== undefined) {
+          setSession((prev) => (prev ? { ...prev, csrfToken: nextCsrf } : prev));
+        }
+        if (nextView) {
+          applyAuthoritativeView(nextView, nextDot);
+        } else if (nextDot) {
+          setDot(nextDot);
+        }
+      };
+
+      if (res.ok && res.data?.ok) {
+        applyLatest(res.data.csrfToken, res.data.view, res.data.dot);
+        toast({
+          title: successTitle,
+          description: res.data.message,
+          variant: "success",
+        });
+        return { ok: true, message: res.data.message };
+      }
+
+      if (res.status === 401) {
+        markUnauthenticated(true);
+        toast({
+          title: "Session expired",
+          description: "Please sign in again to continue.",
+          variant: "warning",
+        });
+        return { ok: false, error: res.data?.error ?? "Unauthorized." };
+      }
+
+      const msg = res.data?.error ?? `Request failed (HTTP ${res.status}).`;
+      toast({
+        title: "Unable to update system prompt",
+        description: msg,
+        variant: "destructive",
+      });
+      return { ok: false, error: msg };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Network request failed.";
+      if (!disposed && reqAuthGen === authGeneration && !controller.signal.aborted) {
+        toast({
+          title: "Network error",
+          description: msg,
+          variant: "destructive",
+        });
+      }
+      return { ok: false, error: msg };
+    } finally {
+      mutationAbortControllers.delete(controller);
+      endBusy(myBusyId);
+    }
+  };
+
+  const saveAuditSystemPrompt = (systemPrompt: string | null) =>
+    runPromptMutation(
+      "prompt",
+      (csrf, signal) => saveSecurityPrompt(systemPrompt, csrf, signal),
+      systemPrompt && systemPrompt.trim().length > 0
+        ? "Audit system prompt saved"
+        : "Audit system prompt reset",
+    );
+
+  const resetAuditSystemPrompt = () =>
+    runPromptMutation(
+      "prompt",
+      (csrf, signal) => resetSecurityPrompt(csrf, signal),
+      "Audit system prompt reset",
+    );
+
   const sendTestAlert = (channel?: AlertChannel) => {
     const submittedChannel = channel ?? draftChannel();
     return runMutation(
@@ -1251,6 +1395,8 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     triggerScan,
     updateMode,
     saveSettings,
+    saveAuditSystemPrompt,
+    resetAuditSystemPrompt,
     sendTestAlert,
     approveProposal,
     rejectProposal,
