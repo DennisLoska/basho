@@ -2026,14 +2026,30 @@ export class SecurityStore implements SecurityStoreContract {
     updatedAt: number;
     messageCount: number;
     firstUserMessageJson: string | null;
-    assistantMessagesJson: string[];
+    assistantUsageJson: string;
   }> {
-    const sessions = this.db
+    const rows = this.db
       .query(
-        `SELECT s.id, s.title, s.updated_at,
-                (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count
+        `SELECT s.id,
+                s.title,
+                s.updated_at,
+                COUNT(m.position) AS message_count,
+                (
+                  SELECT m2.message_json
+                  FROM chat_messages m2
+                  WHERE m2.session_id = s.id
+                    AND json_extract(m2.message_json, '$.role') = 'user'
+                  ORDER BY m2.position ASC
+                  LIMIT 1
+                ) AS first_user_message_json,
+                json_group_array(json_extract(m.message_json, '$.usage')) FILTER (
+                  WHERE json_extract(m.message_json, '$.role') = 'assistant'
+                    AND json_extract(m.message_json, '$.usage') IS NOT NULL
+                ) AS assistant_usage_json
          FROM chat_sessions s
+         LEFT JOIN chat_messages m ON m.session_id = s.id
          WHERE s.principal = ?
+         GROUP BY s.id
          ORDER BY s.updated_at DESC, s.rowid DESC`,
       )
       .all(principal) as Array<{
@@ -2041,35 +2057,18 @@ export class SecurityStore implements SecurityStoreContract {
       title: string | null;
       updated_at: number;
       message_count: number;
+      first_user_message_json: string | null;
+      assistant_usage_json: string | null;
     }>;
 
-    const getMessages = this.db.query(
-      `SELECT message_json FROM chat_messages
-       WHERE session_id = ?
-       ORDER BY position ASC`,
-    );
-
-    return sessions.map((session) => {
-      const rows = getMessages.all(session.id) as Array<{ message_json: string }>;
-      let firstUserMessageJson: string | null = null;
-      const assistantMessagesJson: string[] = [];
-      for (const row of rows) {
-        if (firstUserMessageJson === null && row.message_json.includes('"role":"user"')) {
-          firstUserMessageJson = row.message_json;
-        }
-        if (row.message_json.includes('"role":"assistant"')) {
-          assistantMessagesJson.push(row.message_json);
-        }
-      }
-      return {
-        id: session.id,
-        title: session.title,
-        updatedAt: session.updated_at,
-        messageCount: session.message_count,
-        firstUserMessageJson,
-        assistantMessagesJson,
-      };
-    });
+    return rows.map((row) => ({
+      id: row.id,
+      title: row.title,
+      updatedAt: row.updated_at,
+      messageCount: row.message_count,
+      firstUserMessageJson: row.first_user_message_json,
+      assistantUsageJson: row.assistant_usage_json ?? "[]",
+    }));
   }
 
   deleteChatSession(principal: string, id: string): boolean {

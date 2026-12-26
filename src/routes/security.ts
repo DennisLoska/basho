@@ -19,6 +19,7 @@ import {
 } from "./pages";
 
 const MAX_FORM_BYTES = 16 * 1024;
+const MAX_PROMPT_BODY_BYTES = 64 * 1024;
 const MAX_FORM_FIELDS = 64;
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_WINDOW_MS = 5 * 60 * 1_000;
@@ -841,15 +842,15 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
     if (!auth.authorizeRead(c.req.raw, peerIp)) {
       return c.json({ ok: false, error: "Unauthorized" }, 401);
     }
+    if (!auth.authorizeMutation(c.req.raw, peerIp)) {
+      return c.json({ ok: false, error: "Forbidden: authorization or CSRF check failed." }, 403);
+    }
     if (!isJsonContentType(c.req.raw.headers.get("content-type"))) {
       return c.json({ ok: false, error: "Expected application/json body." }, 415);
     }
-    const read = await readBoundedText(c.req.raw, MAX_FORM_BYTES);
+    const read = await readBoundedText(c.req.raw, MAX_PROMPT_BODY_BYTES);
     if (!read.ok) {
       return c.json({ ok: false, error: read.message }, read.status);
-    }
-    if (!auth.authorizeMutation(c.req.raw, peerIp)) {
-      return c.json({ ok: false, error: "Forbidden: authorization or CSRF check failed." }, 403);
     }
 
     let parsed: unknown;
@@ -1053,23 +1054,6 @@ export function createSecurityRouter(options: SecurityRouterOptions): Hono {
         }
         criteriaUpdates[criterionId as CriterionId] = parsedBool;
         hasCriteria = true;
-        hasAnyField = true;
-        continue;
-      }
-
-      if (key === "aiSystemPrompt") {
-        let validated: string | undefined;
-        try {
-          validated = validateAiSystemPrompt(value, "aiSystemPrompt");
-        } catch (error) {
-          return respondError(
-            c,
-            400,
-            error instanceof Error ? error.message : "Invalid audit system prompt.",
-            { authenticated: true },
-          );
-        }
-        overrides.aiSystemPrompt = validated ?? null;
         hasAnyField = true;
         continue;
       }

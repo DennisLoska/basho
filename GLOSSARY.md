@@ -139,3 +139,15 @@ _Avoid_: Raw store dump, dashboard payload, runtime state blob
 **SecurityUpdate**:
 A lightweight typed invalidation notification (`{ kind: "scan" | "events" | "alert" | "containment" | "settings" | "status" }`) emitted by `SecurityRuntime` to subscribers and streamed over `/sse/security` to signal clients to refresh `/api/security/status` without embedding sensitive payloads on the event stream.
 _Avoid_: Full state push, raw SSE message, websocket frame
+
+**AuditorChat**:
+The interactive, read-only conversational assistant (`src/security/auditor-chat.ts`, `/api/chat`, `/chat`, and the floating `ChatSidebar`) built on `@pelen/kit` that answers operator questions about findings, posture checks, listening exposure, processes, recent events, containment proposals, and `InvestigationTrail` steps using allowlisted read-only tools and secret-redacted SQLite session persistence. Distinct from `AiAnalyst`, which runs autonomous scan-time structured investigations.
+_Avoid_: Containment bot, autonomous chat agent
+
+**AuditSystemPrompt**:
+The operator-editable system prompt (`aiSystemPrompt`, bounded to `MAX_AI_SYSTEM_PROMPT_CHARS` and persisted in `SecurityStore`) governing `AiAnalyst` scan-time investigations via `/api/security/prompt` and `/settings`, falling back to `DEFAULT_AUDIT_SYSTEM_PROMPT` when unset or reset while keeping code-level tool allowlists, evidence verification, and `DeadMansSwitch` guardrails non-bypassable.
+_Avoid_: Raw prompt blob, override template
+
+**SecurityPelenContext**:
+The shared `@pelen/kit` runtime bundle (`router`, `aiSettingsService`, SQLite override/ladder/disabled-model/chat-session stores, and quick picks) exposed by `SecurityRuntime` so `AiAnalyst`, `AuditorChat`, and `/api/ai/settings*` share one provider router, cooldown store, and persisted model configuration.
+_Avoid_: Separate AI backend, duplicate router

@@ -25,7 +25,7 @@ import {
   type PostureFiles,
   type PostureResult,
 } from "./collector";
-import { loadSecurityConfig, validateAiSystemPrompt } from "./config";
+import { loadSecurityConfig, redactSecrets, validateAiSystemPrompt } from "./config";
 import { EventMonitor, type MonitorResult } from "./events";
 import {
   createCompositeLockdownAdapter,
@@ -94,6 +94,7 @@ export interface SecurityPelenContext {
   quickPicks: readonly AiQuickPick[];
   defaultRoute?: AiModelOverride;
   chatSessionStore: ChatSessionStore<string>;
+  redactError?: (message: string) => string;
 }
 
 export interface SecurityView {
@@ -286,17 +287,15 @@ export function validateAndMergeOverrides(
   }
 
   let nextAiSystemPrompt: string | undefined = currentSettings.ai.systemPrompt;
-  let overrideAiSystemPrompt: string | undefined =
-    typeof currentOverrides.aiSystemPrompt === "string"
-      ? currentOverrides.aiSystemPrompt
-      : undefined;
+  let overrideAiSystemPrompt: string | null | undefined =
+    currentOverrides.aiSystemPrompt;
   if (incoming.aiSystemPrompt !== undefined) {
     const validated = validateAiSystemPrompt(
       incoming.aiSystemPrompt,
       "overrides.aiSystemPrompt",
     );
     nextAiSystemPrompt = validated;
-    overrideAiSystemPrompt = validated;
+    overrideAiSystemPrompt = validated ?? null;
   }
 
   const nextOverrides: RuntimeOverrides = {
@@ -1290,10 +1289,18 @@ export function createLiveSecurityRuntime(
 
     aiClient = createAiProviderClient(effectiveSettings, loaded.secrets, {
       router: aiRouterBundle,
-      resolveRouting: () =>
-        aiSettingsService.ladder
-          ? aiSettingsService.ladder.resolveRouting("operator")
-          : Promise.resolve({}),
+      resolveRouting: async () => {
+        const routing = aiSettingsService.ladder
+          ? await aiSettingsService.ladder.resolveRouting("operator")
+          : {};
+        if (routing.override) {
+          const savedLadder = await aiSettingsStores.ladderStore.read("operator");
+          if (savedLadder.routes && savedLadder.routes.length > 0) {
+            return { override: routing.override, ladder: savedLadder.routes };
+          }
+        }
+        return routing;
+      },
     });
 
     let runtimeRef: SecurityRuntime | null = null;
@@ -1375,6 +1382,7 @@ export function createLiveSecurityRuntime(
         quickPicks: aiRouterBundle.quickPicks,
         ...(aiRouterBundle.defaultRoute ? { defaultRoute: aiRouterBundle.defaultRoute } : {}),
         chatSessionStore,
+        redactError: (message: string) => redactSecrets(message, loaded.secrets),
       },
     });
     runtimeRef = runtime;

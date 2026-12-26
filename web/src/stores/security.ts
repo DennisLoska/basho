@@ -657,9 +657,10 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
   let previousPath: string | null = null;
   createEffect(() => {
     const path = activePath();
-    const enteringProtected = isProtectedSecurityPath(path) && !isProtectedSecurityPath(previousPath ?? "");
-    const leavingProtected = isProtectedSecurityPath(previousPath ?? "") && !isProtectedSecurityPath(path);
-    const leavingSecurity = previousPath === "/security" && path !== "/security";
+    const prevPath = previousPath;
+    const pathChanged = prevPath !== null && path !== prevPath;
+    const enteringProtected = isProtectedSecurityPath(path) && !isProtectedSecurityPath(prevPath ?? "");
+    const leavingSecurity = prevPath === "/security" && path !== "/security";
     previousPath = path;
 
     if (leavingSecurity) {
@@ -676,7 +677,11 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       return;
     }
 
-    if ((enteringProtected || leavingProtected) && isSessionExpired(sess)) {
+    if (
+      pathChanged &&
+      (isProtectedSecurityPath(path) || isProtectedSecurityPath(prevPath ?? "")) &&
+      isSessionExpired(sess)
+    ) {
       invalidateStatusAndStopAuth();
       lastRevalidatedAt = null;
       setSession(null);
@@ -1114,9 +1119,32 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
         const refreshed = await refreshSession();
         token = refreshed?.csrfToken ?? csrfToken();
       }
-      const res = await executor(token, controller.signal);
+      let res = await executor(token, controller.signal);
       if (disposed || reqAuthGen !== authGeneration || authStopped || controller.signal.aborted) {
         return { ok: false, error: "Request cancelled." };
+      }
+
+      if (res.status === 403) {
+        const refreshed = await refreshSession();
+        if (disposed || reqAuthGen !== authGeneration || controller.signal.aborted) {
+          return { ok: false, error: "Request cancelled." };
+        }
+        if (authStopped || !authenticated()) {
+          const msg = res.data?.error ?? "Session expired. Please sign in again.";
+          toast({
+            title: "Session expired",
+            description: "Please sign in again to continue.",
+            variant: "warning",
+          });
+          return { ok: false, error: msg };
+        }
+        const freshToken = refreshed?.csrfToken ?? csrfToken();
+        if (freshToken && freshToken !== token) {
+          res = await executor(freshToken, controller.signal);
+          if (disposed || reqAuthGen !== authGeneration || authStopped || controller.signal.aborted) {
+            return { ok: false, error: "Request cancelled." };
+          }
+        }
       }
 
       const applyLatest = (

@@ -4,7 +4,21 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 export interface CsrfSessionSource {
   csrfToken: () => string | null;
-  refreshSession: () => Promise<{ csrfToken: string | null } | null>;
+  refreshSession: () => Promise<{ authenticated?: boolean; csrfToken: string | null } | null>;
+}
+
+function isReplayableBody(
+  input: Parameters<typeof fetch>[0],
+  body: RequestInit["body"],
+): boolean {
+  if (typeof Request !== "undefined" && input instanceof Request) {
+    return input.body === null;
+  }
+  if (body === undefined || body === null) return true;
+  if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) {
+    return false;
+  }
+  return true;
 }
 
 export function createAuthorizedPelenFetch(security: CsrfSessionSource): typeof fetch {
@@ -14,32 +28,57 @@ export function createAuthorizedPelenFetch(security: CsrfSessionSource): typeof 
   ): Promise<Response> => {
     const method = (
       init?.method ??
-      (input instanceof Request ? input.method : "GET")
+      (typeof Request !== "undefined" && input instanceof Request ? input.method : "GET")
     ).toUpperCase();
+    const isUnsafe = !SAFE_METHODS.has(method);
 
-    const headers = new Headers(
-      init?.headers ?? (input instanceof Request ? input.headers : undefined),
-    );
-
-    if (!SAFE_METHODS.has(method)) {
-      let token = security.csrfToken();
-      if (!token) {
-        const refreshed = await security.refreshSession();
-        token = refreshed?.csrfToken ?? security.csrfToken();
-      }
-      if (token && !headers.has("x-csrf-token")) {
+    const buildHeaders = (token: string | null): Headers => {
+      const headers = new Headers(
+        init?.headers ??
+          (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined),
+      );
+      if (isUnsafe && token) {
         headers.set("X-CSRF-Token", token);
+      }
+      return headers;
+    };
+
+    let usedToken: string | null = null;
+    if (isUnsafe) {
+      usedToken = security.csrfToken();
+      if (!usedToken) {
+        const refreshed = await security.refreshSession();
+        usedToken = refreshed?.csrfToken ?? security.csrfToken();
       }
     }
 
     const response = await fetch(input, {
       ...init,
       credentials: "same-origin",
-      headers,
+      headers: buildHeaders(usedToken),
     });
 
     if (response.status === 401) {
       void security.refreshSession();
+      return response;
+    }
+
+    if (response.status === 403 && isUnsafe) {
+      const refreshed = await security.refreshSession();
+      const freshToken = refreshed?.csrfToken ?? security.csrfToken();
+      if (
+        refreshed?.authenticated !== false &&
+        freshToken &&
+        freshToken !== usedToken &&
+        !init?.signal?.aborted &&
+        isReplayableBody(input, init?.body)
+      ) {
+        return fetch(input, {
+          ...init,
+          credentials: "same-origin",
+          headers: buildHeaders(freshToken),
+        });
+      }
     }
 
     return response;

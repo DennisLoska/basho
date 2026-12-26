@@ -30,14 +30,41 @@ function cloneRoute(route: AiModelOverride): AiModelOverride {
   return { provider: route.provider, model: route.model };
 }
 
-function redactUnknown(value: unknown, secrets: SecuritySecrets | undefined): unknown {
+const STRUCTURAL_CHAT_KEYS = new Set([
+  "id",
+  "role",
+  "type",
+  "kind",
+  "toolCallId",
+  "toolName",
+  "name",
+  "status",
+  "provider",
+  "model",
+  "mimeType",
+  "finishReason",
+  "createdAt",
+]);
+
+function redactChatValue(
+  value: unknown,
+  secrets: SecuritySecrets | undefined,
+  parentKey?: string,
+): unknown {
   if (!secrets) return value;
-  if (typeof value === "string") return redactSecrets(value, secrets);
-  if (Array.isArray(value)) return value.map((item) => redactUnknown(item, secrets));
+  if (typeof value === "string") {
+    if (parentKey !== undefined && STRUCTURAL_CHAT_KEYS.has(parentKey)) {
+      return value;
+    }
+    return redactSecrets(value, secrets);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactChatValue(item, secrets));
+  }
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = redactUnknown(v, secrets);
+      out[k] = redactChatValue(v, secrets, k);
     }
     return out;
   }
@@ -242,7 +269,7 @@ export function createBashoChatSessionStore<Ctx = string>(
     },
     async append(ctx, id, messages) {
       const serialized = messages.map((msg) =>
-        JSON.stringify(redactUnknown(msg, options.secrets)),
+        JSON.stringify(redactChatValue(msg, options.secrets)),
       );
       const ok = store.appendChatSessionMessages(resolvePrincipal(ctx), id, serialized);
       if (!ok) {
@@ -259,15 +286,24 @@ export function createBashoChatSessionStore<Ctx = string>(
       const rows = store.listChatSessions(resolvePrincipal(ctx));
       return rows.map((row) => {
         const turns: ChatUsage[] = [];
-        for (const raw of row.assistantMessagesJson) {
-          try {
-            const parsed = JSON.parse(raw) as { usage?: ChatUsage };
-            if (parsed.usage && typeof parsed.usage === "object") {
-              turns.push(parsed.usage);
+        try {
+          const parsedUsage = JSON.parse(row.assistantUsageJson) as unknown;
+          if (Array.isArray(parsedUsage)) {
+            for (const entry of parsedUsage) {
+              if (typeof entry === "string") {
+                try {
+                  const nested = JSON.parse(entry) as ChatUsage;
+                  if (nested && typeof nested === "object") turns.push(nested);
+                } catch {
+                  // Ignore malformed usage JSON strings.
+                }
+              } else if (entry && typeof entry === "object") {
+                turns.push(entry as ChatUsage);
+              }
             }
-          } catch {
-            // Ignore malformed usage entries.
           }
+        } catch {
+          // Ignore malformed usage arrays.
         }
         const usage = aggregateChatUsage(turns);
         return {

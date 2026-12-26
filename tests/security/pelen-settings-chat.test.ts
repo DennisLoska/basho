@@ -584,4 +584,97 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       await runtime.stop();
     }
   });
+
+  test("R1-R4 regressions: prompt null reset persists across restart, unkeyed openai-compatible stays unconfigured, BASHO_AI_MODEL seeds chat fallback, and 6000-char CJK UTF-8 prompt succeeds", async () => {
+    // R1: resetting aiSystemPrompt persists null override so file ai.systemPrompt does not resurrect
+    const { validateAndMergeOverrides } = await import("../../src/security/runtime");
+    const fileBacked = loadSecurityConfig({
+      env: {},
+      fileConfig: { ai: { systemPrompt: "File default system prompt." } },
+    });
+    expect(fileBacked.settings.ai.systemPrompt).toBe("File default system prompt.");
+    const resetMerged = validateAndMergeOverrides(
+      fileBacked.settings,
+      {},
+      { aiSystemPrompt: null },
+    );
+    expect(resetMerged.nextSettings.ai.systemPrompt).toBeUndefined();
+    expect(resetMerged.nextOverrides.aiSystemPrompt).toBeNull();
+    const reloaded = loadSecurityConfig({
+      env: {},
+      fileConfig: { ai: { systemPrompt: "File default system prompt." } },
+      overrides: resetMerged.nextOverrides,
+    });
+    expect(reloaded.settings.ai.systemPrompt).toBeUndefined();
+
+    // R2: unkeyed openai-compatible reports unconfigured and never sends Bearer local
+    const compatSettings = loadSecurityConfig({
+      env: { BASHO_AI_PROVIDER: "openai-compatible", OPENCODE_BASE_URL: "http://127.0.0.1:9999/v1" },
+      fileConfig: {},
+    }).settings;
+    let outboundCalls = 0;
+    const bundle = createSecurityAiRouter(compatSettings, {}, {
+      fetcher: async () => {
+        outboundCalls += 1;
+        return openaiJsonResponse("should-not-run");
+      },
+      cooldowns: memoryCooldownStore(),
+    });
+    expect(bundle.hasConfiguredProvider).toBe(false);
+    const status = await bundle.router.status();
+    expect(status.providers[0]?.configured).toBe(false);
+    expect(createAiProviderClient(compatSettings, {}, { cooldowns: memoryCooldownStore() })).toBeUndefined();
+    expect(outboundCalls).toBe(0);
+
+    // R3: BASHO_AI_MODEL seeds defaultRoute as first fallback step on the shared router
+    const preferredSettings = loadSecurityConfig({
+      env: { BASHO_AI_MODEL: "openai/gpt-6.2-sol" },
+      fileConfig: {},
+    }).settings;
+    const hitModels: Array<{ host: string; model: string }> = [];
+    const preferredBundle = createSecurityAiRouter(preferredSettings, TEST_SECRETS, {
+      fetcher: async (url, init) => {
+        const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        hitModels.push({ host: new URL(url).hostname, model: String(body.model ?? "") });
+        return openaiJsonResponse("hello from default route");
+      },
+      cooldowns: memoryCooldownStore(),
+    });
+    const chatCompletion = await preferredBundle.router.complete({
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(chatCompletion.text).toBe("hello from default route");
+    expect(hitModels[0]).toEqual({ host: "api.openai.com", model: "gpt-6.2-sol" });
+
+    // R4 & Y1: PUT /api/security/prompt accepts 6,000 CJK chars (~18 KiB UTF-8) and rejects missing CSRF with 403 before 415
+    const runtime = createDemoSecurityRuntime();
+    const auth = createSecurityAuth({});
+    const app = createApp({ runtime, auth, demo: true, peer: () => "127.0.0.1" });
+    try {
+      const noCsrfWrongType = await app.request(`${ORIGIN}/api/security/prompt`, {
+        method: "PUT",
+        headers: { "Content-Type": "text/plain", Origin: ORIGIN },
+        body: "not-json",
+      });
+      expect(noCsrfWrongType.status).toBe(403);
+
+      const { cookie, csrfToken } = await fetchSessionAndCsrf(app);
+      const cjkPrompt = "安".repeat(6_000);
+      expect(Buffer.byteLength(cjkPrompt, "utf8")).toBe(18_000);
+      const putCjk = await app.request(`${ORIGIN}/api/security/prompt`, {
+        method: "PUT",
+        headers: {
+          Cookie: cookie,
+          Origin: ORIGIN,
+          "X-CSRF-Token": csrfToken,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ systemPrompt: cjkPrompt }),
+      });
+      expect(putCjk.status).toBe(200);
+      expect(runtime.view().settings.aiSystemPrompt).toBe(cjkPrompt);
+    } finally {
+      await runtime.stop();
+    }
+  });
 });

@@ -16,6 +16,7 @@ import type {
   ModelDefinition,
   ProviderConfig,
   RequestOptions,
+  Route,
   Router,
   RoutingPolicy,
   ToolCall,
@@ -631,13 +632,6 @@ export function createSecurityAiRouter(
 
   if (settings.ai.provider === "openai-compatible") {
     const apiKey = secrets.aiKey?.trim();
-    const baseURL = settings.ai.baseURL;
-    if (!baseURL) {
-      throw new AiProviderError("provider_unavailable", "AI provider requires a base URL");
-    }
-    const parsedUrl = allowedUrl(baseURL);
-    const canonicalEndpoint = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}${parsedUrl.search}`;
-    const endpointScope = `openai-compatible:${createHash("sha256").update(canonicalEndpoint).digest("hex").slice(0, 16)}`;
     const model = settings.ai.model ?? DEFAULT_GO_MODEL;
     const defaultModel =
       model.startsWith("opencode-go/") && model.length > "opencode-go/".length
@@ -646,20 +640,40 @@ export function createSecurityAiRouter(
     catalog.clear();
     catalog.set("openai-compatible", [defaultModel]);
     if (apiKey) {
+      const baseURL = settings.ai.baseURL;
+      if (!baseURL) {
+        throw new AiProviderError("provider_unavailable", "AI provider requires a base URL");
+      }
+      const parsedUrl = allowedUrl(baseURL);
+      const canonicalEndpoint = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, "")}${parsedUrl.search}`;
+      const endpointScope = `openai-compatible:${createHash("sha256").update(canonicalEndpoint).digest("hex").slice(0, 16)}`;
       configuredProviderIds.add("openai-compatible");
+      providers.push(
+        openaiCompatible({
+          id: "openai-compatible",
+          baseURL,
+          apiKey,
+          defaultModel,
+          models: modelDefs([defaultModel]),
+          headers,
+          quotaScope: () => endpointScope,
+          fetch: createSafeFetcher(parsedUrl.origin, config.fetcher, { session }),
+        }),
+      );
+    } else {
+      // Without an API key, register an unconfigured provider placeholder under env: {}
+      // so AI Settings accurately reports "unconfigured" and never emits outbound
+      // requests with openaiCompatible()'s fallback "Bearer local" header.
+      providers.push(
+        openai({
+          id: "openai-compatible",
+          defaultModel,
+          allow: [defaultModel],
+          models: modelDefs([defaultModel]),
+          headers,
+        }),
+      );
     }
-    providers.push(
-      openaiCompatible({
-        id: "openai-compatible",
-        baseURL,
-        ...(apiKey ? { apiKey } : {}),
-        defaultModel,
-        models: modelDefs([defaultModel]),
-        headers,
-        quotaScope: () => endpointScope,
-        fetch: createSafeFetcher(parsedUrl.origin, config.fetcher, { session }),
-      }),
-    );
   } else {
     const goKey = secrets.aiKey?.trim();
     const openaiKey = secrets.openaiApiKey?.trim();
@@ -704,24 +718,6 @@ export function createSecurityAiRouter(
     );
   }
 
-  // Fallback ladder includes configured providers first (in canonical order)
-  // so unconfigured providers never cause unnecessary attempts when calling the
-  // router directly, while still keeping all providers visible in settings.
-  const configuredFallback = providers
-    .map((p) => p.id!)
-    .filter((id) => configuredProviderIds.has(id));
-  const fallback =
-    configuredFallback.length > 0 ? configuredFallback : providers.map((p) => p.id!);
-
-  const router = pelen({
-    providers,
-    fallback,
-    policy: ROUTING_POLICY,
-    cooldowns,
-    timeoutMs,
-    env: {},
-  });
-
   let defaultRoute: AiModelOverride | undefined;
   if (settings.ai.provider === "kerf" && settings.ai.model !== undefined) {
     try {
@@ -738,6 +734,27 @@ export function createSecurityAiRouter(
         : model;
     defaultRoute = { provider: "openai-compatible", model: cleanModel };
   }
+
+  // Fallback ladder seeds any resolved deployment defaultRoute first (followed by the
+  // remaining configured providers in canonical order) so AiAnalyst, AuditorChat, and
+  // AI Settings share the exact same deployment default while keeping fallback intact.
+  const remainingConfigured = providers
+    .map((p) => p.id!)
+    .filter((id) => configuredProviderIds.has(id) && id !== defaultRoute?.provider);
+  const configuredFallback: Array<string | Route> = defaultRoute
+    ? [defaultRoute, ...remainingConfigured]
+    : providers.map((p) => p.id!).filter((id) => configuredProviderIds.has(id));
+  const fallback: Array<string | Route> =
+    configuredFallback.length > 0 ? configuredFallback : providers.map((p) => p.id!);
+
+  const router = pelen({
+    providers,
+    fallback,
+    policy: ROUTING_POLICY,
+    cooldowns,
+    timeoutMs,
+    env: {},
+  });
 
   return {
     router,

@@ -1918,4 +1918,91 @@ describe("web/src/stores/security hardening", () => {
     expect(putCall?.csrf).toBe("csrf-pelen-42");
     expect(putCall?.credentials).toBe("same-origin");
   });
+
+  test("createAuthorizedPelenFetch refreshes CSRF and retries once on HTTP 403", async () => {
+    installMockBrowser();
+    let sessionCall = 0;
+    const putTokens: Array<string | null> = [];
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (url === "/api/security/session") {
+        sessionCall += 1;
+        return jsonResponse(
+          makeSession({ csrfToken: sessionCall === 1 ? "csrf-stale" : "csrf-fresh" }),
+        );
+      }
+      if (url === "/api/ai/settings" && method === "PUT") {
+        const token = headers.get("x-csrf-token");
+        putTokens.push(token);
+        if (token === "csrf-stale") {
+          return jsonResponse({ error: { code: "unauthorized", message: "CSRF stale" } }, 403);
+        }
+        return jsonResponse({ ok: true });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const { store } = createTestStore("/");
+    await flushMicrotasks();
+
+    const authorizedFetch = createAuthorizedPelenFetch(store);
+    const res = await authorizedFetch("/api/ai/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "openai", model: "gpt-6.2-sol" }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(putTokens).toEqual(["csrf-stale", "csrf-fresh"]);
+  });
+
+  test("expired session invalidates when navigating between protected routes (/settings -> /security)", async () => {
+    installMockBrowser();
+    const now = Date.now();
+    let sessionCall = 0;
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        sessionCall += 1;
+        if (sessionCall === 1) {
+          return jsonResponse(
+            makeSession({
+              authenticated: true,
+              tokenConfigured: true,
+              expiresAt: now - 1_000,
+              csrfToken: "csrf-expired",
+            }),
+          );
+        }
+        return jsonResponse(
+          makeSession({
+            authenticated: false,
+            tokenConfigured: true,
+            canMutate: false,
+            csrfToken: null,
+            expiresAt: null,
+          }),
+        );
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView({ serverNow: now }));
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store, setPath } = createTestStore("/settings");
+    await flushMicrotasks();
+    expect(store.view()).not.toBeNull();
+
+    setPath("/security");
+    await flushMicrotasks();
+
+    expect(sessionCall).toBe(2);
+    expect(store.authenticated()).toBe(false);
+    expect(store.view()).toBeNull();
+  });
 });

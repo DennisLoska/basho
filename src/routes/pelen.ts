@@ -61,6 +61,11 @@ export function createBashoPelenRouter(options: PelenRouterOptions): Hono {
     return app;
   }
 
+  const safeErrorMessage = (err: unknown): string => {
+    const raw = err instanceof Error ? err.message : String(err);
+    return pelenCtx.redactError ? pelenCtx.redactError(raw) : raw;
+  };
+
   const agent = createSecurityAuditorAgent(runtime);
   const ladderService = pelenCtx.aiSettingsService.ladder;
   const chatEngine = createChatEngine<string>({
@@ -75,10 +80,7 @@ export function createBashoPelenRouter(options: PelenRouterOptions): Hono {
           return override ? { override } : {};
         },
     onError: (err) => {
-      console.warn(
-        "[pelen:chat]",
-        err instanceof Error ? err.message : String(err),
-      );
+      console.warn("[pelen:chat]", safeErrorMessage(err));
     },
   });
 
@@ -116,10 +118,7 @@ export function createBashoPelenRouter(options: PelenRouterOptions): Hono {
       sessions: true,
     }),
     onError: (err, info) => {
-      console.warn(
-        `[pelen:${info.feature}]`,
-        err instanceof Error ? err.message : String(err),
-      );
+      console.warn(`[pelen:${info.feature}]`, safeErrorMessage(err));
     },
   });
 

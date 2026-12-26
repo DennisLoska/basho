@@ -17,6 +17,7 @@ import {
   IconShield,
   IconSliders,
   PelenApiProvider,
+  Skeleton,
   SystemStatusStrip,
   ThemeSwitcher,
   toast,
@@ -100,7 +101,7 @@ function AppContent(): JSX.Element {
   const hideChatDrawer = () =>
     currentPath() === "/chat" ||
     currentPath() === "/security/login" ||
-    security.session()?.authenticated === false;
+    security.session()?.authenticated !== true;
 
   createEffect(() => {
     if (hideChatDrawer() && chatOpen()) {
@@ -203,7 +204,17 @@ function AppContent(): JSX.Element {
             <SecurityLoginView security={security} />
           </Match>
           <Match when={currentPath() === "/security"}>
-            <Show when={security.session()?.authenticated !== false}>
+            <Show
+              when={security.session()?.authenticated === true}
+              fallback={
+                <Show when={security.session() === null}>
+                  <div class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6" aria-busy="true">
+                    <Skeleton class="h-10 w-56 rounded-lg" />
+                    <Skeleton class="h-40 w-full rounded-xl" />
+                  </div>
+                </Show>
+              }
+            >
               <SecurityView
                 security={security}
                 onOpenAuditorChat={() => setChatOpen(true)}
@@ -211,7 +222,17 @@ function AppContent(): JSX.Element {
             </Show>
           </Match>
           <Match when={currentPath() === "/chat"}>
-            <Show when={security.session()?.authenticated !== false}>
+            <Show
+              when={security.session()?.authenticated === true}
+              fallback={
+                <Show when={security.session() === null}>
+                  <div class="mx-auto flex w-full max-w-5xl flex-col gap-4 px-4 py-6 sm:px-6" aria-busy="true">
+                    <Skeleton class="h-10 w-48 rounded-lg" />
+                    <Skeleton class="h-96 w-full rounded-xl" />
+                  </div>
+                </Show>
+              }
+            >
               <ChatView
                 chat={auditorChat}
                 authorizedFetch={authorizedFetch}
@@ -220,7 +241,17 @@ function AppContent(): JSX.Element {
             </Show>
           </Match>
           <Match when={currentPath() === "/settings"}>
-            <Show when={security.session()?.authenticated !== false}>
+            <Show
+              when={security.session()?.authenticated === true}
+              fallback={
+                <Show when={security.session() === null}>
+                  <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6" aria-busy="true">
+                    <Skeleton class="h-10 w-48 rounded-lg" />
+                    <Skeleton class="h-64 w-full rounded-xl" />
+                  </div>
+                </Show>
+              }
+            >
               <SettingsView
                 security={security}
                 authorizedFetch={authorizedFetch}
