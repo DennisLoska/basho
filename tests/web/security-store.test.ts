@@ -2292,4 +2292,95 @@ describe("web/src/stores/security hardening", () => {
     expect(MockEventSource.instances[0]!.closed).toBe(true);
     expect(store.view()).not.toBeNull();
   });
+
+  test("runMutation refreshes stale CSRF token and retries once on HTTP 403 (e.g. after server restart)", async () => {
+    installMockBrowser();
+    let sessionCall = 0;
+    let settingsPostCall = 0;
+    const submittedCsrfs: Array<string | null> = [];
+
+    mockFetch((input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url === "/api/security/session") {
+        sessionCall += 1;
+        if (sessionCall === 1) {
+          return jsonResponse(makeSession({ csrfToken: "csrf-before-restart" }));
+        }
+        return jsonResponse(makeSession({ csrfToken: "csrf-after-restart" }));
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView());
+      }
+      if (url === "/security/settings") {
+        settingsPostCall += 1;
+        const csrf = headers.get("x-csrf-token");
+        submittedCsrfs.push(csrf);
+        if (csrf === "csrf-before-restart") {
+          return jsonResponse(
+            { ok: false, error: "Forbidden: authorization or CSRF check failed." },
+            403,
+          );
+        }
+        return jsonResponse({
+          ok: true,
+          message: "Security settings saved.",
+          csrfToken: "csrf-post-save",
+          view: makeView({
+            nextScanAt: null,
+            settings: { ...makeView().settings, scheduledScansPaused: true },
+          }),
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store } = createTestStore("/settings");
+    await flushMicrotasks();
+
+    // First mutation hits 403 due to stale pre-restart CSRF, refreshes session, and retries once cleanly.
+    const res = await store.setScheduledScansPaused(true);
+    expect(res.ok).toBe(true);
+    expect(settingsPostCall).toBe(2);
+    expect(submittedCsrfs).toEqual(["csrf-before-restart", "csrf-after-restart"]);
+    expect(store.view()?.settings.scheduledScansPaused).toBe(true);
+    expect(store.csrfToken()).toBe("csrf-post-save");
+    expect(recordedToasts.some((t) => t.title === "Action rejected")).toBe(false);
+  });
+
+  test("runMutation still rejects and emits Action rejected when retry also returns 403 or canMutate is false", async () => {
+    installMockBrowser();
+    let sessionCall = 0;
+    let settingsPostCall = 0;
+
+    mockFetch((input) => {
+      const url = String(input);
+      if (url === "/api/security/session") {
+        sessionCall += 1;
+        if (sessionCall === 1) {
+          return jsonResponse(makeSession({ csrfToken: "csrf-1" }));
+        }
+        return jsonResponse(makeSession({ canMutate: false, csrfToken: null }));
+      }
+      if (url === "/api/security/status") {
+        return jsonResponse(makeView());
+      }
+      if (url === "/security/settings") {
+        settingsPostCall += 1;
+        return jsonResponse(
+          { ok: false, error: "Forbidden: authorization or CSRF check failed." },
+          403,
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { store } = createTestStore("/settings");
+    await flushMicrotasks();
+
+    const res = await store.setScheduledScansPaused(true);
+    expect(res.ok).toBe(false);
+    expect(settingsPostCall).toBe(1);
+    expect(recordedToasts.some((t) => t.title === "Action rejected")).toBe(true);
+  });
 });

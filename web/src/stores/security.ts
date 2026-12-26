@@ -818,6 +818,9 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       const onOpen = () => {
         if (closed || disposed || source !== es) return;
         backoffMs = SSE_INITIAL_BACKOFF_MS;
+        if (!isInitialConnection) {
+          void refreshSession();
+        }
       };
 
       const onError = () => {
@@ -940,13 +943,57 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
     };
 
     try {
-      const res = await postSecurityMutation(path, fields, csrfToken(), controller.signal);
+      let token = csrfToken();
+      if (!token) {
+        const refreshed = await refreshSession();
+        if (disposed || reqAuthGen !== authGeneration || authStopped || controller.signal.aborted) {
+          return {
+            ok: false,
+            error: "Session changed before request completed.",
+          };
+        }
+        token = refreshed?.csrfToken ?? csrfToken();
+      }
+
+      let res = await postSecurityMutation(path, fields, token, controller.signal);
 
       if (disposed || reqAuthGen !== authGeneration) {
         return {
           ok: false,
           error: res.data?.error ?? "Session changed before request completed.",
         };
+      }
+
+      if (res.status === 403) {
+        const msg =
+          res.data?.error ?? "Authorization or CSRF check failed. Session state refreshed.";
+        const refreshed = await refreshSession();
+        if (disposed || reqAuthGen !== authGeneration || controller.signal.aborted) {
+          if (!disposed && refreshed && !refreshed.authenticated) {
+            toast({
+              title: "Session expired",
+              description: "Please sign in again to continue.",
+              variant: "warning",
+            });
+          }
+          return { ok: false, error: msg };
+        }
+        const freshToken = refreshed?.csrfToken ?? csrfToken();
+        if (
+          refreshed?.authenticated !== false &&
+          refreshed?.canMutate !== false &&
+          freshToken &&
+          freshToken !== token
+        ) {
+          token = freshToken;
+          res = await postSecurityMutation(path, fields, token, controller.signal);
+          if (disposed || reqAuthGen !== authGeneration) {
+            return {
+              ok: false,
+              error: res.data?.error ?? "Session changed before request completed.",
+            };
+          }
+        }
       }
 
       if (res.ok && res.data?.ok) {
@@ -981,17 +1028,6 @@ export function createSecurityStore(activePath: Accessor<string>): SecurityStore
       if (res.status === 403) {
         const msg =
           res.data?.error ?? "Authorization or CSRF check failed. Session state refreshed.";
-        const refreshed = await refreshSession();
-        if (disposed || reqAuthGen !== authGeneration) {
-          if (!disposed && refreshed && !refreshed.authenticated) {
-            toast({
-              title: "Session expired",
-              description: "Please sign in again to continue.",
-              variant: "warning",
-            });
-          }
-          return { ok: false, error: msg };
-        }
         toast({
           title: "Action rejected",
           description: msg,
