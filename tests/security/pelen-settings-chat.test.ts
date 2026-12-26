@@ -777,4 +777,80 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       store.close();
     }
   });
+
+  test("live model discovery does not filter out OpenCode Go, OpenAI, or Anthropic models by default", async () => {
+    const mockFetcher = async (input: string | URL | Request): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("opencode.ai/inference/go/openai/v1/models")) {
+        return Response.json({
+          data: [
+            { id: "deepseek-v4.1-flash" },
+            { id: "glm-5.4" },
+            { id: "kimi-k3.1-pro" },
+            { id: "minimax-m3" },
+            { id: "qwen3.8-max" },
+          ],
+        });
+      }
+      if (url.includes("opencode.ai/inference/go/anthropic/v1/models")) {
+        return Response.json({
+          data: [{ id: "claude-haiku-5-5" }],
+        });
+      }
+      if (url.includes("api.openai.com/v1/models")) {
+        return Response.json({
+          data: [{ id: "gpt-6-luna" }, { id: "gpt-6.2-sol" }, { id: "gpt-6.2-astra" }],
+        });
+      }
+      if (url.includes("api.anthropic.com/v1/models")) {
+        return Response.json({
+          data: [
+            { id: "claude-haiku-5-5" },
+            { id: "claude-sonnet-5-5" },
+            { id: "claude-fable-5-2" },
+          ],
+        });
+      }
+      return Response.json({ data: [] });
+    };
+
+    const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
+    const bundle = createSecurityAiRouter(
+      settings,
+      {
+        aiKey: "test-go-key",
+        openaiApiKey: "test-openai-key",
+        anthropicApiKey: "test-anthropic-key",
+      },
+      { fetcher: mockFetcher },
+    );
+
+    const goDiscovery = await bundle.router.modelSettings!.listProviderModels("opencode-go", {
+      refresh: true,
+    });
+    expect(goDiscovery.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining([
+        "deepseek-v4.1-flash",
+        "glm-5.4",
+        "kimi-k3.1-pro",
+        "minimax-m3",
+        "qwen3.8-max",
+        "claude-haiku-5-5",
+      ]),
+    );
+
+    const openAiDiscovery = await bundle.router.modelSettings!.listProviderModels("openai", {
+      refresh: true,
+    });
+    expect(openAiDiscovery.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining(["gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra"]),
+    );
+
+    const anthropicDiscovery = await bundle.router.modelSettings!.listProviderModels("anthropic", {
+      refresh: true,
+    });
+    expect(anthropicDiscovery.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]),
+    );
+  });
 });

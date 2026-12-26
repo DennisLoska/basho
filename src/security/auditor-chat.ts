@@ -2,6 +2,7 @@ import {
   custom,
   defineAgent,
   defineTool,
+  listKnownModels,
   maxLengthGuardrail,
   pelen,
   stripThinkTagsGuardrail,
@@ -817,27 +818,53 @@ export function createDemoAiRouter(getView: () => SecurityView): {
   router: Router;
   quickPicks: readonly AiQuickPick[];
 } {
+  const demoModels = (
+    provider: "opencode-go" | "openai" | "anthropic",
+    fallbackIds: readonly string[],
+  ) => {
+    const known = listKnownModels({ provider, lifecycle: "current" });
+    const seen = new Set<string>();
+    const defs: Array<{ id: string; name?: string; capabilities: { tools: true; jsonObject: true } }> = [];
+    for (const id of fallbackIds) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const match = known.find((m) => m.id === id);
+      defs.push({
+        id,
+        ...(match?.label ? { name: match.label } : {}),
+        capabilities: { tools: true, jsonObject: true },
+      });
+    }
+    for (const entry of known) {
+      if (seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      defs.push({
+        id: entry.id,
+        ...(entry.label ? { name: entry.label } : {}),
+        capabilities: { tools: true, jsonObject: true },
+      });
+    }
+    return defs;
+  };
+
   const router = pelen({
     providers: [
       custom({
         id: "opencode-go",
         defaultModel: DEFAULT_GO_MODEL,
-        allow: [DEFAULT_GO_MODEL],
-        models: [{ id: DEFAULT_GO_MODEL, capabilities: { tools: true, jsonObject: true } }],
+        models: demoModels("opencode-go", [DEFAULT_GO_MODEL]),
         transport: createDemoTransport("opencode-go", getView),
       }),
       custom({
         id: "openai",
         defaultModel: "gpt-6-luna",
-        allow: [...OPENAI_MODELS],
-        models: OPENAI_MODELS.map((id) => ({ id, capabilities: { tools: true, jsonObject: true } })),
+        models: demoModels("openai", OPENAI_MODELS),
         transport: createDemoTransport("openai", getView),
       }),
       custom({
         id: "anthropic",
         defaultModel: "claude-haiku-5-5",
-        allow: [...ANTHROPIC_MODELS],
-        models: ANTHROPIC_MODELS.map((id) => ({ id, capabilities: { tools: true, jsonObject: true } })),
+        models: demoModels("anthropic", ANTHROPIC_MODELS),
         transport: createDemoTransport("anthropic", getView),
       }),
     ],

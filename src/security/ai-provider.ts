@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import {
   anthropic,
+  listKnownModels,
   openai,
   openaiCompatible,
   opencodeGo,
@@ -43,6 +44,7 @@ export interface SecurityAiRouterBundle {
   configuredProviderIds: ReadonlySet<string>;
   hasConfiguredProvider: boolean;
   catalog: ReadonlyMap<string, readonly string[]>;
+  providerAllowlists: ReadonlyMap<string, readonly string[]>;
   quickPicks: readonly AiQuickPick[];
   defaultRoute?: AiModelOverride;
   cooldowns: CooldownStore;
@@ -237,13 +239,32 @@ function resolveModel(
   preference: string,
   catalog: ReadonlyMap<string, readonly string[]>,
   configuredProviderIds: ReadonlySet<string>,
+  providerAllowlists?: ReadonlyMap<string, readonly string[]>,
 ): { provider: string; model: string; fallback: true } {
   const slash = preference.indexOf("/");
-  const model = slash === -1 ? preference : preference.slice(slash + 1);
-  const owners =
-    slash === -1
-      ? [...catalog].filter(([, models]) => models.includes(model)).map(([id]) => id)
-      : [preference.slice(0, slash)].filter((id) => catalog.get(id)?.includes(model));
+  if (slash !== -1) {
+    const provider = preference.slice(0, slash);
+    const model = preference.slice(slash + 1).trim();
+    const allowlist = providerAllowlists?.get(provider);
+    if (
+      !model ||
+      !catalog.has(provider) ||
+      !configuredProviderIds.has(provider) ||
+      (allowlist !== undefined && !allowlist.includes(model))
+    ) {
+      throw new PelenError("route_unresolved");
+    }
+    return { provider, model, fallback: true };
+  }
+
+  const model = preference.trim();
+  const owners = [...catalog]
+    .filter(([id, models]) => {
+      const allowlist = providerAllowlists?.get(id);
+      if (allowlist !== undefined) return allowlist.includes(model);
+      return models.includes(model);
+    })
+    .map(([id]) => id);
   const provider = owners[0];
   if (owners.length !== 1 || !provider || !configuredProviderIds.has(provider)) {
     throw new PelenError("route_unresolved");
@@ -618,11 +639,35 @@ export function createSecurityAiRouter(
 
   const providers: ProviderConfig[] = [];
   const configuredProviderIds = new Set<string>();
-  const goModels = [...new Set([DEFAULT_GO_MODEL, ...(settings.ai.opencodeGoAllow ?? [])])];
+  const providerAllowlists = new Map<string, readonly string[]>();
+  const explicitGoAllow =
+    settings.ai.opencodeGoAllow !== undefined && settings.ai.opencodeGoAllow.length > 0
+      ? [...new Set([DEFAULT_GO_MODEL, ...settings.ai.opencodeGoAllow])]
+      : undefined;
+  const knownOpenAiModels = listKnownModels({ provider: "openai", lifecycle: "current" }).map(
+    (entry) => entry.id,
+  );
+  const knownAnthropicModels = listKnownModels({ provider: "anthropic", lifecycle: "current" }).map(
+    (entry) => entry.id,
+  );
+  const knownGoModels = listKnownModels({ provider: "opencode-go", lifecycle: "current" }).map(
+    (entry) => entry.id,
+  );
+  const openAiSeedModels = [...new Set([...OPENAI_MODELS, ...knownOpenAiModels])];
+  const anthropicSeedModels = [...new Set([...ANTHROPIC_MODELS, ...knownAnthropicModels])];
+  const goSeedModels = explicitGoAllow ?? [...new Set([DEFAULT_GO_MODEL, ...knownGoModels])];
+  // Exclude OpenAI/Anthropic canonical IDs from the bare-name Go lookup table so bare
+  // names like "gpt-6-luna" or "claude-haiku-5-5" still resolve unambiguously to their
+  // native provider, while explicit "opencode-go/<model>" routes work for every Go model.
+  const nativeModelIds = new Set([...openAiSeedModels, ...anthropicSeedModels]);
+  const goBareLookupModels = goSeedModels.filter((id) => !nativeModelIds.has(id));
+  if (explicitGoAllow) {
+    providerAllowlists.set("opencode-go", explicitGoAllow);
+  }
   const catalog = new Map<string, readonly string[]>([
-    ["opencode-go", goModels],
-    ["openai", [...OPENAI_MODELS]],
-    ["anthropic", [...ANTHROPIC_MODELS]],
+    ["opencode-go", goBareLookupModels],
+    ["openai", openAiSeedModels],
+    ["anthropic", anthropicSeedModels],
   ]);
   const headers = { "User-Agent": USER_AGENT };
   const session =
@@ -685,13 +730,16 @@ export function createSecurityAiRouter(
     // Register all three providers with an isolated empty env so configured
     // providers run in canonical fallback order while unconfigured ones render
     // as "unconfigured" in AI Settings and are automatically skipped on fallback.
+    // Leave `allow` unset by default so live model discovery exposes every
+    // provider model without filtering; only apply `allow` on OpenCode Go when
+    // an operator explicitly configures `ai.opencodeGoAllow`.
     providers.push(
       opencodeGo({
         id: "opencode-go",
         ...(goKey ? { apiKey: goKey } : {}),
         defaultModel: DEFAULT_GO_MODEL,
-        allow: goModels,
-        models: modelDefs(goModels),
+        ...(explicitGoAllow ? { allow: explicitGoAllow } : {}),
+        models: modelDefs(goSeedModels),
         headers,
         fetch: createSafeFetcher("https://opencode.ai", config.fetcher),
       }),
@@ -699,8 +747,7 @@ export function createSecurityAiRouter(
         id: "openai",
         ...(openaiKey ? { apiKey: openaiKey } : {}),
         defaultModel: "gpt-6-luna",
-        allow: [...OPENAI_MODELS],
-        models: modelDefs(OPENAI_MODELS),
+        models: modelDefs(openAiSeedModels),
         headers,
         fetch: createSafeFetcher("https://api.openai.com", config.fetcher, {
           disableReasoningOnToolTurns: true,
@@ -710,8 +757,7 @@ export function createSecurityAiRouter(
         id: "anthropic",
         ...(anthropicKey ? { apiKey: anthropicKey } : {}),
         defaultModel: "claude-haiku-5-5",
-        allow: [...ANTHROPIC_MODELS],
-        models: modelDefs(ANTHROPIC_MODELS),
+        models: modelDefs(anthropicSeedModels),
         headers,
         fetch: createSafeFetcher("https://api.anthropic.com", config.fetcher),
       }),
@@ -721,7 +767,12 @@ export function createSecurityAiRouter(
   let defaultRoute: AiModelOverride | undefined;
   if (settings.ai.provider === "kerf" && settings.ai.model !== undefined) {
     try {
-      const resolved = resolveModel(settings.ai.model, catalog, configuredProviderIds);
+      const resolved = resolveModel(
+        settings.ai.model,
+        catalog,
+        configuredProviderIds,
+        providerAllowlists,
+      );
       defaultRoute = { provider: resolved.provider, model: resolved.model };
     } catch {
       defaultRoute = undefined;
@@ -762,6 +813,7 @@ export function createSecurityAiRouter(
     configuredProviderIds,
     hasConfiguredProvider: configuredProviderIds.size > 0,
     catalog,
+    providerAllowlists,
     quickPicks: buildSecurityQuickPicks(settings, configuredProviderIds),
     ...(defaultRoute ? { defaultRoute } : {}),
     cooldowns,
@@ -781,7 +833,16 @@ export function createAiProviderClient(
     return undefined;
   }
 
-  const { router, providers, configuredProviderIds, catalog, cooldowns, timeoutMs, session } = bundle;
+  const {
+    router,
+    providers,
+    configuredProviderIds,
+    catalog,
+    providerAllowlists,
+    cooldowns,
+    timeoutMs,
+    session,
+  } = bundle;
 
   return {
     complete(request): Promise<AiTurnResponse> {
@@ -805,7 +866,12 @@ export function createAiProviderClient(
           } else if (dynamicRouting?.ladder && dynamicRouting.ladder.length > 0) {
             routeSelection = { ladder: dynamicRouting.ladder };
           } else if (settings.ai.provider === "kerf" && settings.ai.model !== undefined) {
-            routeSelection = resolveModel(settings.ai.model, catalog, configuredProviderIds);
+            routeSelection = resolveModel(
+              settings.ai.model,
+              catalog,
+              configuredProviderIds,
+              providerAllowlists,
+            );
           }
 
           const common = {
