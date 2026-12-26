@@ -941,7 +941,6 @@ function mergeNvidiaSmiRows(
   }
 
   const emittedBusIds = new Set<string>();
-  const emittedBuslessNvidiaModels = new Set<string>();
   const merged: GpuTelemetry[] = [];
   for (let i = 0; i < controllers.length; i += 1) {
     const ctrl = controllers[i]!;
@@ -951,17 +950,9 @@ function mergeNvidiaSmiRows(
       merged.push({ ...matched.gpu, index: merged.length });
       if (matched.busId !== null) emittedBusIds.add(matched.busId);
       if (ctrlBusId !== null) emittedBusIds.add(ctrlBusId);
-      if (matched.busId === null && ctrlBusId === null && !isGenericGpuName(matched.gpu.name)) {
-        emittedBuslessNvidiaModels.add(canonicalGpuModel(matched.gpu.name));
-      }
     } else if (isUsableGraphicsController(ctrl)) {
-      const mapped = mapGraphicsController(ctrl, merged.length);
-      merged.push(mapped);
-      if (ctrlBusId !== null) {
-        emittedBusIds.add(ctrlBusId);
-      } else if (mapped.vendor === "nvidia" && !isGenericGpuName(mapped.name)) {
-        emittedBuslessNvidiaModels.add(canonicalGpuModel(mapped.name));
-      }
+      merged.push(mapGraphicsController(ctrl, merged.length));
+      if (ctrlBusId !== null) emittedBusIds.add(ctrlBusId);
     }
   }
 
@@ -969,13 +960,6 @@ function mergeNvidiaSmiRows(
     if (usedRowIndices.has(rIdx)) continue;
     const row = smiRows[rIdx]!;
     if (row.busId !== null && emittedBusIds.has(row.busId)) continue;
-    if (
-      row.busId === null &&
-      !isGenericGpuName(row.gpu.name) &&
-      emittedBuslessNvidiaModels.has(canonicalGpuModel(row.gpu.name))
-    ) {
-      continue;
-    }
     merged.push({ ...row.gpu, index: merged.length });
     if (row.busId !== null) emittedBusIds.add(row.busId);
   }

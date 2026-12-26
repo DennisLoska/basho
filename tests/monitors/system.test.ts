@@ -1468,4 +1468,53 @@ describe("readNativeGpus", () => {
       },
     ]);
   });
+
+  test("preserves remaining identical busless nvidia-smi GPUs after 1:1 matching", async () => {
+    const gpus = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            model: "RTX 4090",
+            vendor: "NVIDIA Corporation",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 6144,
+            utilizationGpu: undefined,
+          },
+        ],
+      }),
+      runNvidiaSmi: () =>
+        [
+          "NVIDIA GeForce RTX 4090, 42, 6144, 24576, 63, 210.0, 450.0, 44",
+          "NVIDIA GeForce RTX 4090, 87, 16384, 24576, 74, 380.0, 450.0, 72",
+        ].join("\n"),
+    });
+
+    expect(gpus).toEqual([
+      {
+        index: 0,
+        name: "NVIDIA GeForce RTX 4090",
+        vendor: "nvidia",
+        utilizationPercent: 42,
+        vramUsedBytes: 6144 * 1024 * 1024,
+        vramTotalBytes: 24576 * 1024 * 1024,
+        temperatureC: 63,
+        powerWatts: 210,
+        powerLimitWatts: 450,
+        fanPercent: 44,
+      },
+      {
+        index: 1,
+        name: "NVIDIA GeForce RTX 4090",
+        vendor: "nvidia",
+        utilizationPercent: 87,
+        vramUsedBytes: 16384 * 1024 * 1024,
+        vramTotalBytes: 24576 * 1024 * 1024,
+        temperatureC: 74,
+        powerWatts: 380,
+        powerLimitWatts: 450,
+        fanPercent: 72,
+      },
+    ]);
+  });
 });
