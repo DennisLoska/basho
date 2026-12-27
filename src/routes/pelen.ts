@@ -3,7 +3,7 @@ import { createChatEngine } from "@pelen/kit/chat/server";
 import { aiSettingsFeature, chatFeature, createPelenServer } from "@pelen/kit/server";
 import { createSecurityAuditorAgent } from "../security/auditor-chat";
 import type { SecurityAuth } from "../security/auth";
-import type { SecurityRuntime } from "../security/runtime";
+import { resolveEffectiveAuditRouting, type SecurityRuntime } from "../security/runtime";
 
 export interface PelenRouterOptions {
   runtime: SecurityRuntime;
@@ -74,10 +74,20 @@ export function createBashoPelenRouter(options: PelenRouterOptions): Hono {
     agent,
     maxToolSteps: 6,
     resolveRouting: ladderService
-      ? (ctx) => ladderService.resolveRouting(ctx)
+      ? (ctx) =>
+          resolveEffectiveAuditRouting({
+            router: pelenCtx.router,
+            aiSettingsService: pelenCtx.aiSettingsService,
+            ladderStore: pelenCtx.ladderStore,
+            disabledModelStore: pelenCtx.disabledModelStore,
+            principal: ctx,
+          })
       : async (ctx) => {
           const override = await pelenCtx.getOverride(ctx);
-          return override ? { override } : {};
+          if (override && (pelenCtx.router.modelSettings?.allows(override) ?? true)) {
+            return { override };
+          }
+          return {};
         },
     onError: (err) => {
       console.warn("[pelen:chat]", safeErrorMessage(err));

@@ -1981,6 +1981,7 @@ test("redacts all inference provider credentials and authorization patterns", ()
     aiKey: "go/key+fixture",
     openaiApiKey: "openai/key+fixture",
     anthropicApiKey: "anthropic/key+fixture",
+    lmstudioApiKey: "lmstudio/key+fixture",
   };
 
   const input = [
@@ -1990,6 +1991,8 @@ test("redacts all inference provider credentials and authorization patterns", ()
     `encoded openai ${encodeURIComponent(secrets.openaiApiKey)}`,
     `raw anthropic ${secrets.anthropicApiKey}`,
     `encoded anthropic ${encodeURIComponent(secrets.anthropicApiKey)}`,
+    `raw lmstudio ${secrets.lmstudioApiKey}`,
+    `encoded lmstudio ${encodeURIComponent(secrets.lmstudioApiKey)}`,
     "Bearer unknown-fixture",
     "Basic Zml4dHVyZQ==",
     "x-api-key: unknown-anthropic-fixture",
@@ -2003,6 +2006,8 @@ test("redacts all inference provider credentials and authorization patterns", ()
     encodeURIComponent(secrets.openaiApiKey),
     secrets.anthropicApiKey,
     encodeURIComponent(secrets.anthropicApiKey),
+    secrets.lmstudioApiKey,
+    encodeURIComponent(secrets.lmstudioApiKey),
     "unknown-fixture",
     "Zml4dHVyZQ==",
     "unknown-anthropic-fixture",
@@ -2182,16 +2187,16 @@ const aiConfigMatrix: Array<{
     expected: { kind: "error", error: /opencode-harness/i },
   },
   {
-    name: "a configured OPENCODE_SERVER_URL is rejected as a removed setting",
+    name: "a configured OPENCODE_SERVER_URL in the environment is ignored",
     env: { OPENCODE_SERVER_URL: "http://127.0.0.1:49374" },
     fileConfig: {},
-    expected: { kind: "error", error: /OPENCODE_SERVER_URL/ },
+    expected: { kind: "resolved", provider: "kerf" },
   },
   {
-    name: "a configured OPENCODE_SERVER_PASSWORD is rejected as a removed setting",
+    name: "a configured OPENCODE_SERVER_PASSWORD in the environment is ignored",
     env: { OPENCODE_SERVER_PASSWORD: "fixture" },
     fileConfig: {},
-    expected: { kind: "error", error: /OPENCODE_SERVER_PASSWORD/ },
+    expected: { kind: "resolved", provider: "kerf" },
   },
   {
     name: "a configured file server URL is rejected as a removed setting",
@@ -2288,4 +2293,133 @@ test("explicit openai-compatible mode without baseURL guides setting explicit ba
       fileConfig: {},
     }),
   ).toThrow(/OPENCODE_BASE_URL.*ai\.baseURL.*unset BASHO_AI_PROVIDER.*kerf/i);
+});
+
+test("ignores legacy OPENCODE_SERVER_URL and OPENCODE_SERVER_PASSWORD together without affecting resolved config or secrets", () => {
+  const { settings, secrets } = loadSecurityConfig({
+    env: {
+      OPENCODE_SERVER_URL: "http://127.0.0.1:49374",
+      OPENCODE_SERVER_PASSWORD: "legacy-server-password",
+      OPENCODE_API_KEY: "go-fixture-key",
+    },
+    fileConfig: {},
+  });
+
+  expect(settings.ai.provider).toBe("kerf");
+  expect(settings.ai.baseURL).toBeUndefined();
+  expect(secrets.aiKey).toBe("go-fixture-key");
+  expect(JSON.stringify(settings)).not.toContain("49374");
+  expect(JSON.stringify(secrets)).not.toContain("legacy-server-password");
+
+  const compat = loadSecurityConfig({
+    env: {
+      BASHO_AI_PROVIDER: "openai-compatible",
+      OPENCODE_BASE_URL: "https://custom.example.test/v1",
+      OPENCODE_SERVER_URL: "http://127.0.0.1:49374",
+      OPENCODE_SERVER_PASSWORD: "legacy-server-password",
+    },
+    fileConfig: {},
+  });
+  expect(compat.settings.ai.provider).toBe("openai-compatible");
+  expect(compat.settings.ai.baseURL).toBe("https://custom.example.test/v1");
+});
+
+test("loads and normalizes LM Studio environment configuration", () => {
+  const basic = loadSecurityConfig({
+    env: {
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+      LMSTUDIO_MODEL: " qwen4-35b-a3b ",
+      LMSTUDIO_API_KEY: " lm-secret-token ",
+    },
+    fileConfig: {},
+  });
+  expect(basic.settings.ai.provider).toBe("kerf");
+  expect(basic.settings.ai.lmstudioBaseURL).toBe("http://127.0.0.1:1234/v1");
+  expect(basic.settings.ai.lmstudioModel).toBe("qwen4-35b-a3b");
+  expect(basic.secrets.lmstudioApiKey).toBe("lm-secret-token");
+
+  const withTrailingSlash = loadSecurityConfig({
+    env: { LMSTUDIO_BASE_URL: "http://127.0.0.1:1234/" },
+    fileConfig: {},
+  });
+  expect(withTrailingSlash.settings.ai.lmstudioBaseURL).toBe("http://127.0.0.1:1234/v1");
+
+  const alreadyV1 = loadSecurityConfig({
+    env: { LMSTUDIO_BASE_URL: "http://flux:1234/v1/" },
+    fileConfig: {},
+  });
+  expect(alreadyV1.settings.ai.lmstudioBaseURL).toBe("http://flux:1234/v1");
+
+  const uppercaseV1 = loadSecurityConfig({
+    env: { LMSTUDIO_BASE_URL: "http://100.64.0.10:1234/V1/" },
+    fileConfig: {},
+  });
+  expect(uppercaseV1.settings.ai.lmstudioBaseURL).toBe("http://100.64.0.10:1234/V1");
+
+  const withPrefixAndQuery = loadSecurityConfig({
+    env: { LMSTUDIO_BASE_URL: "http://127.0.0.1:1234/proxy?mode=fast" },
+    fileConfig: {},
+  });
+  expect(withPrefixAndQuery.settings.ai.lmstudioBaseURL).toBe(
+    "http://127.0.0.1:1234/proxy/v1?mode=fast",
+  );
+
+  const fallbackUrl = loadSecurityConfig({
+    env: {
+      LMSTUDIO_BASE_URL: "   ",
+      LMSTUDIO_URL: "https://lm.example.test",
+      LMSTUDIO_MODEL: "   ",
+      LMSTUDIO_API_KEY: "   ",
+    },
+    fileConfig: {},
+  });
+  expect(fallbackUrl.settings.ai.lmstudioBaseURL).toBe("https://lm.example.test/v1");
+  expect(fallbackUrl.settings.ai.lmstudioModel).toBeUndefined();
+  expect(fallbackUrl.secrets.lmstudioApiKey).toBeUndefined();
+
+  const precedence = loadSecurityConfig({
+    env: {
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+      LMSTUDIO_URL: "http://127.0.0.1:9999",
+    },
+    fileConfig: {},
+  });
+  expect(precedence.settings.ai.lmstudioBaseURL).toBe("http://127.0.0.1:1234/v1");
+});
+
+test("rejects invalid LM Studio base URLs", () => {
+  expect(() =>
+    loadSecurityConfig({
+      env: { LMSTUDIO_BASE_URL: "http://public.example.com:1234" },
+      fileConfig: {},
+    }),
+  ).toThrow(/LMSTUDIO_BASE_URL.*local, private, or Tailscale/i);
+
+  expect(() =>
+    loadSecurityConfig({
+      env: { LMSTUDIO_URL: "not-a-url" },
+      fileConfig: {},
+    }),
+  ).toThrow(/LMSTUDIO_URL.*malformed/i);
+
+  expect(() =>
+    loadSecurityConfig({
+      env: { LMSTUDIO_BASE_URL: "http://user:pass@127.0.0.1:1234" },
+      fileConfig: {},
+    }),
+  ).toThrow(/LMSTUDIO_BASE_URL.*credentials/i);
+
+  expect(() =>
+    loadSecurityConfig({
+      env: { LMSTUDIO_BASE_URL: "http://127.0.0.1:1234#frag" },
+      fileConfig: {},
+    }),
+  ).toThrow(/LMSTUDIO_BASE_URL.*fragments/i);
+
+  expect(() =>
+    loadSecurityConfig({
+      env: { LMSTUDIO_BASE_URL: "https://opencode.ai/zen" },
+      fileConfig: {},
+    }),
+  ).toThrow(/zen/i);
 });

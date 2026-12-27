@@ -853,4 +853,127 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       expect.arrayContaining(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]),
     );
   });
+
+  test("AiSettingsService exposes lmstudio provider and quick-pick when LMSTUDIO_BASE_URL is configured", async () => {
+    const store = new SecurityStore(":memory:");
+    try {
+      const { settings, secrets } = loadSecurityConfig({
+        env: {
+          LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+          LMSTUDIO_MODEL: "qwen4-35b-a3b",
+        },
+        fileConfig: {},
+      });
+      const bundle = createSecurityAiRouter(settings, secrets, {
+        cooldowns: memoryCooldownStore(),
+      });
+      const aiStores = createBashoAiSettingsStores(store);
+      const service = createAiSettingsService<string>({
+        router: bundle.router,
+        getOverride: aiStores.getOverride,
+        setOverride: aiStores.setOverride,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+        quickPicks: bundle.quickPicks,
+      });
+
+      const snapshot = await service.get("operator");
+      expect(snapshot.providers.map((p) => p.id)).toEqual([
+        "opencode-go",
+        "openai",
+        "anthropic",
+        "lmstudio",
+      ]);
+      expect(snapshot.effective).toEqual({
+        provider: "lmstudio",
+        model: "qwen4-35b-a3b",
+      });
+      expect(snapshot.quickPicks).toEqual([
+        {
+          id: "lmstudio-local",
+          label: "qwen4-35b-a3b",
+          description: "Local · LM Studio",
+          provider: "lmstudio",
+          model: "qwen4-35b-a3b",
+        },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("resolveEffectiveAuditRouting and AiAnalyst recover when a persisted lmstudio override is removed on restart", async () => {
+    const { resolveEffectiveAuditRouting } = await import("../../src/security/runtime");
+    const store = new SecurityStore(":memory:");
+    try {
+      const aiStores = createBashoAiSettingsStores<string>(store);
+      // Persist an lmstudio override and a cloud fallback ladder while LM Studio was configured.
+      aiStores.setOverride("operator", { provider: "lmstudio", model: "qwen4-35b-a3b" });
+      const initialLadder = await aiStores.ladderStore.read("operator");
+      await aiStores.ladderStore.compareAndSet("operator", {
+        expectedRevision: initialLadder.revision,
+        routes: [{ provider: "openai", model: "gpt-6.2-sol" }],
+      });
+
+      // Restart without LMSTUDIO_BASE_URL (only cloud providers configured).
+      const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
+      const recorded: Array<{ host: string; model: string }> = [];
+      const verdictPayload = JSON.stringify({
+        verdict: { kind: "healthy", confidence: 0.9, summary: "Recovered via cloud fallback." },
+        findings: [],
+        proposals: [],
+      });
+      const fetcher: HttpFetcher = async (url, init) => {
+        const parsed = new URL(url);
+        const body =
+          typeof init.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : {};
+        recorded.push({ host: parsed.hostname, model: String(body.model ?? "") });
+        return openaiJsonResponse(verdictPayload);
+      };
+      const cloudBundle = createSecurityAiRouter(settings, TEST_SECRETS, {
+        fetcher,
+        cooldowns: memoryCooldownStore(),
+      });
+      const cloudService = createAiSettingsService<string>({
+        router: cloudBundle.router,
+        getOverride: aiStores.getOverride,
+        setOverride: aiStores.setOverride,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+      });
+
+      const resolved = await resolveEffectiveAuditRouting({
+        router: cloudBundle.router,
+        aiSettingsService: cloudService,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+      });
+      expect(resolved.override).toBeUndefined();
+      expect(resolved.ladder).toEqual([{ provider: "openai", model: "gpt-6.2-sol" }]);
+
+      const client = createAiProviderClient(settings, TEST_SECRETS, {
+        router: cloudBundle,
+        resolveRouting: () =>
+          resolveEffectiveAuditRouting({
+            router: cloudBundle.router,
+            aiSettingsService: cloudService,
+            ladderStore: aiStores.ladderStore,
+            disabledModelStore: aiStores.disabledModelStore,
+          }),
+      });
+      const analyst = new AiAnalyst({ client });
+      const broker = new EvidenceBroker({
+        scanId: "scan-stale-lm",
+        evidence: [{ id: "ev:stale:1", kind: "criterion", facts: { criterionId: "firewall_ufw", active: true } }],
+        recentEvents: () => [],
+      });
+      const investigation = await analyst.investigate("scan-stale-lm", broker);
+      expect(investigation.status).toBe("ready");
+      expect(recorded.at(-1)).toEqual({ host: "api.openai.com", model: "gpt-6.2-sol" });
+    } finally {
+      store.close();
+    }
+  });
 });

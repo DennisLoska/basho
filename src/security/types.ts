@@ -267,6 +267,8 @@ export interface SecuritySettings {
     provider: AiProviderKind;
     model?: string;
     baseURL?: string;
+    lmstudioBaseURL?: string;
+    lmstudioModel?: string;
     opencodeGoAllow?: string[];
     systemPrompt?: string;
     sessionHeader: boolean;
@@ -291,6 +293,7 @@ export interface SecuritySecrets {
   aiKey?: string;
   openaiApiKey?: string;
   anthropicApiKey?: string;
+  lmstudioApiKey?: string;
   authToken?: string;
   ntfyToken?: string;
   discordWebhook?: string;

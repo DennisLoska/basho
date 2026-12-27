@@ -103,6 +103,14 @@ function validateAiBaseURL(value: unknown, label: string): string {
   return url;
 }
 
+function normalizeLmStudioBaseURL(raw: string, label: string): string {
+  const valid = validateAiBaseURL(raw, label);
+  const parsed = new URL(valid);
+  const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = /\/v1$/i.test(trimmedPath) ? trimmedPath : `${trimmedPath}/v1`;
+  return validateAiBaseURL(parsed.toString(), label);
+}
+
 function validateModel(value: unknown, label: string): string {
   if (typeof value !== "string" || !value.trim()) {
     throw new Error(`Invalid ${label}: expected non-empty string`);
@@ -436,6 +444,7 @@ function extractSecrets(
     aiKey: nonEmptyCredential(env.OPENCODE_API_KEY) ?? readOpencodeGoKey(authFile),
     openaiApiKey: nonEmptyCredential(env.OPENAI_API_KEY),
     anthropicApiKey: nonEmptyCredential(env.ANTHROPIC_API_KEY),
+    lmstudioApiKey: nonEmptyCredential(env.LMSTUDIO_API_KEY),
     authToken: readSecret("BASHO_AUTH_TOKEN"),
     ntfyToken: readSecret("BASHO_NTFY_TOKEN"),
     discordWebhook: readSecret("BASHO_DISCORD_WEBHOOK"),
@@ -453,6 +462,7 @@ export function redactSecrets(text: string, secrets: SecuritySecrets): string {
     secrets.aiKey,
     secrets.openaiApiKey,
     secrets.anthropicApiKey,
+    secrets.lmstudioApiKey,
     secrets.authToken,
     secrets.ntfyToken,
     secrets.discordWebhook,
@@ -580,12 +590,6 @@ export function loadSecurityConfig(
   const expectedPorts = validateExpectedPorts(withDefault(file.expectedPorts, [22, 6969]));
   const workloads = validateWorkloads(withDefault(file.workloads, []));
 
-  if (env.OPENCODE_SERVER_URL !== undefined && env.OPENCODE_SERVER_URL !== "") {
-    throw new Error(`OPENCODE_SERVER_URL: ${REMOVED_PROVIDER_MESSAGE}`);
-  }
-  if (env.OPENCODE_SERVER_PASSWORD !== undefined && env.OPENCODE_SERVER_PASSWORD !== "") {
-    throw new Error(`OPENCODE_SERVER_PASSWORD: ${REMOVED_PROVIDER_MESSAGE}`);
-  }
   if (fileAi.serverUrl !== undefined) {
     throw new Error(`ai.serverUrl: ${REMOVED_PROVIDER_MESSAGE}`);
   }
@@ -711,6 +715,19 @@ export function loadSecurityConfig(
       (home ? join(home, ".local", "share", "opencode", "auth.json") : undefined);
   }
 
+  const envLmStudioBaseURL = nonEmptyCredential(env.LMSTUDIO_BASE_URL);
+  const envLmStudioRaw = envLmStudioBaseURL ?? nonEmptyCredential(env.LMSTUDIO_URL);
+  const lmstudioBaseURL = envLmStudioRaw
+    ? normalizeLmStudioBaseURL(
+        envLmStudioRaw,
+        envLmStudioBaseURL !== undefined ? "LMSTUDIO_BASE_URL" : "LMSTUDIO_URL",
+      )
+    : undefined;
+  const envLmStudioModel = nonEmptyCredential(env.LMSTUDIO_MODEL);
+  const lmstudioModel = envLmStudioModel
+    ? validateModel(envLmStudioModel, "LMSTUDIO_MODEL")
+    : undefined;
+
   const processSettings = parseProcessSettings(env);
   const secrets = extractSecrets(env, authFile);
 
@@ -725,6 +742,8 @@ export function loadSecurityConfig(
     ai: {
       provider,
       ...(baseURL !== undefined ? { baseURL } : {}),
+      ...(lmstudioBaseURL !== undefined ? { lmstudioBaseURL } : {}),
+      ...(lmstudioModel !== undefined ? { lmstudioModel } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(opencodeGoAllow !== undefined ? { opencodeGoAllow } : {}),
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),

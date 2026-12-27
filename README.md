@@ -138,9 +138,9 @@ will also hit a startup error because `config/security.json` no longer ships
 a default Zen `baseURL`: either unset `BASHO_AI_PROVIDER` (or set it to
 `kerf`) and set `ai.provider` to `"kerf"` (or remove it) to use `kerf` with
 OpenCode Go, or configure an explicit non-Zen `OPENCODE_BASE_URL` /
-`ai.baseURL` if targeting a custom endpoint. Remove `OPENCODE_SERVER_URL`,
-`OPENCODE_SERVER_PASSWORD`, and any custom legacy harness server
-configuration.
+`ai.baseURL` if targeting a custom endpoint. Legacy `OPENCODE_SERVER_URL` and
+`OPENCODE_SERVER_PASSWORD` environment variables are ignored; remove any custom
+legacy harness server configuration (`ai.serverUrl`).
 
 Investigation tools remain strictly read-only and evidence-bound.
 Credential changes require restarting Basho. Posture and event monitoring

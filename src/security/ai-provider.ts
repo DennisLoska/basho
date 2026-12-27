@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   anthropic,
   listKnownModels,
+  lmstudio,
   openai,
   openaiCompatible,
   opencodeGo,
@@ -91,6 +92,7 @@ export const ANTHROPIC_MODELS = [
   "claude-opus-5-5",
 ] as const;
 export const DEFAULT_GO_MODEL = "deepseek-v4.1-flash";
+export const DEFAULT_LMSTUDIO_MODEL = "qwen4-35b-a3b";
 
 const ROUTING_POLICY = {
   fallbackOn: ["rate_limited", "provider_unavailable", "timeout"],
@@ -241,14 +243,14 @@ function resolveModel(
   configuredProviderIds: ReadonlySet<string>,
   providerAllowlists?: ReadonlyMap<string, readonly string[]>,
 ): { provider: string; model: string; fallback: true } {
-  const slash = preference.indexOf("/");
-  if (slash !== -1) {
-    const provider = preference.slice(0, slash);
-    const model = preference.slice(slash + 1).trim();
+  const trimmed = preference.trim();
+  const slash = trimmed.indexOf("/");
+  if (slash !== -1 && catalog.has(trimmed.slice(0, slash))) {
+    const provider = trimmed.slice(0, slash);
+    const model = trimmed.slice(slash + 1).trim();
     const allowlist = providerAllowlists?.get(provider);
     if (
       !model ||
-      !catalog.has(provider) ||
       !configuredProviderIds.has(provider) ||
       (allowlist !== undefined && !allowlist.includes(model))
     ) {
@@ -257,16 +259,17 @@ function resolveModel(
     return { provider, model, fallback: true };
   }
 
-  const model = preference.trim();
+  const model = trimmed;
   const owners = [...catalog]
     .filter(([id, models]) => {
+      if (!configuredProviderIds.has(id)) return false;
       const allowlist = providerAllowlists?.get(id);
       if (allowlist !== undefined) return allowlist.includes(model);
       return models.includes(model);
     })
     .map(([id]) => id);
   const provider = owners[0];
-  if (owners.length !== 1 || !provider || !configuredProviderIds.has(provider)) {
+  if (owners.length !== 1 || !provider) {
     throw new PelenError("route_unresolved");
   }
   return { provider, model, fallback: true };
@@ -620,6 +623,16 @@ export function buildSecurityQuickPicks(
       },
     );
   }
+  if (configuredProviderIds.has("lmstudio")) {
+    const lmModel = settings.ai.lmstudioModel?.trim() || DEFAULT_LMSTUDIO_MODEL;
+    picks.push({
+      id: "lmstudio-local",
+      label: lmModel,
+      description: "Local · LM Studio",
+      provider: "lmstudio",
+      model: lmModel,
+    });
+  }
   return picks;
 }
 
@@ -723,11 +736,27 @@ export function createSecurityAiRouter(
     const goKey = secrets.aiKey?.trim();
     const openaiKey = secrets.openaiApiKey?.trim();
     const anthropicKey = secrets.anthropicApiKey?.trim();
+    const lmstudioBaseURL = settings.ai.lmstudioBaseURL?.trim();
+    const lmstudioModel = settings.ai.lmstudioModel?.trim() || DEFAULT_LMSTUDIO_MODEL;
+    const lmstudioApiKey = secrets.lmstudioApiKey?.trim();
     if (goKey) configuredProviderIds.add("opencode-go");
     if (openaiKey) configuredProviderIds.add("openai");
     if (anthropicKey) configuredProviderIds.add("anthropic");
+    if (lmstudioBaseURL) {
+      configuredProviderIds.add("lmstudio");
+      const configuredCloudModels = new Set<string>();
+      for (const cloudId of ["opencode-go", "openai", "anthropic"] as const) {
+        if (!configuredProviderIds.has(cloudId)) continue;
+        const cloudModels = providerAllowlists.get(cloudId) ?? catalog.get(cloudId) ?? [];
+        for (const id of cloudModels) configuredCloudModels.add(id);
+      }
+      catalog.set(
+        "lmstudio",
+        configuredCloudModels.has(lmstudioModel) ? [] : [lmstudioModel],
+      );
+    }
 
-    // Register all three providers with an isolated empty env so configured
+    // Register all providers with an isolated empty env so configured
     // providers run in canonical fallback order while unconfigured ones render
     // as "unconfigured" in AI Settings and are automatically skipped on fallback.
     // Leave `allow` and `models` unset by default so live model discovery exposes
@@ -760,6 +789,19 @@ export function createSecurityAiRouter(
         fetch: createSafeFetcher("https://api.anthropic.com", config.fetcher),
       }),
     );
+    if (lmstudioBaseURL) {
+      const parsedLm = allowedUrl(lmstudioBaseURL);
+      providers.push(
+        lmstudio({
+          id: "lmstudio",
+          baseURL: lmstudioBaseURL,
+          defaultModel: lmstudioModel,
+          ...(lmstudioApiKey ? { apiKey: lmstudioApiKey } : {}),
+          headers,
+          fetch: createSafeFetcher(parsedLm.origin, config.fetcher),
+        }),
+      );
+    }
   }
 
   let defaultRoute: AiModelOverride | undefined;
@@ -853,16 +895,35 @@ export function createAiProviderClient(
             ? await config.resolveRouting()
             : undefined;
 
+          const registeredProviderIds = new Set(
+            providers.map((provider) => provider.id).filter((id): id is string => Boolean(id)),
+          );
+          const dynamicOverride =
+            dynamicRouting?.override &&
+            registeredProviderIds.has(dynamicRouting.override.provider) &&
+            (router.modelSettings?.allows(dynamicRouting.override) ?? true)
+              ? dynamicRouting.override
+              : undefined;
+          let validDynamicLadder: readonly AiModelOverride[] | undefined;
+          if (dynamicRouting?.ladder && dynamicRouting.ladder.length > 0) {
+            try {
+              router.ladderSettings?.validateLadder(dynamicRouting.ladder);
+              validDynamicLadder = dynamicRouting.ladder;
+            } catch {
+              validDynamicLadder = undefined;
+            }
+          }
+
           let routeSelection: Partial<RequestOptions> = {};
-          if (dynamicRouting?.override) {
+          if (dynamicOverride) {
             routeSelection = {
-              provider: dynamicRouting.override.provider,
-              model: dynamicRouting.override.model,
+              provider: dynamicOverride.provider,
+              model: dynamicOverride.model,
               fallback: true,
-              ...(dynamicRouting.ladder ? { ladder: dynamicRouting.ladder } : {}),
+              ...(validDynamicLadder ? { ladder: validDynamicLadder } : {}),
             };
-          } else if (dynamicRouting?.ladder && dynamicRouting.ladder.length > 0) {
-            routeSelection = { ladder: dynamicRouting.ladder };
+          } else if (validDynamicLadder) {
+            routeSelection = { ladder: validDynamicLadder };
           } else if (settings.ai.provider === "kerf" && settings.ai.model !== undefined) {
             routeSelection = resolveModel(
               settings.ai.model,

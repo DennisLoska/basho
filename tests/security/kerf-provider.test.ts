@@ -5,6 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileCooldownStore, memoryCooldownStore } from "kerf";
 import type { CooldownStore } from "kerf";
+import {
+  DEFAULT_LMSTUDIO_MODEL,
+  buildSecurityQuickPicks,
+  createSecurityAiRouter,
+} from "../../src/security/ai-provider";
 import { loadSecurityConfig } from "../../src/security/config";
 import {
   AiAnalyst,
@@ -2666,4 +2671,485 @@ test("classifies an HTTP-5xx-only cooldown as provider_unavailable", async () =>
   expect(second.requests).toHaveLength(0);
   expect(secondError).toBeInstanceOf(AiProviderError);
   expect((secondError as AiProviderError).reason).toBe("provider_unavailable");
+});
+
+// ---------------------------------------------------------------------------
+// LM Studio provider and quick-picks
+// ---------------------------------------------------------------------------
+
+test("buildSecurityQuickPicks includes LM Studio only when configured in kerf mode", () => {
+  const withoutLm = buildSecurityQuickPicks(settings(), new Set(["opencode-go"]));
+  expect(withoutLm.some((pick) => pick.provider === "lmstudio")).toBe(false);
+
+  const defaultModelPicks = buildSecurityQuickPicks(
+    settings({ lmstudioBaseURL: "http://127.0.0.1:1234/v1", lmstudioModel: "   " }),
+    new Set(["lmstudio"]),
+  );
+  expect(defaultModelPicks).toEqual([
+    {
+      id: "lmstudio-local",
+      label: DEFAULT_LMSTUDIO_MODEL,
+      description: "Local · LM Studio",
+      provider: "lmstudio",
+      model: DEFAULT_LMSTUDIO_MODEL,
+    },
+  ]);
+
+  const customModelPicks = buildSecurityQuickPicks(
+    settings({
+      lmstudioBaseURL: "http://127.0.0.1:1234/v1",
+      lmstudioModel: "llama-3.3-70b-instruct",
+    }),
+    new Set(["opencode-go", "lmstudio"]),
+  );
+  expect(customModelPicks.at(-1)).toEqual({
+    id: "lmstudio-local",
+    label: "llama-3.3-70b-instruct",
+    description: "Local · LM Studio",
+    provider: "lmstudio",
+    model: "llama-3.3-70b-instruct",
+  });
+
+  const compatPicks = buildSecurityQuickPicks(
+    settings({
+      provider: "openai-compatible",
+      baseURL: "https://custom.example.test/v1",
+      lmstudioBaseURL: "http://127.0.0.1:1234/v1",
+    }),
+    new Set(["openai-compatible", "lmstudio"]),
+  );
+  expect(compatPicks.some((pick) => pick.provider === "lmstudio")).toBe(false);
+});
+
+test("routes directly to LM Studio when only LMSTUDIO_BASE_URL is configured", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse());
+  const { settings: loadedSettings, secrets } = loadSecurityConfig({
+    env: {
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+    },
+    fileConfig: {},
+  });
+
+  const bundle = createSecurityAiRouter(loadedSettings, secrets, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  });
+  expect(bundle.hasConfiguredProvider).toBe(true);
+  expect([...bundle.configuredProviderIds]).toEqual(["lmstudio"]);
+  expect(bundle.providers.map((provider) => provider.id)).toEqual([
+    "opencode-go",
+    "openai",
+    "anthropic",
+    "lmstudio",
+  ]);
+  expect(bundle.quickPicks).toEqual([
+    {
+      id: "lmstudio-local",
+      label: DEFAULT_LMSTUDIO_MODEL,
+      description: "Local · LM Studio",
+      provider: "lmstudio",
+      model: DEFAULT_LMSTUDIO_MODEL,
+    },
+  ]);
+
+  const client = createAiProviderClient(loadedSettings, secrets, { router: bundle });
+  expect(client).toBeDefined();
+  expect(await client!.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+
+  expect(requests).toHaveLength(1);
+  expect(requests[0]!.url).toBe("http://127.0.0.1:1234/v1/chat/completions");
+  expect(requests[0]!.body.model).toBe(DEFAULT_LMSTUDIO_MODEL);
+  expect(requests[0]!.headers.get("user-agent")).toBe("basho-security-analyst/1.0");
+  expect(requests[0]!.headers.get("x-opencode-session")).toBeNull();
+  expect(requests[0]!.init.redirect).toBe("error");
+});
+
+test("forwards LMSTUDIO_API_KEY and custom LMSTUDIO_MODEL to LM Studio", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse());
+  const { settings: loadedSettings, secrets } = loadSecurityConfig({
+    env: {
+      LMSTUDIO_URL: "http://flux:1234/",
+      LMSTUDIO_MODEL: "qwen3-coder-30b",
+      LMSTUDIO_API_KEY: "lm-fixture-secret",
+    },
+    fileConfig: {},
+  });
+
+  const client = createAiProviderClient(loadedSettings, secrets, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+  expect(await client.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+
+  expect(requests).toHaveLength(1);
+  expect(requests[0]!.url).toBe("http://flux:1234/v1/chat/completions");
+  expect(requests[0]!.body.model).toBe("qwen3-coder-30b");
+  expect(requests[0]!.headers.get("authorization")).toBe("Bearer lm-fixture-secret");
+});
+
+test("falls back from OpenCode Go to LM Studio when cloud providers fail", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) =>
+    hostOf(url) === "opencode.ai"
+      ? Response.json(
+          { error: { message: "fixture rate limit" } },
+          { status: 429, headers: { "retry-after": "60" } },
+        )
+      : openaiResponse('{"local":true}'),
+  );
+  const { settings: loadedSettings, secrets } = loadSecurityConfig({
+    env: {
+      OPENCODE_API_KEY: SECRETS.aiKey,
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234/v1",
+    },
+    fileConfig: {},
+  });
+
+  const client = createAiProviderClient(loadedSettings, secrets, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+  expect(await client.complete(request())).toEqual({
+    content: '{"local":true}',
+    calls: [],
+  });
+
+  expect(requests.map((entry) => entry.url)).toEqual([
+    "https://opencode.ai/inference/go/openai/v1/chat/completions",
+    "http://127.0.0.1:1234/v1/chat/completions",
+  ]);
+  expect(requests[1]!.body.model).toBe(DEFAULT_LMSTUDIO_MODEL);
+});
+
+test("resolves BASHO_AI_MODEL to LM Studio by bare model or provider prefix while keeping fallback", async () => {
+  const bare = loadSecurityConfig({
+    env: {
+      OPENCODE_API_KEY: SECRETS.aiKey,
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+      LMSTUDIO_MODEL: "qwen4-35b-a3b",
+      BASHO_AI_MODEL: "qwen4-35b-a3b",
+    },
+    fileConfig: {},
+  });
+  const bareFetch = recordingFetch(({ url }) =>
+    hostOf(url) === "127.0.0.1"
+      ? Response.json({ error: { message: "local busy" } }, { status: 503 })
+      : openaiResponse('{"fallback":"go"}'),
+  );
+  const bareBundle = createSecurityAiRouter(bare.settings, bare.secrets, {
+    fetcher: bareFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+  });
+  expect(bareBundle.defaultRoute).toEqual({
+    provider: "lmstudio",
+    model: "qwen4-35b-a3b",
+  });
+  const bareClient = createAiProviderClient(bare.settings, bare.secrets, {
+    router: bareBundle,
+  })!;
+  expect(await bareClient.complete(request())).toEqual({
+    content: '{"fallback":"go"}',
+    calls: [],
+  });
+  expect(bareFetch.requests.map((entry) => hostOf(entry.url))).toEqual([
+    "127.0.0.1",
+    "opencode.ai",
+  ]);
+
+  const prefixed = loadSecurityConfig({
+    env: {
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+      BASHO_AI_MODEL: "lmstudio/custom-local-model",
+    },
+    fileConfig: {},
+  });
+  const prefixedFetch = recordingFetch(() => openaiResponse());
+  const prefixedBundle = createSecurityAiRouter(prefixed.settings, prefixed.secrets, {
+    fetcher: prefixedFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+  });
+  expect(prefixedBundle.defaultRoute).toEqual({
+    provider: "lmstudio",
+    model: "custom-local-model",
+  });
+  const prefixedClient = createAiProviderClient(prefixed.settings, prefixed.secrets, {
+    router: prefixedBundle,
+  })!;
+  expect(await prefixedClient.complete(request())).toEqual({
+    content: "{}",
+    calls: [],
+  });
+  expect(prefixedFetch.requests[0]!.body.model).toBe("custom-local-model");
+});
+
+test("enforces safe-fetcher redirect and origin policies for LM Studio and skips it in openai-compatible mode", async () => {
+  expect(() =>
+    createSecurityAiRouter(
+      settings({ lmstudioBaseURL: "http://public.example.com:1234/v1" }),
+      {},
+      { cooldowns: memoryCooldownStore() },
+    ),
+  ).toThrow();
+
+  const redirectFetch = recordingFetch(() =>
+    redirectedResponse("http://127.0.0.1:9999/v1/chat/completions"),
+  );
+  const client = createAiProviderClient(
+    settings({ lmstudioBaseURL: "http://127.0.0.1:1234/v1" }),
+    {},
+    { fetcher: redirectFetch.fetcher, cooldowns: memoryCooldownStore() },
+  )!;
+  const err = await captureFailure(() => client.complete(request()));
+  expect(err).toBeInstanceOf(AiProviderError);
+  expect((err as AiProviderError).reason).toBe("provider_unavailable");
+
+  const compatBundle = createSecurityAiRouter(
+    settings({
+      provider: "openai-compatible",
+      baseURL: "https://custom.example.test/v1",
+      lmstudioBaseURL: "http://127.0.0.1:1234/v1",
+    }),
+    { aiKey: "compat-key" },
+    { cooldowns: memoryCooldownStore() },
+  );
+  expect(compatBundle.providers.map((provider) => provider.id)).toEqual([
+    "openai-compatible",
+  ]);
+  expect(compatBundle.configuredProviderIds.has("lmstudio")).toBe(false);
+});
+
+test("discovers live models from LM Studio /v1/models endpoint", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) => {
+    if (url === "http://127.0.0.1:1234/v1/models") {
+      return Response.json({
+        object: "list",
+        data: [
+          { id: "qwen4-35b-a3b" },
+          { id: "gemma-3-27b-it" },
+        ],
+      });
+    }
+    return Response.json({ error: "unexpected" }, { status: 404 });
+  });
+  const { settings: loadedSettings, secrets } = loadSecurityConfig({
+    env: { LMSTUDIO_BASE_URL: "http://127.0.0.1:1234" },
+    fileConfig: {},
+  });
+  const bundle = createSecurityAiRouter(loadedSettings, secrets, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  });
+
+  const discovery = await bundle.router.modelSettings!.listProviderModels("lmstudio", {
+    refresh: true,
+  });
+  expect(requests.map((entry) => entry.url)).toEqual([
+    "http://127.0.0.1:1234/v1/models",
+  ]);
+  expect(discovery.models.map((model) => model.id)).toEqual([
+    "qwen4-35b-a3b",
+    "gemma-3-27b-it",
+  ]);
+});
+
+test("resolves LM Studio publisher/model IDs containing slashes via bare and prefixed BASHO_AI_MODEL", async () => {
+  const bare = loadSecurityConfig({
+    env: {
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+      LMSTUDIO_MODEL: "qwen/qwen3-32b",
+      BASHO_AI_MODEL: "qwen/qwen3-32b",
+    },
+    fileConfig: {},
+  });
+  const bareFetch = recordingFetch(() => openaiResponse('{"ok":true}'));
+  const bareBundle = createSecurityAiRouter(bare.settings, bare.secrets, {
+    fetcher: bareFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+  });
+  expect(bareBundle.defaultRoute).toEqual({
+    provider: "lmstudio",
+    model: "qwen/qwen3-32b",
+  });
+  const bareClient = createAiProviderClient(bare.settings, bare.secrets, {
+    router: bareBundle,
+  })!;
+  expect(await bareClient.complete(request())).toEqual({
+    content: '{"ok":true}',
+    calls: [],
+  });
+  expect(bareFetch.requests).toHaveLength(1);
+  expect(bareFetch.requests[0]!.url).toBe("http://127.0.0.1:1234/v1/chat/completions");
+  expect(bareFetch.requests[0]!.body.model).toBe("qwen/qwen3-32b");
+
+  const prefixed = loadSecurityConfig({
+    env: {
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+      LMSTUDIO_MODEL: "qwen/qwen3-32b",
+      BASHO_AI_MODEL: "lmstudio/qwen/qwen3-32b",
+    },
+    fileConfig: {},
+  });
+  const prefixedFetch = recordingFetch(() => openaiResponse('{"prefixed":true}'));
+  const prefixedBundle = createSecurityAiRouter(prefixed.settings, prefixed.secrets, {
+    fetcher: prefixedFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+  });
+  expect(prefixedBundle.defaultRoute).toEqual({
+    provider: "lmstudio",
+    model: "qwen/qwen3-32b",
+  });
+  const prefixedClient = createAiProviderClient(prefixed.settings, prefixed.secrets, {
+    router: prefixedBundle,
+  })!;
+  expect(await prefixedClient.complete(request())).toEqual({
+    content: '{"prefixed":true}',
+    calls: [],
+  });
+  expect(prefixedFetch.requests[0]!.body.model).toBe("qwen/qwen3-32b");
+
+  const unknown = loadSecurityConfig({
+    env: {
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+      LMSTUDIO_MODEL: "qwen/qwen3-32b",
+      BASHO_AI_MODEL: "bogus/qwen3-32b",
+    },
+    fileConfig: {},
+  });
+  const unknownFetch = recordingFetch(() => openaiResponse());
+  const unknownClient = createAiProviderClient(unknown.settings, unknown.secrets, {
+    fetcher: unknownFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+  const err = await captureFailure(() => unknownClient.complete(request()));
+  expect(err).toBeInstanceOf(AiProviderError);
+  expect((err as AiProviderError).reason).toBe("provider_unavailable");
+  expect(unknownFetch.requests).toHaveLength(0);
+});
+
+test("resolves colliding bare BASHO_AI_MODEL cleanly when LM Studio shares a cloud seed model ID", async () => {
+  // LM Studio only (opencode-go unconfigured): bare model matching a Go seed ID routes to LM Studio.
+  const lmOnly = loadSecurityConfig({
+    env: {
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+      LMSTUDIO_MODEL: "deepseek-v4.1-flash",
+      BASHO_AI_MODEL: "deepseek-v4.1-flash",
+    },
+    fileConfig: {},
+  });
+  const lmOnlyFetch = recordingFetch(() => openaiResponse('{"where":"local"}'));
+  const lmOnlyBundle = createSecurityAiRouter(lmOnly.settings, lmOnly.secrets, {
+    fetcher: lmOnlyFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+  });
+  expect(lmOnlyBundle.defaultRoute).toEqual({
+    provider: "lmstudio",
+    model: "deepseek-v4.1-flash",
+  });
+  const lmOnlyClient = createAiProviderClient(lmOnly.settings, lmOnly.secrets, {
+    router: lmOnlyBundle,
+  })!;
+  expect(await lmOnlyClient.complete(request())).toEqual({
+    content: '{"where":"local"}',
+    calls: [],
+  });
+  expect(lmOnlyFetch.requests.map((entry) => hostOf(entry.url))).toEqual(["127.0.0.1"]);
+
+  // Both opencode-go and LM Studio configured: bare model keeps routing to opencode-go.
+  const bothBare = loadSecurityConfig({
+    env: {
+      OPENCODE_API_KEY: SECRETS.aiKey,
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+      LMSTUDIO_MODEL: "deepseek-v4.1-flash",
+      BASHO_AI_MODEL: "deepseek-v4.1-flash",
+    },
+    fileConfig: {},
+  });
+  const bothBareFetch = recordingFetch(() => openaiResponse('{"where":"cloud"}'));
+  const bothBareBundle = createSecurityAiRouter(bothBare.settings, bothBare.secrets, {
+    fetcher: bothBareFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+  });
+  expect(bothBareBundle.defaultRoute).toEqual({
+    provider: "opencode-go",
+    model: "deepseek-v4.1-flash",
+  });
+  const bothBareClient = createAiProviderClient(bothBare.settings, bothBare.secrets, {
+    router: bothBareBundle,
+  })!;
+  expect(await bothBareClient.complete(request())).toEqual({
+    content: '{"where":"cloud"}',
+    calls: [],
+  });
+  expect(bothBareFetch.requests.map((entry) => hostOf(entry.url))).toEqual(["opencode.ai"]);
+
+  // Explicit lmstudio/ prefix targets LM Studio even when opencode-go is also configured.
+  const bothPrefixed = loadSecurityConfig({
+    env: {
+      OPENCODE_API_KEY: SECRETS.aiKey,
+      LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+      LMSTUDIO_MODEL: "deepseek-v4.1-flash",
+      BASHO_AI_MODEL: "lmstudio/deepseek-v4.1-flash",
+    },
+    fileConfig: {},
+  });
+  const bothPrefixedFetch = recordingFetch(() => openaiResponse('{"where":"local-explicit"}'));
+  const bothPrefixedBundle = createSecurityAiRouter(bothPrefixed.settings, bothPrefixed.secrets, {
+    fetcher: bothPrefixedFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+  });
+  expect(bothPrefixedBundle.defaultRoute).toEqual({
+    provider: "lmstudio",
+    model: "deepseek-v4.1-flash",
+  });
+  const bothPrefixedClient = createAiProviderClient(bothPrefixed.settings, bothPrefixed.secrets, {
+    router: bothPrefixedBundle,
+  })!;
+  expect(await bothPrefixedClient.complete(request())).toEqual({
+    content: '{"where":"local-explicit"}',
+    calls: [],
+  });
+  expect(bothPrefixedFetch.requests.map((entry) => hostOf(entry.url))).toEqual(["127.0.0.1"]);
+});
+
+test("ignores stale dynamic lmstudio override and falls back to configured cloud providers", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse('{"recovered":true}'));
+  const client = createAiProviderClient(settings(), { aiKey: SECRETS.aiKey, openaiApiKey: SECRETS.openaiApiKey }, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+    resolveRouting: () => ({
+      override: { provider: "lmstudio", model: "qwen4-35b-a3b" },
+      ladder: [{ provider: "openai", model: "gpt-6.2-sol" }],
+    }),
+  })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: '{"recovered":true}',
+    calls: [],
+  });
+  expect(requests).toHaveLength(1);
+  expect(hostOf(requests[0]!.url)).toBe("api.openai.com");
+  expect(requests[0]!.body.model).toBe("gpt-6.2-sol");
+
+  // When both override and ladder reference unregistered lmstudio, falls back to deployment ladder.
+  const deploymentFetch = recordingFetch(() => openaiResponse('{"deployment":true}'));
+  const deploymentClient = createAiProviderClient(settings(), { aiKey: SECRETS.aiKey }, {
+    fetcher: deploymentFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+    resolveRouting: () => ({
+      override: { provider: "lmstudio", model: "qwen4-35b-a3b" },
+      ladder: [{ provider: "lmstudio", model: "qwen4-35b-a3b" }],
+    }),
+  })!;
+
+  expect(await deploymentClient.complete(request())).toEqual({
+    content: '{"deployment":true}',
+    calls: [],
+  });
+  expect(deploymentFetch.requests).toHaveLength(1);
+  expect(hostOf(deploymentFetch.requests[0]!.url)).toBe("opencode.ai");
 });
