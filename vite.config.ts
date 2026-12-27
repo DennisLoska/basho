@@ -25,6 +25,9 @@ export default defineConfig({
   resolve: {
     dedupe: ["solid-js", "@kobalte/core"],
   },
+  optimizeDeps: {
+    exclude: ["onnxruntime-web"],
+  },
   server: {
     host: "127.0.0.1",
     port: 5173,

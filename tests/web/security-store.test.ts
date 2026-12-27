@@ -1899,7 +1899,8 @@ describe("web/src/stores/security hardening", () => {
     expect(chatSidebarMatch![0]).toContain("onWidthChange={setChatSidebarWidth}");
     expect(chatSidebarMatch![0]).toContain('expandHref="/chat"');
     expect(chatSidebarMatch![0]).toContain("link={AppLink}");
-    expect(chatSidebarMatch![0]).toContain("onNewChat={() => auditorChat.reset()}");
+    expect(chatSidebarMatch![0]).toContain("onNewChat={handleNewChat}");
+    expect(appSource).toContain("cancelVoice();\n    auditorChat.reset();");
     expect(appSource).toContain("showStatusStrip()");
     const toasterMatch = appSource.match(/<Toaster[\s\S]*?\/>/);
     expect(toasterMatch).not.toBeNull();
@@ -2497,5 +2498,30 @@ describe("web/src/stores/security hardening", () => {
     expect(res.ok).toBe(false);
     expect(settingsPostCall).toBe(1);
     expect(recordedToasts.some((t) => t.title === "Action rejected")).toBe(true);
+  });
+
+  test("SettingsView, App, and ChatView wire unified @pelen/kit voice settings and composer controls", async () => {
+    const [settingsSrc, appSrc, chatSrc] = await Promise.all([
+      Bun.file("web/src/views/SettingsView.tsx").text(),
+      Bun.file("web/src/App.tsx").text(),
+      Bun.file("web/src/views/ChatView.tsx").text(),
+    ]);
+
+    expect(settingsSrc).toContain("voiceController");
+    expect(settingsSrc).toContain("sections={{ voice: true }}");
+
+    expect(appSrc).toContain("createVoiceController");
+    expect(appSrc).toContain("createProviderTranscriber");
+    expect(appSrc).toContain("createBashoLocalVoiceEngine");
+    expect(appSrc).toContain("createVoiceTranscriptMerger");
+    expect(appSrc).toContain("voice.composerVoice()");
+    expect(appSrc).toContain("voice={voice}");
+    expect(appSrc).toContain("onCancelVoice={cancelVoice}");
+    expect(appSrc).toContain("onNewChat={handleNewChat}");
+    expect(appSrc).not.toContain('voice.state() !== "idle"');
+
+    expect(chatSrc).toContain("props.voice.composerVoice()");
+    expect(chatSrc).toContain("cancelActiveVoice()");
+    expect(chatSrc).not.toContain('props.voice.state() !== "idle"');
   });
 });

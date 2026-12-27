@@ -22,11 +22,12 @@
   },
   "dependencies": {
     "@kobalte/core": "^0.13.0",
-    "@pelen/kit": "^0.9.0",
+    "@pelen/kit": "^0.10.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "hono": "^4.12.9",
     "kerf": "https://github.com/DennisLoska/kerf/releases/download/v0.1.1/kerf-0.1.1.tgz",
+    "onnxruntime-web": "^1.31.1",
     "openai": "^7.62.0",
     "solid-js": "^1.9.0",
     "systeminformation": "^5.31.7",

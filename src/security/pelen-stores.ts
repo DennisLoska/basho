@@ -1,4 +1,4 @@
-import type { AiModelOverride, ChatUsage, StoredChatMessage } from "@pelen/kit/chat";
+import type { AiModelOverride, AiVoiceOverride, ChatUsage, StoredChatMessage } from "@pelen/kit/chat";
 import {
   ChatSessionNotFoundError,
   type AiDisabledModelStore,
@@ -11,6 +11,7 @@ import type { SecurityStore } from "./store";
 import type { SecuritySecrets } from "./types";
 
 const KEY_AI_MODEL_OVERRIDE = "ai_model_override";
+const KEY_AI_VOICE_OVERRIDE = "ai_voice_override";
 const KEY_AI_LADDER = "ai_ladder";
 const KEY_AI_DISABLED_MODELS = "ai_disabled_models";
 
@@ -116,6 +117,8 @@ function aggregateChatUsage(turns: readonly ChatUsage[]): ChatUsage | undefined 
 export interface BashoAiSettingsStores<Ctx = string> {
   getOverride(ctx: Ctx): AiModelOverride | null;
   setOverride(ctx: Ctx, override: AiModelOverride | null): void;
+  getVoiceOverride(ctx: Ctx): AiVoiceOverride | null;
+  setVoiceOverride(ctx: Ctx, override: AiVoiceOverride | null): void;
   ladderStore: AiLadderStore<Ctx>;
   disabledModelStore: AiDisabledModelStore<Ctx>;
 }
@@ -138,6 +141,23 @@ export function createBashoAiSettingsStores<Ctx = string>(
       return;
     }
     store.writeSetting(KEY_AI_MODEL_OVERRIDE, cloneRoute(override));
+  };
+
+  const getVoiceOverride = (): AiVoiceOverride | null => {
+    try {
+      const raw = store.readSetting<unknown>(KEY_AI_VOICE_OVERRIDE);
+      return isValidRoute(raw) ? cloneRoute(raw) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const setVoiceOverride = (_ctx: Ctx, override: AiVoiceOverride | null): void => {
+    if (override === null) {
+      store.deleteSetting(KEY_AI_VOICE_OVERRIDE);
+      return;
+    }
+    store.writeSetting(KEY_AI_VOICE_OVERRIDE, cloneRoute(override));
   };
 
   const normalizeStoredLadder = (raw: unknown): StoredAiLadder => {
@@ -220,6 +240,8 @@ export function createBashoAiSettingsStores<Ctx = string>(
   return {
     getOverride,
     setOverride,
+    getVoiceOverride,
+    setVoiceOverride,
     ladderStore,
     disabledModelStore,
   };

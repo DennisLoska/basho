@@ -441,6 +441,10 @@ function validateResponseEnvelope(body: Record<string, unknown>, pathname: strin
     ) {
       throw new PelenError("invalid_output");
     }
+  } else if (pathname.endsWith("/audio/transcriptions")) {
+    if (typeof body.text !== "string") {
+      throw new PelenError("invalid_output");
+    }
   }
 }
 
@@ -841,6 +845,9 @@ export function createSecurityAiRouter(
   const router = pelen({
     providers,
     fallback,
+    // In kerf mode, restrict default server STT routing to OpenAI so a local LM Studio
+    // chat LLM (registered as openai-compatible) is not treated as an active STT route.
+    ...(settings.ai.provider === "kerf" ? { transcription: { routes: ["openai"] } } : {}),
     policy: ROUTING_POLICY,
     cooldowns,
     timeoutMs,

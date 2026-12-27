@@ -1,5 +1,5 @@
-import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js";
-import { sseTransport } from "@pelen/kit/chat";
+import { createEffect, createMemo, createSignal, Match, on, onCleanup, Show, Switch, type JSX } from "solid-js";
+import { sseTransport, type ChatAttachmentRef } from "@pelen/kit/chat";
 import {
   Alert,
   AlertDescription,
@@ -12,6 +12,7 @@ import {
   ChatSidebar,
   createPelenChat,
   createSystemTelemetry,
+  createVoiceController,
   EmptyState,
   IconCpu,
   IconMessage,
@@ -36,6 +37,8 @@ import {
   createReconnectingTelemetryClient,
   type ReconnectingTelemetryState,
 } from "./lib/telemetry";
+import { createBashoLocalVoiceEngine } from "./lib/local-voice-engine";
+import { createProviderTranscriber, createVoiceTranscriptMerger } from "./lib/voice";
 import type { SecurityDotState } from "./lib/types";
 import { createSecurityStore } from "./stores/security";
 import { AUDITOR_CHAT_SUGGESTIONS, ChatView } from "./views/ChatView";
@@ -91,6 +94,7 @@ function AppContent(): JSX.Element {
     });
   const [chatOpen, setChatOpen] = createSignal(false);
   const [chatSidebarWidth, setChatSidebarWidth] = createSignal(CHAT_SIDEBAR_DEFAULT_WIDTH_PX);
+  const [composerDraft, setComposerDraft] = createSignal("");
   const [viewportWidth, setViewportWidth] = createSignal(
     typeof window !== "undefined" ? window.innerWidth : STATUS_STRIP_MIN_SHELL_WIDTH_PX,
   );
@@ -132,6 +136,60 @@ function AppContent(): JSX.Element {
     },
   });
 
+  const voiceTranscriptMerger = createVoiceTranscriptMerger();
+
+  const voice = createVoiceController({
+    transcribeAudio: createProviderTranscriber(authorizedFetch, "/api"),
+    localEngine: createBashoLocalVoiceEngine(),
+    onTranscript: (text, mode) => {
+      setComposerDraft((prev) => voiceTranscriptMerger.apply(prev, text, mode));
+    },
+    onError: (message) => {
+      toast({
+        title: "Voice input error",
+        description: message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const cancelVoice = (): void => {
+    voiceTranscriptMerger.resetSession();
+    voice.cancel();
+  };
+
+  createEffect(
+    on(
+      () => voice.state(),
+      (state) => {
+        if (state === "idle") {
+          voiceTranscriptMerger.resetSession();
+        }
+      },
+      { defer: true },
+    ),
+  );
+
+  const handleSendChatMessage = (
+    text: string,
+    attachments?: ChatAttachmentRef[],
+  ): void => {
+    cancelVoice();
+    if (composerDraft().trim() === text.trim()) {
+      setComposerDraft("");
+    }
+    if (attachments !== undefined) {
+      void auditorChat.send(text, attachments);
+    } else {
+      void auditorChat.send(text);
+    }
+  };
+
+  const handleNewChat = (): void => {
+    cancelVoice();
+    auditorChat.reset();
+  };
+
   const hideChatDrawer = () =>
     currentPath() === "/chat" ||
     currentPath() === "/security/login" ||
@@ -159,6 +217,22 @@ function AppContent(): JSX.Element {
       setChatOpen(false);
     }
   });
+
+  const chatUiVisible = () =>
+    (currentPath() === "/chat" && security.session()?.authenticated === true) ||
+    chatDrawerOpen();
+
+  createEffect(
+    on(
+      chatUiVisible,
+      (visible) => {
+        if (!visible) {
+          cancelVoice();
+        }
+      },
+      { defer: true },
+    ),
+  );
 
   createEffect(() => {
     if (typeof document !== "undefined") {
@@ -340,6 +414,11 @@ function AppContent(): JSX.Element {
             >
               <ChatView
                 chat={auditorChat}
+                voice={voice}
+                onCancelVoice={cancelVoice}
+                composerDraft={composerDraft}
+                onComposerDraftChange={setComposerDraft}
+                onSendMessage={handleSendChatMessage}
                 authorizedFetch={authorizedFetch}
                 hostLabel={security.view()?.hostLabel}
               />
@@ -353,6 +432,7 @@ function AppContent(): JSX.Element {
               <SettingsView
                 security={security}
                 authorizedFetch={authorizedFetch}
+                voice={voice}
                 activeTab={settingsTab}
                 onTabChange={setSettingsTab}
               />
@@ -377,12 +457,13 @@ function AppContent(): JSX.Element {
         title="Security Auditor"
         expandHref="/chat"
         link={AppLink}
-        onNewChat={() => auditorChat.reset()}
+        onNewChat={handleNewChat}
       >
         <ChatPanel
           chat={auditorChat}
           variant="drawer"
           showUsage
+          onSend={handleSendChatMessage}
           suggestions={AUDITOR_CHAT_SUGGESTIONS}
           emptyState={
             <div class="grid max-w-xs justify-items-center gap-2">
@@ -396,6 +477,9 @@ function AppContent(): JSX.Element {
             </div>
           }
           composer={{
+            value: composerDraft(),
+            onInput: setComposerDraft,
+            voice: voice.composerVoice(),
             placeholder: "Ask about findings, processes, warnings...",
           }}
         />
