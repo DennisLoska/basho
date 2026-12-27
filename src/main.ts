@@ -14,7 +14,13 @@ import {
   createLiveSecurityRuntime,
   type SecurityRuntime,
 } from "./security/runtime";
-import { loadServices, type ServiceEntry } from "./services/registry";
+import {
+  loadServices,
+  type ServiceConfigEntry,
+  type ServiceEntry,
+} from "./services/registry";
+import type { ServicesResolver } from "./services/resolver";
+import type { RestartUnitResult } from "./services/systemd";
 
 export interface CreateAppOptions {
   runtime: SecurityRuntime;
@@ -25,6 +31,9 @@ export interface CreateAppOptions {
   publicOrigin?: string;
   clientDistDir?: string;
   getServices?: (opts?: { forceRefresh?: boolean }) => Promise<ServiceEntry[]> | ServiceEntry[];
+  getServiceConfigs?: () => ServiceConfigEntry[];
+  servicesResolver?: ServicesResolver;
+  restartSystemdUnit?: (unit: string) => Promise<RestartUnitResult>;
   systemProbe?: SystemProbe;
 }
 
@@ -100,7 +109,12 @@ export function createApp(options: CreateAppOptions): BashoApp {
     createPagesRouter({
       demo: options.demo,
       clientDistDir: options.clientDistDir,
+      auth: options.auth,
+      peer: resolvePeer,
       getServices: options.getServices,
+      getServiceConfigs: options.getServiceConfigs,
+      servicesResolver: options.servicesResolver,
+      restartSystemdUnit: options.restartSystemdUnit,
     }),
   );
 
