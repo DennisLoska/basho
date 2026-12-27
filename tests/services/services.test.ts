@@ -118,8 +118,9 @@ describe("services/registry validation and loading", () => {
     const repoConfigPath = join(import.meta.dir, "../../config/services.json");
     const raw = await Bun.file(repoConfigPath).text();
     expect(raw).not.toContain("Silicon Seeds");
-    expect(raw).not.toContain("100.79.");
-    expect(raw).not.toContain("tail51c6dc");
+    expect(raw).not.toMatch(/\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/);
+    expect(raw).not.toMatch(/\bfd7a:115c:a1e0:/i);
+    expect(raw).not.toMatch(/\b[a-z0-9-]+\.ts\.net\b/i);
 
     const entries = await loadServicesFromPath(repoConfigPath);
     const ids = entries.map((e) => e.id);
@@ -383,6 +384,113 @@ describe("services/tailscale parsing and URL resolution", () => {
     const expired = await inspector.inspect();
     expect(expired.magicDnsHost).toBe("host-3.example.ts.net");
     expect(statusCalls).toBe(3);
+  });
+
+  test("Tailscale inspector ignores persisted Serve rules when BackendState is Stopped or NeedsLogin", async () => {
+    const inspector = createTailscaleInspector({
+      runCommand: async (args) => {
+        if (args[0] === "status") {
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              BackendState: "Stopped",
+              Self: { DNSName: "node-a.example.ts.net.", TailscaleIPs: ["100.64.10.5"] },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            TCP: { "3443": { HTTPS: true } },
+            Web: {
+              "node-a.example.ts.net:3443": {
+                Handlers: { "/": { Proxy: "http://127.0.0.1:3006" } },
+              },
+            },
+          }),
+        };
+      },
+    });
+
+    const snapshot = await inspector.inspect({ forceRefresh: true });
+    expect(snapshot.available).toBe(false);
+    expect(snapshot.magicDnsHost).toBeNull();
+    expect(snapshot.tailscaleIpv4).toBeNull();
+    expect(snapshot.byTargetPort.size).toBe(0);
+
+    expect(
+      resolveServiceUrl({
+        port: 3006,
+        localUrl: "http://127.0.0.1:3006",
+        tailscale: snapshot,
+      }),
+    ).toEqual({
+      url: "http://127.0.0.1:3006",
+      urlSource: "local",
+      tailscaleServeUrl: undefined,
+    });
+  });
+
+  test("Tailscale inspector invalidate() drops in-flight request and prevents stale cache repopulation", async () => {
+    let callNum = 0;
+    let startedFirst!: () => void;
+    let releaseFirst!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      startedFirst = resolve;
+    });
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const inspector = createTailscaleInspector({
+      ttlMs: 30_000,
+      runCommand: async (args) => {
+        if (args[0] === "status") {
+          callNum += 1;
+          const myCall = callNum;
+          if (myCall === 1) {
+            startedFirst();
+            await firstGate;
+            return {
+              ok: true,
+              stdout: JSON.stringify({
+                BackendState: "Running",
+                Self: { DNSName: "stale.example.ts.net.", TailscaleIPs: ["100.64.0.1"] },
+              }),
+            };
+          }
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              BackendState: "Running",
+              Self: { DNSName: "fresh.example.ts.net.", TailscaleIPs: ["100.64.0.2"] },
+            }),
+          };
+        }
+        return { ok: true, stdout: JSON.stringify({ TCP: {}, Web: {} }) };
+      },
+    });
+
+    try {
+      const stalePromise = inspector.inspect();
+      await firstStarted;
+
+      // Invalidate while first inspect is still in flight
+      inspector.invalidate();
+
+      // Post-invalidate inspect must NOT reuse stale in-flight promise
+      const fresh = await inspector.inspect();
+      expect(fresh.magicDnsHost).toBe("fresh.example.ts.net");
+
+      // Completing the earlier in-flight call must NOT overwrite cache
+      releaseFirst();
+      await stalePromise;
+      const afterStaleDone = await inspector.inspect();
+      expect(afterStaleDone.magicDnsHost).toBe("fresh.example.ts.net");
+      expect(callNum).toBe(2);
+    } finally {
+      releaseFirst();
+    }
   });
 });
 
@@ -712,6 +820,137 @@ describe("services/resolver local probing, title matching, and status aggregatio
       expect(afterExpiry.services[0]?.online).toBe(true);
     } finally {
       releaseSlowProbe();
+    }
+  });
+
+  test("resolver invalidate() mid-flight drops in-flight promise and blocks stale cache repopulation", async () => {
+    let probeCall = 0;
+    let startedFirst!: () => void;
+    let releaseFirst!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      startedFirst = resolve;
+    });
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const configs: ServiceConfigEntry[] = [
+      {
+        id: "voka",
+        name: "Voka",
+        description: "Vocab app",
+        category: "service",
+        optional: false,
+        port: 3010,
+        probeUrl: "http://127.0.0.1:3010",
+        systemdUnit: "voka.service",
+      },
+    ];
+
+    const resolver = createServicesResolver({
+      ttlMs: 30_000,
+      getConfigs: () => configs,
+      inspectTailscale: async () => ({
+        available: true,
+        magicDnsHost: "node-a.example.ts.net",
+        tailscaleIpv4: "100.64.10.5",
+        byTargetPort: new Map(),
+      }),
+      inspectSystemdUnits: async () => new Map(),
+      probeUrl: async () => {
+        probeCall += 1;
+        const myCall = probeCall;
+        if (myCall === 1) {
+          startedFirst();
+          await firstGate;
+          return false;
+        }
+        return true;
+      },
+    });
+
+    try {
+      const preRestartPromise = resolver.resolve();
+      await firstStarted;
+
+      // Simulate restart calling invalidate() while pre-restart GET /api/services is still probing
+      resolver.invalidate();
+
+      // Post-restart caller must launch a fresh probe instead of reusing preRestartPromise
+      const postRestart = await resolver.resolve();
+      expect(postRestart.services[0]?.online).toBe(true);
+      expect(probeCall).toBe(2);
+
+      // Even if pre-restart finishes after post-restart (or without any caller in between),
+      // cache must not be repopulated with stale pre-restart status
+      releaseFirst();
+      await preRestartPromise;
+
+      const subsequent = await resolver.resolve();
+      expect(subsequent.services[0]?.online).toBe(true);
+      expect(probeCall).toBe(2);
+    } finally {
+      releaseFirst();
+    }
+  });
+
+  test("resolver invalidate() prevents a sole completing pre-restart probe from caching stale status", async () => {
+    let probeCall = 0;
+    let startedFirst!: () => void;
+    let releaseFirst!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      startedFirst = resolve;
+    });
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const configs: ServiceConfigEntry[] = [
+      {
+        id: "voka",
+        name: "Voka",
+        description: "Vocab app",
+        category: "service",
+        optional: false,
+        port: 3010,
+        probeUrl: "http://127.0.0.1:3010",
+      },
+    ];
+
+    const resolver = createServicesResolver({
+      ttlMs: 30_000,
+      getConfigs: () => configs,
+      inspectTailscale: async () => ({
+        available: false,
+        magicDnsHost: null,
+        tailscaleIpv4: null,
+        byTargetPort: new Map(),
+      }),
+      inspectSystemdUnits: async () => new Map(),
+      probeUrl: async () => {
+        probeCall += 1;
+        if (probeCall === 1) {
+          startedFirst();
+          await firstGate;
+          return false;
+        }
+        return true;
+      },
+    });
+
+    try {
+      const preRestartPromise = resolver.resolve();
+      await firstStarted;
+      resolver.invalidate();
+      releaseFirst();
+      await preRestartPromise;
+
+      // Cache must remain empty after stale pre-restart probe finishes
+      const after = await resolver.resolve();
+      expect(probeCall).toBe(2);
+      expect(after.services[0]?.online).toBe(true);
+    } finally {
+      releaseFirst();
     }
   });
 

@@ -294,6 +294,8 @@ export function createServicesResolver(
     },
 
     invalidate(): void {
+      cachedGeneration = ++generation;
+      inFlight = null;
       cached = null;
       cachedAt = 0;
       defaultTailscale?.invalidate();

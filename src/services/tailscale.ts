@@ -506,6 +506,21 @@ export function createTailscaleInspector(
       ? parseTailscaleStatusJson(statusOutcome.stdout)
       : { running: false, magicDnsHost: null, tailscaleIpv4: null };
 
+    if (statusOutcome.ok && !statusInfo.running) {
+      const snapshot: TailscaleSnapshot = {
+        available: false,
+        magicDnsHost: null,
+        tailscaleIpv4: null,
+        byTargetPort: new Map(),
+      };
+      if (gen >= cachedGeneration) {
+        cached = snapshot;
+        cachedAt = nowFn();
+        cachedGeneration = gen;
+      }
+      return snapshot;
+    }
+
     const serveInfo = serveOutcome.ok
       ? parseTailscaleServeJson(serveOutcome.stdout, statusInfo.magicDnsHost)
       : { byTargetPort: new Map<number, TailscaleServeMapping>(), inferredMagicDnsHost: null };
@@ -548,6 +563,8 @@ export function createTailscaleInspector(
     },
 
     invalidate(): void {
+      cachedGeneration = ++generation;
+      inFlight = null;
       cached = null;
       cachedAt = 0;
     },
