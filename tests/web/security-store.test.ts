@@ -1863,9 +1863,12 @@ describe("web/src/stores/security hardening", () => {
     const chatSidebarMatch = appSource.match(/<ChatSidebar[\s\S]*?(?=<ChatPanel)/);
     expect(chatSidebarMatch).not.toBeNull();
     expect(chatSidebarMatch![0]).toContain('mode="push"');
+    expect(chatSidebarMatch![0]).toContain("maxWidth={chatSidebarMaxWidth()}");
+    expect(chatSidebarMatch![0]).toContain("onWidthChange={setChatSidebarWidth}");
     expect(chatSidebarMatch![0]).toContain('expandHref="/chat"');
     expect(chatSidebarMatch![0]).toContain("link={AppLink}");
     expect(chatSidebarMatch![0]).toContain("onNewChat={() => auditorChat.reset()}");
+    expect(appSource).toContain("showStatusStrip()");
     const toasterMatch = appSource.match(/<Toaster[\s\S]*?\/>/);
     expect(toasterMatch).not.toBeNull();
     expect(toasterMatch![0]).not.toMatch(/\bclass=/);

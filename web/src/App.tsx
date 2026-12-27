@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, Match, Show, Switch, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js";
 import { sseTransport } from "@pelen/kit/chat";
 import {
   Alert,
@@ -45,6 +45,13 @@ import { SecurityView } from "./views/SecurityView";
 import { ServicesView } from "./views/ServicesView";
 import { SettingsView, type SettingsTabId } from "./views/SettingsView";
 
+const DESKTOP_PUSH_BREAKPOINT_PX = 768;
+const STATUS_STRIP_MIN_SHELL_WIDTH_PX = 1280;
+const CHAT_SIDEBAR_MIN_WIDTH_PX = 340;
+const CHAT_SIDEBAR_DEFAULT_WIDTH_PX = 420;
+const CHAT_SIDEBAR_MAX_WIDTH_PX = 560;
+const CHAT_MIN_PRESERVED_SHELL_WIDTH_PX = 680;
+
 const STATIC_NAV_PREFIX: readonly NavItem[] = [
   { href: "/", label: "Resources", icon: IconCpu, match: "exact" },
   { href: "/services", label: "Services", icon: IconServer, match: "exact" },
@@ -83,7 +90,17 @@ function AppContent(): JSX.Element {
       error: null,
     });
   const [chatOpen, setChatOpen] = createSignal(false);
+  const [chatSidebarWidth, setChatSidebarWidth] = createSignal(CHAT_SIDEBAR_DEFAULT_WIDTH_PX);
+  const [viewportWidth, setViewportWidth] = createSignal(
+    typeof window !== "undefined" ? window.innerWidth : STATUS_STRIP_MIN_SHELL_WIDTH_PX,
+  );
   const [settingsTab, setSettingsTab] = createSignal<SettingsTabId>("ai");
+
+  if (typeof window !== "undefined") {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    onCleanup(() => window.removeEventListener("resize", onResize));
+  }
 
   const telemetry = createSystemTelemetry({
     client: createReconnectingTelemetryClient({
@@ -119,6 +136,23 @@ function AppContent(): JSX.Element {
     currentPath() === "/chat" ||
     currentPath() === "/security/login" ||
     security.session()?.authenticated !== true;
+
+  const chatDrawerOpen = () => chatOpen() && !hideChatDrawer();
+
+  const chatSidebarMaxWidth = createMemo(() =>
+    Math.min(
+      CHAT_SIDEBAR_MAX_WIDTH_PX,
+      Math.max(CHAT_SIDEBAR_MIN_WIDTH_PX, viewportWidth() - CHAT_MIN_PRESERVED_SHELL_WIDTH_PX),
+    ),
+  );
+
+  const availableShellWidth = createMemo(() => {
+    const vw = viewportWidth();
+    if (!chatDrawerOpen() || vw < DESKTOP_PUSH_BREAKPOINT_PX) return vw;
+    return Math.max(0, vw - Math.min(chatSidebarWidth(), chatSidebarMaxWidth()));
+  });
+
+  const showStatusStrip = () => availableShellWidth() >= STATUS_STRIP_MIN_SHELL_WIDTH_PX;
 
   createEffect(() => {
     if (hideChatDrawer() && chatOpen()) {
@@ -247,12 +281,14 @@ function AppContent(): JSX.Element {
           </AppLink>
         }
         statusStrip={
-          <SystemStatusStrip
-            telemetry={telemetry}
-            variant="compact"
-            onClick={() => navigate("/")}
-            class="hidden xl:inline-flex"
-          />
+          <Show when={showStatusStrip()}>
+            <SystemStatusStrip
+              telemetry={telemetry}
+              variant="compact"
+              onClick={() => navigate("/")}
+              class="hidden xl:inline-flex"
+            />
+          </Show>
         }
         headerActions={<ThemeSwitcher align="end" />}
       >
@@ -332,8 +368,10 @@ function AppContent(): JSX.Element {
         label="Open Security Auditor"
       />
       <ChatSidebar
-        open={chatOpen() && !hideChatDrawer()}
+        open={chatDrawerOpen()}
         mode="push"
+        maxWidth={chatSidebarMaxWidth()}
+        onWidthChange={setChatSidebarWidth}
         onClose={() => setChatOpen(false)}
         title="Security Auditor"
         expandHref="/chat"
