@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   anthropic,
   listKnownModels,
+  lmstudio,
   openai,
   openaiCompatible,
   opencodeGo,
@@ -620,6 +621,16 @@ export function buildSecurityQuickPicks(
       },
     );
   }
+  if (configuredProviderIds.has("lmstudio")) {
+    const lmModel = settings.ai.lmstudioModel ?? "qwen4-35b-a3b";
+    picks.push({
+      id: "lmstudio-local",
+      label: lmModel,
+      description: "Local · LM Studio",
+      provider: "lmstudio",
+      model: lmModel,
+    });
+  }
   return picks;
 }
 
@@ -723,11 +734,18 @@ export function createSecurityAiRouter(
     const goKey = secrets.aiKey?.trim();
     const openaiKey = secrets.openaiApiKey?.trim();
     const anthropicKey = secrets.anthropicApiKey?.trim();
+    const lmstudioBaseURL = settings.ai.lmstudioBaseURL?.trim();
+    const lmstudioModel = settings.ai.lmstudioModel?.trim() || "qwen4-35b-a3b";
+    const lmstudioApiKey = secrets.lmstudioApiKey?.trim();
     if (goKey) configuredProviderIds.add("opencode-go");
     if (openaiKey) configuredProviderIds.add("openai");
     if (anthropicKey) configuredProviderIds.add("anthropic");
+    if (lmstudioBaseURL) {
+      configuredProviderIds.add("lmstudio");
+      catalog.set("lmstudio", [lmstudioModel]);
+    }
 
-    // Register all three providers with an isolated empty env so configured
+    // Register all providers with an isolated empty env so configured
     // providers run in canonical fallback order while unconfigured ones render
     // as "unconfigured" in AI Settings and are automatically skipped on fallback.
     // Leave `allow` and `models` unset by default so live model discovery exposes
@@ -760,6 +778,19 @@ export function createSecurityAiRouter(
         fetch: createSafeFetcher("https://api.anthropic.com", config.fetcher),
       }),
     );
+    if (lmstudioBaseURL) {
+      const parsedLm = allowedUrl(lmstudioBaseURL);
+      providers.push(
+        lmstudio({
+          id: "lmstudio",
+          baseURL: lmstudioBaseURL,
+          defaultModel: lmstudioModel,
+          ...(lmstudioApiKey ? { apiKey: lmstudioApiKey } : {}),
+          headers,
+          fetch: createSafeFetcher(parsedLm.origin, config.fetcher),
+        }),
+      );
+    }
   }
 
   let defaultRoute: AiModelOverride | undefined;

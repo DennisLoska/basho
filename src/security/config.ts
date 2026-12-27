@@ -436,6 +436,7 @@ function extractSecrets(
     aiKey: nonEmptyCredential(env.OPENCODE_API_KEY) ?? readOpencodeGoKey(authFile),
     openaiApiKey: nonEmptyCredential(env.OPENAI_API_KEY),
     anthropicApiKey: nonEmptyCredential(env.ANTHROPIC_API_KEY),
+    lmstudioApiKey: nonEmptyCredential(env.LMSTUDIO_API_KEY),
     authToken: readSecret("BASHO_AUTH_TOKEN"),
     ntfyToken: readSecret("BASHO_NTFY_TOKEN"),
     discordWebhook: readSecret("BASHO_DISCORD_WEBHOOK"),
@@ -453,6 +454,7 @@ export function redactSecrets(text: string, secrets: SecuritySecrets): string {
     secrets.aiKey,
     secrets.openaiApiKey,
     secrets.anthropicApiKey,
+    secrets.lmstudioApiKey,
     secrets.authToken,
     secrets.ntfyToken,
     secrets.discordWebhook,
@@ -705,6 +707,20 @@ export function loadSecurityConfig(
       (home ? join(home, ".local", "share", "opencode", "auth.json") : undefined);
   }
 
+  const envLmStudioRaw = nonEmptyCredential(env.LMSTUDIO_BASE_URL) ?? nonEmptyCredential(env.LMSTUDIO_URL);
+  const normalizedLmStudioRaw = envLmStudioRaw
+    ? /\/v1\/?$/i.test(envLmStudioRaw)
+      ? envLmStudioRaw.replace(/\/+$/, "")
+      : `${envLmStudioRaw.replace(/\/+$/, "")}/v1`
+    : undefined;
+  const lmstudioBaseURL = normalizedLmStudioRaw
+    ? validateAiBaseURL(normalizedLmStudioRaw, "LMSTUDIO_BASE_URL")
+    : undefined;
+  const envLmStudioModel = nonEmptyCredential(env.LMSTUDIO_MODEL);
+  const lmstudioModel = envLmStudioModel
+    ? validateModel(envLmStudioModel, "LMSTUDIO_MODEL")
+    : undefined;
+
   const processSettings = parseProcessSettings(env);
   const secrets = extractSecrets(env, authFile);
 
@@ -719,6 +735,8 @@ export function loadSecurityConfig(
     ai: {
       provider,
       ...(baseURL !== undefined ? { baseURL } : {}),
+      ...(lmstudioBaseURL !== undefined ? { lmstudioBaseURL } : {}),
+      ...(lmstudioModel !== undefined ? { lmstudioModel } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(opencodeGoAllow !== undefined ? { opencodeGoAllow } : {}),
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),
