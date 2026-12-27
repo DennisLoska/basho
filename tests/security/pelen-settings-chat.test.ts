@@ -1250,4 +1250,127 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       }),
     ).rejects.toThrow();
   });
+
+  test("POST /api/chat/transcribe returns 415 on unsupported media type, 400 on empty audio, and 503 when pelen runtime is unavailable", async () => {
+    const runtime = createDemoSecurityRuntime();
+    const auth = createSecurityAuth({});
+    const app = createApp({
+      runtime,
+      auth,
+      demo: true,
+      peer: () => "127.0.0.1",
+    });
+
+    try {
+      const { cookie, csrfToken } = await fetchSessionAndCsrf(app);
+      const authHeaders = {
+        Cookie: cookie,
+        Origin: ORIGIN,
+        "X-CSRF-Token": csrfToken,
+      };
+
+      const badMedia = await app.request(`${ORIGIN}/api/chat/transcribe`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "text/plain",
+        },
+        body: "not audio",
+      });
+      expect(badMedia.status).toBe(415);
+
+      const emptyAudio = await app.request(`${ORIGIN}/api/chat/transcribe`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "audio/webm",
+        },
+        body: new Uint8Array(0),
+      });
+      expect(emptyAudio.status).toBe(400);
+    } finally {
+      await runtime.stop();
+    }
+
+    // Runtime without pelen context returns 503 on /api/chat/transcribe and /api/ai/settings/voice
+    const bareRuntime = createDemoSecurityRuntime();
+    try {
+      const noPelenRuntime = {
+        ...bareRuntime,
+        pelen: undefined,
+      };
+      const unavailableApp = createApp({
+        runtime: noPelenRuntime,
+        auth,
+        demo: true,
+        peer: () => "127.0.0.1",
+      });
+
+      const unavailTranscribe = await unavailableApp.request(`${ORIGIN}/api/chat/transcribe`, {
+        method: "POST",
+        headers: { "Content-Type": "audio/webm" },
+        body: new Uint8Array([1, 2, 3]),
+      });
+      expect(unavailTranscribe.status).toBe(503);
+
+      const unavailVoice = await unavailableApp.request(`${ORIGIN}/api/ai/settings/voice`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "openai", model: "gpt-4o-mini-transcribe" }),
+      });
+      expect(unavailVoice.status).toBe(503);
+    } finally {
+      await bareRuntime.stop();
+    }
+  });
+
+  test("kerf mode with LMSTUDIO_BASE_URL and unset OPENAI_API_KEY does not expose LM Studio chat LLM as a ready STT route", async () => {
+    const store = new SecurityStore(":memory:");
+    try {
+      const { settings, secrets } = loadSecurityConfig({
+        env: {
+          LMSTUDIO_BASE_URL: "http://127.0.0.1:1234/v1",
+          LMSTUDIO_MODEL: "qwen4-35b-a3b",
+        },
+        fileConfig: {},
+      });
+      let lmstudioTranscribeCalls = 0;
+      const bundle = createSecurityAiRouter(settings, secrets, {
+        cooldowns: memoryCooldownStore(),
+        fetcher: async (url) => {
+          if (url.includes("127.0.0.1:1234")) {
+            lmstudioTranscribeCalls += 1;
+          }
+          return Response.json({ text: "should not hit lmstudio" });
+        },
+      });
+      const aiStores = createBashoAiSettingsStores<string>(store);
+      const service = createAiSettingsService<string>({
+        router: bundle.router,
+        getOverride: aiStores.getOverride,
+        setOverride: aiStores.setOverride,
+        getVoiceOverride: aiStores.getVoiceOverride,
+        setVoiceOverride: aiStores.setVoiceOverride,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+      });
+
+      const snap = await service.get("operator");
+      expect(snap.voiceSettings).toBeDefined();
+      expect(snap.voiceSettings?.routes).toEqual([
+        { provider: "openai", model: "gpt-4o-mini-transcribe" },
+      ]);
+      expect(snap.voiceSettings?.effective).toBeNull();
+
+      await expect(
+        bundle.router.transcribe({
+          audio: new Uint8Array([1, 2, 3, 4]),
+          mimeType: "audio/webm",
+        }),
+      ).rejects.toThrow();
+      expect(lmstudioTranscribeCalls).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
 });

@@ -845,6 +845,9 @@ export function createSecurityAiRouter(
   const router = pelen({
     providers,
     fallback,
+    // In kerf mode, restrict default server STT routing to OpenAI so a local LM Studio
+    // chat LLM (registered as openai-compatible) is not treated as an active STT route.
+    ...(settings.ai.provider === "kerf" ? { transcription: { routes: ["openai"] } } : {}),
     policy: ROUTING_POLICY,
     cooldowns,
     timeoutMs,

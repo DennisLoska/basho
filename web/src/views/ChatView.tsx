@@ -23,6 +23,7 @@ export const AUDITOR_CHAT_SUGGESTIONS: string[] = [
 export interface ChatViewProps {
   chat: PelenChat;
   voice?: VoiceController;
+  onCancelVoice?: () => void;
   composerDraft?: Accessor<string>;
   onComposerDraftChange?: (value: string) => void;
   onSendMessage?: (text: string, attachments?: ChatAttachmentRef[]) => void;
@@ -88,13 +89,19 @@ export function ChatView(props: ChatViewProps): JSX.Element {
     ),
   );
 
+  const cancelActiveVoice = (): void => {
+    if (props.onCancelVoice) {
+      props.onCancelVoice();
+      return;
+    }
+    props.voice?.cancel();
+  };
+
   const startNewChat = (): void => {
     requestSeq += 1;
     setSelecting(false);
     setHistoryOpen(false);
-    if (props.voice && props.voice.state() !== "idle") {
-      props.voice.cancel();
-    }
+    cancelActiveVoice();
     props.chat.reset();
   };
 
@@ -103,9 +110,7 @@ export function ChatView(props: ChatViewProps): JSX.Element {
       setHistoryOpen(false);
       return;
     }
-    if (props.voice && props.voice.state() !== "idle") {
-      props.voice.cancel();
-    }
+    cancelActiveVoice();
     const seq = ++requestSeq;
     setSelecting(true);
     try {

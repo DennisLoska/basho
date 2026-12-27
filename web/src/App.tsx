@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, on, onCleanup, Show, Switch, type JSX } from "solid-js";
 import { sseTransport, type ChatAttachmentRef } from "@pelen/kit/chat";
 import {
   Alert,
@@ -38,7 +38,7 @@ import {
   type ReconnectingTelemetryState,
 } from "./lib/telemetry";
 import { createBashoLocalVoiceEngine } from "./lib/local-voice-engine";
-import { appendTranscript, createProviderTranscriber } from "./lib/voice";
+import { createProviderTranscriber, createVoiceTranscriptMerger } from "./lib/voice";
 import type { SecurityDotState } from "./lib/types";
 import { createSecurityStore } from "./stores/security";
 import { AUDITOR_CHAT_SUGGESTIONS, ChatView } from "./views/ChatView";
@@ -136,11 +136,13 @@ function AppContent(): JSX.Element {
     },
   });
 
+  const voiceTranscriptMerger = createVoiceTranscriptMerger();
+
   const voice = createVoiceController({
     transcribeAudio: createProviderTranscriber(authorizedFetch, "/api"),
     localEngine: createBashoLocalVoiceEngine(),
-    onTranscript: (text) => {
-      setComposerDraft((prev) => appendTranscript(prev, text));
+    onTranscript: (text, mode) => {
+      setComposerDraft((prev) => voiceTranscriptMerger.apply(prev, text, mode));
     },
     onError: (message) => {
       toast({
@@ -151,13 +153,28 @@ function AppContent(): JSX.Element {
     },
   });
 
+  const cancelVoice = (): void => {
+    voiceTranscriptMerger.resetSession();
+    voice.cancel();
+  };
+
+  createEffect(
+    on(
+      () => voice.state(),
+      (state) => {
+        if (state === "idle") {
+          voiceTranscriptMerger.resetSession();
+        }
+      },
+      { defer: true },
+    ),
+  );
+
   const handleSendChatMessage = (
     text: string,
     attachments?: ChatAttachmentRef[],
   ): void => {
-    if (voice.state() !== "idle") {
-      voice.cancel();
-    }
+    cancelVoice();
     if (composerDraft().trim() === text.trim()) {
       setComposerDraft("");
     }
@@ -166,6 +183,11 @@ function AppContent(): JSX.Element {
     } else {
       void auditorChat.send(text);
     }
+  };
+
+  const handleNewChat = (): void => {
+    cancelVoice();
+    auditorChat.reset();
   };
 
   const hideChatDrawer = () =>
@@ -200,11 +222,17 @@ function AppContent(): JSX.Element {
     (currentPath() === "/chat" && security.session()?.authenticated === true) ||
     chatDrawerOpen();
 
-  createEffect(() => {
-    if (!chatUiVisible() && voice.state() !== "idle") {
-      voice.cancel();
-    }
-  });
+  createEffect(
+    on(
+      chatUiVisible,
+      (visible) => {
+        if (!visible) {
+          cancelVoice();
+        }
+      },
+      { defer: true },
+    ),
+  );
 
   createEffect(() => {
     if (typeof document !== "undefined") {
@@ -387,6 +415,7 @@ function AppContent(): JSX.Element {
               <ChatView
                 chat={auditorChat}
                 voice={voice}
+                onCancelVoice={cancelVoice}
                 composerDraft={composerDraft}
                 onComposerDraftChange={setComposerDraft}
                 onSendMessage={handleSendChatMessage}
@@ -428,7 +457,7 @@ function AppContent(): JSX.Element {
         title="Security Auditor"
         expandHref="/chat"
         link={AppLink}
-        onNewChat={() => auditorChat.reset()}
+        onNewChat={handleNewChat}
       >
         <ChatPanel
           chat={auditorChat}

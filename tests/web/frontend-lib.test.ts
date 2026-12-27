@@ -18,12 +18,17 @@ import {
   rewriteServiceUrl,
   severityBadgeVariant,
 } from "../../web/src/lib/format";
+import { createAuthorizedPelenFetch } from "../../web/src/lib/pelen-fetch";
 import { loginSecurity, postSecurityMutation } from "../../web/src/lib/security-api";
 import {
   createReconnectingTelemetryClient,
   type ReconnectingTelemetryState,
 } from "../../web/src/lib/telemetry";
-import { appendTranscript, createProviderTranscriber } from "../../web/src/lib/voice";
+import {
+  appendTranscript,
+  createProviderTranscriber,
+  createVoiceTranscriptMerger,
+} from "../../web/src/lib/voice";
 import type { ExposureEntry, SecurityViewDto } from "../../web/src/lib/types";
 
 function makeBaseView(overrides: Partial<SecurityViewDto> = {}): SecurityViewDto {
@@ -1018,6 +1023,97 @@ describe("web/src/lib/voice", () => {
     expect(appendTranscript("Check open ports", "on LAN")).toBe("Check open ports on LAN");
     expect(appendTranscript("Check open ports ", "on LAN")).toBe("Check open ports on LAN");
     expect(appendTranscript("Existing draft", "   ")).toBe("Existing draft");
+  });
+
+  test("createVoiceTranscriptMerger avoids cumulative Browser Web Speech duplication across utterances and supports fresh sessions", () => {
+    const merger = createVoiceTranscriptMerger();
+
+    // Multi-utterance continuous Browser Web Speech session on top of an existing draft
+    let draft = "Audit:";
+    draft = merger.apply(draft, "check port 8188", "browser");
+    expect(draft).toBe("Audit: check port 8188");
+
+    // Second utterance emits cumulative transcript from results[0]
+    draft = merger.apply(draft, "check port 8188 and ssh logs", "browser");
+    expect(draft).toBe("Audit: check port 8188 and ssh logs");
+
+    // Duplicate emission is a no-op within the same session
+    draft = merger.apply(draft, "check port 8188 and ssh logs", "browser");
+    expect(draft).toBe("Audit: check port 8188 and ssh logs");
+
+    // Mid-session manual user edit preserves edit and appends only the new delta
+    draft = `${draft}!`;
+    draft = merger.apply(draft, "check port 8188 and ssh logs now", "browser");
+    expect(draft).toBe("Audit: check port 8188 and ssh logs! now");
+
+    // After session returns to idle, a new browser recording appends cleanly
+    merger.resetSession();
+    draft = merger.apply(draft, "check ufw", "browser");
+    expect(draft).toBe("Audit: check port 8188 and ssh logs! now check ufw");
+
+    // Provider and local modes append once per completed recording
+    draft = merger.apply(draft, "include leases", "provider");
+    expect(draft).toBe("Audit: check port 8188 and ssh logs! now check ufw include leases");
+    draft = merger.apply(draft, "summarize", "local");
+    expect(draft).toBe(
+      "Audit: check port 8188 and ssh logs! now check ufw include leases summarize",
+    );
+  });
+
+  test("createProviderTranscriber works with createAuthorizedPelenFetch to attach CSRF and retry raw Blob uploads once on HTTP 403", async () => {
+    let currentToken: string | null = "csrf-stale";
+    let refreshCalls = 0;
+    const seenTokens: Array<string | null> = [];
+    const seenBodies: number[] = [];
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = String(input);
+      expect(url).toBe("/api/chat/transcribe");
+      const headers = new Headers(init?.headers);
+      const token = headers.get("X-CSRF-Token");
+      seenTokens.push(token);
+      expect(headers.get("Content-Type")).toBe("audio/webm");
+      expect(headers.get("X-Pelen-Language")).toBe("en-US");
+      const blob = init?.body as Blob;
+      seenBodies.push(blob.size);
+
+      if (token === "csrf-stale") {
+        return Response.json(
+          { error: { code: "unauthorized", message: "Forbidden", retryable: false } },
+          { status: 403 },
+        );
+      }
+      return Response.json({
+        text: "Check exposed listeners",
+        route: { provider: "openai", model: "gpt-4o-mini-transcribe" },
+        language: "en",
+      });
+    }) as typeof fetch;
+
+    try {
+      const authorizedFetch = createAuthorizedPelenFetch({
+        csrfToken: () => currentToken,
+        refreshSession: async () => {
+          refreshCalls += 1;
+          currentToken = "csrf-fresh";
+          return { authenticated: true, csrfToken: currentToken };
+        },
+      });
+
+      const transcribe = createProviderTranscriber(authorizedFetch, "/api");
+      const result = await transcribe(
+        new Blob([new Uint8Array([10, 20, 30, 40])], { type: "audio/webm" }),
+        { language: "en-US", signal: new AbortController().signal },
+      );
+
+      expect(result).toEqual({ text: "Check exposed listeners", language: "en" });
+      expect(refreshCalls).toBe(1);
+      expect(seenTokens).toEqual(["csrf-stale", "csrf-fresh"]);
+      expect(seenBodies).toEqual([4, 4]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   test("createProviderTranscriber forwards raw audio, language header, signal, and authorizedFetch to POST /api/chat/transcribe", async () => {
