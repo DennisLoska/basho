@@ -333,6 +333,7 @@ function AppContent(): JSX.Element {
       />
       <ChatSidebar
         open={chatOpen() && !hideChatDrawer()}
+        mode="push"
         onClose={() => setChatOpen(false)}
         title="Security Auditor"
         expandHref="/chat"

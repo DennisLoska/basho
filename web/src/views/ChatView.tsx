@@ -176,11 +176,11 @@ export function ChatView(props: ChatViewProps): JSX.Element {
       </div>
 
       <aside
-        class="min-h-0 w-full flex-1 flex-col border-border bg-card/40 transition-[width] duration-150 xl:flex xl:flex-none xl:border-r"
+        class="min-h-0 w-full flex-1 flex-col border-border bg-card/40 transition-[width] duration-150 xl:flex xl:flex-none"
         classList={{
           hidden: !historyOpen(),
           flex: historyOpen(),
-          "xl:w-72": !historyCollapsed(),
+          "xl:w-72 xl:border-r": !historyCollapsed(),
           "xl:w-12": historyCollapsed(),
         }}
       >

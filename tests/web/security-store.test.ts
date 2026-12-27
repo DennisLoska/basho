@@ -1850,7 +1850,7 @@ describe("web/src/stores/security hardening", () => {
     expect(appSource).toContain('headerActions={<ThemeSwitcher align="end" />}');
     expect(appSource).toContain('title="Security Auditor"');
 
-    // No hardcoded bottom-offset or 100dvh workarounds remain; handled natively by @pelen/kit@0.7.0.
+    // No hardcoded bottom-offset or 100dvh workarounds remain; handled natively by @pelen/kit@0.8.0.
     expect(appSource).not.toContain("safe-area-inset-bottom");
     expect(appSource).not.toContain("bottom-[calc(");
     expect(appSource).not.toContain("100dvh");
@@ -1860,9 +1860,18 @@ describe("web/src/stores/security hardening", () => {
     expect(chatLauncherMatch).not.toBeNull();
     expect(chatLauncherMatch![0]).toContain('label="Open Security Auditor"');
     expect(chatLauncherMatch![0]).not.toMatch(/\b(?:class|bottomOffset)=/);
+    const chatSidebarMatch = appSource.match(/<ChatSidebar[\s\S]*?(?=<ChatPanel)/);
+    expect(chatSidebarMatch).not.toBeNull();
+    expect(chatSidebarMatch![0]).toContain('mode="push"');
+    expect(chatSidebarMatch![0]).toContain('expandHref="/chat"');
+    expect(chatSidebarMatch![0]).toContain("link={AppLink}");
+    expect(chatSidebarMatch![0]).toContain("onNewChat={() => auditorChat.reset()}");
     const toasterMatch = appSource.match(/<Toaster[\s\S]*?\/>/);
     expect(toasterMatch).not.toBeNull();
     expect(toasterMatch![0]).not.toMatch(/\bclass=/);
+
+    const stylesSource = readFileSync(join(process.cwd(), "web/src/styles.css"), "utf8");
+    expect(stylesSource).toContain('@import "@pelen/kit/ui/tailwind.css";');
 
     expect(resourcesSource).not.toContain("SystemStatusStrip");
 
@@ -1878,6 +1887,12 @@ describe("web/src/stores/security hardening", () => {
     }
 
     const chatViewSource = readFileSync(join(process.cwd(), "web/src/views/ChatView.tsx"), "utf8");
+    expect(chatViewSource).toContain("<ChatSessionList");
+    expect(chatViewSource).toContain("onNew={startNewChat}");
+    expect(chatViewSource).toContain("onRename={handleRenameSession}");
+    expect(chatViewSource).toContain("onDelete={(id) => void handleDeleteSession(id)}");
+    expect(chatViewSource).toContain("onBulkDelete={(ids) => void handleBulkDelete(ids)}");
+    expect(chatViewSource).toContain("confirmDelete");
     expect(chatViewSource).toContain("collapsible");
     expect(chatViewSource).toContain("flex min-h-0 flex-1 flex-col xl:flex-row");
     expect(chatViewSource).not.toContain("100dvh");
