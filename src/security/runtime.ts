@@ -1309,9 +1309,13 @@ export async function resolveEffectiveAuditRouting(params: {
   const routing = params.aiSettingsService.ladder
     ? await params.aiSettingsService.ladder.resolveRouting(principal)
     : {};
-  if (!routing.override) {
-    return routing;
-  }
+  const validOverride =
+    routing.override !== undefined &&
+    (params.router.modelSettings?.allows(routing.override) ?? true)
+      ? routing.override
+      : undefined;
+
+  let validLadder: readonly AiModelOverride[] | undefined;
   try {
     const [savedLadder, disabled] = await Promise.all([
       params.ladderStore.read(principal),
@@ -1323,13 +1327,19 @@ export async function resolveEffectiveAuditRouting(params: {
       const hasDisabled = routes.some((r) => disabledKeys.has(`${r.provider}\0${r.model}`));
       if (!hasDisabled) {
         params.router.ladderSettings?.validateLadder(routes);
-        return { override: routing.override, ladder: routes };
+        validLadder = routes;
       }
     }
   } catch {
-    // Stale or invalid saved ladder must never block a valid active override.
+    // Stale or invalid saved ladder must never block a valid active override or fallback.
   }
-  return { override: routing.override };
+
+  if (validOverride) {
+    return validLadder
+      ? { override: validOverride, ladder: validLadder }
+      : { override: validOverride };
+  }
+  return validLadder ? { ladder: validLadder } : {};
 }
 
 export function createLiveSecurityRuntime(
