@@ -55,10 +55,10 @@ const CHAT_MIN_PRESERVED_SHELL_WIDTH_PX = 680;
 const STATIC_NAV_PREFIX: readonly NavItem[] = [
   { href: "/", label: "Resources", icon: IconCpu, match: "exact" },
   { href: "/services", label: "Services", icon: IconServer, match: "exact" },
+  { href: "/chat", label: "Chat", icon: IconMessage, match: "exact" },
 ];
 
 const STATIC_NAV_SUFFIX: readonly NavItem[] = [
-  { href: "/chat", label: "Chat", icon: IconMessage, match: "exact" },
   { href: "/settings", label: "Settings", icon: IconSliders, match: "exact" },
 ];
 
@@ -68,10 +68,10 @@ function titleForPath(path: string): string {
       return "Resources · Basho";
     case "/services":
       return "Services · Basho";
-    case "/security":
-      return "Security · Basho";
     case "/chat":
       return "Chat · Basho";
+    case "/security":
+      return "Security · Basho";
     case "/settings":
       return "Settings · Basho";
     case "/security/login":
