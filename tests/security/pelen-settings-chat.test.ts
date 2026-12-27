@@ -976,4 +976,278 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       store.close();
     }
   });
+
+  test("SQLite voice override store persists, clears, and ignores malformed entries", () => {
+    const store = new SecurityStore(":memory:");
+    try {
+      const aiStores = createBashoAiSettingsStores(store);
+      expect(aiStores.getVoiceOverride("operator")).toBeNull();
+
+      aiStores.setVoiceOverride("operator", {
+        provider: "openai",
+        model: "gpt-4o-transcribe",
+      });
+      expect(aiStores.getVoiceOverride("operator")).toEqual({
+        provider: "openai",
+        model: "gpt-4o-transcribe",
+      });
+
+      store.writeSetting("ai_voice_override", { provider: "", model: 123 });
+      expect(aiStores.getVoiceOverride("operator")).toBeNull();
+
+      aiStores.setVoiceOverride("operator", {
+        provider: "openai",
+        model: "whisper-1",
+      });
+      expect(aiStores.getVoiceOverride("operator")).toEqual({
+        provider: "openai",
+        model: "whisper-1",
+      });
+
+      aiStores.setVoiceOverride("operator", null);
+      expect(aiStores.getVoiceOverride("operator")).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  test("Voice settings snapshot, PUT/DELETE /api/ai/settings/voice, and POST /api/chat/transcribe enforce CSRF, auth, and voice overrides", async () => {
+    const runtime = createDemoSecurityRuntime();
+    const auth = createSecurityAuth({});
+    const app = createApp({
+      runtime,
+      auth,
+      demo: true,
+      peer: () => "127.0.0.1",
+    });
+
+    try {
+      const { cookie, csrfToken } = await fetchSessionAndCsrf(app);
+      const authHeaders = {
+        Cookie: cookie,
+        Origin: ORIGIN,
+        "X-CSRF-Token": csrfToken,
+      };
+
+      // 1. GET /api/ai/settings exposes voiceSettings with OpenAI STT catalog and editable overrides
+      const initialRes = await app.request(`${ORIGIN}/api/ai/settings`);
+      expect(initialRes.status).toBe(200);
+      const initialSnap = (await initialRes.json()) as {
+        voiceSettings?: {
+          source: string;
+          editable: boolean;
+          effective: { provider: string; model: string } | null;
+          override: { provider: string; model: string } | null;
+          providers: Array<{ id: string; configured: boolean }>;
+          catalog: Array<{ provider: string; model: string }>;
+        };
+      };
+      expect(initialSnap.voiceSettings).toBeDefined();
+      expect(initialSnap.voiceSettings?.editable).toBe(true);
+      expect(initialSnap.voiceSettings?.source).toBe("defaults");
+      expect(initialSnap.voiceSettings?.override).toBeNull();
+      expect(initialSnap.voiceSettings?.effective).toEqual({
+        provider: "openai",
+        model: "gpt-4o-mini-transcribe",
+      });
+      expect(initialSnap.voiceSettings?.providers.map((p) => p.id)).toEqual(["openai"]);
+      expect(initialSnap.voiceSettings?.catalog.map((m) => m.model)).toContain(
+        "gpt-4o-transcribe",
+      );
+
+      // 2. PUT /api/ai/settings/voice without CSRF is rejected with 403
+      const noCsrfVoicePut = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Origin: ORIGIN },
+        body: JSON.stringify({ provider: "openai", model: "gpt-4o-transcribe" }),
+      });
+      expect(noCsrfVoicePut.status).toBe(403);
+
+      // 3. PUT /api/ai/settings/voice rejects non-STT providers (e.g. anthropic)
+      const badProviderPut = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
+        method: "PUT",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "anthropic", model: "claude-sonnet-5-5" }),
+      });
+      expect(badProviderPut.status).toBe(400);
+
+      // 4. PUT /api/ai/settings/voice persists override
+      const saveVoiceRes = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
+        method: "PUT",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "openai", model: "gpt-4o-transcribe" }),
+      });
+      expect(saveVoiceRes.status).toBe(200);
+      const savedVoiceSnap = (await saveVoiceRes.json()) as {
+        voiceSettings?: {
+          source: string;
+          effective: { provider: string; model: string } | null;
+          override: { provider: string; model: string } | null;
+        };
+      };
+      expect(savedVoiceSnap.voiceSettings?.source).toBe("override");
+      expect(savedVoiceSnap.voiceSettings?.effective).toEqual({
+        provider: "openai",
+        model: "gpt-4o-transcribe",
+      });
+      expect(savedVoiceSnap.voiceSettings?.override).toEqual({
+        provider: "openai",
+        model: "gpt-4o-transcribe",
+      });
+
+      // 5. POST /api/chat/transcribe without CSRF is rejected with 403
+      const noCsrfTranscribe = await app.request(`${ORIGIN}/api/chat/transcribe`, {
+        method: "POST",
+        headers: {
+          Origin: ORIGIN,
+          "Content-Type": "audio/webm",
+        },
+        body: new Uint8Array([1, 2, 3, 4]),
+      });
+      expect(noCsrfTranscribe.status).toBe(403);
+
+      // 6. POST /api/chat/transcribe with CSRF honors persisted voice override (raw audio/webm)
+      const transcribeRes = await app.request(`${ORIGIN}/api/chat/transcribe`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "audio/webm",
+          "X-Pelen-Filename": "clip.webm",
+          "X-Pelen-Language": "en-US",
+        },
+        body: new Uint8Array([1, 2, 3, 4]),
+      });
+      expect(transcribeRes.status).toBe(200);
+      const transcript = (await transcribeRes.json()) as {
+        text: string;
+        route: { provider: string; model: string };
+        language?: string;
+      };
+      expect(transcript.text).toBe("Summarize the latest security findings and warnings");
+      expect(transcript.route).toEqual({
+        provider: "openai",
+        model: "gpt-4o-transcribe",
+      });
+      expect(transcript.language).toBe("en-US");
+
+      // 7. DELETE /api/ai/settings/voice resets override and subsequent multipart transcription uses default
+      const resetVoiceRes = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
+        method: "DELETE",
+        headers: authHeaders,
+      });
+      expect(resetVoiceRes.status).toBe(200);
+      const resetVoiceSnap = (await resetVoiceRes.json()) as {
+        voiceSettings?: {
+          source: string;
+          effective: { provider: string; model: string } | null;
+          override: { provider: string; model: string } | null;
+        };
+      };
+      expect(resetVoiceSnap.voiceSettings?.source).toBe("defaults");
+      expect(resetVoiceSnap.voiceSettings?.override).toBeNull();
+      expect(resetVoiceSnap.voiceSettings?.effective).toEqual({
+        provider: "openai",
+        model: "gpt-4o-mini-transcribe",
+      });
+
+      const formAfterReset = new FormData();
+      formAfterReset.set(
+        "file",
+        new File([new Uint8Array([5, 6, 7, 8])], "clip.ogg", { type: "audio/ogg" }),
+      );
+      const afterResetRes = await app.request(`${ORIGIN}/api/chat/transcribe`, {
+        method: "POST",
+        headers: authHeaders,
+        body: formAfterReset,
+      });
+      expect(afterResetRes.status).toBe(200);
+      const afterResetTranscript = (await afterResetRes.json()) as {
+        route: { provider: string; model: string };
+      };
+      expect(afterResetTranscript.route).toEqual({
+        provider: "openai",
+        model: "gpt-4o-mini-transcribe",
+      });
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  test("enforces BASHO_AUTH_TOKEN on /api/ai/settings/voice and /api/chat/transcribe", async () => {
+    const runtime = createDemoSecurityRuntime();
+    const auth = createSecurityAuth({ token: "operator-secret-token" });
+    const app = createApp({
+      runtime,
+      auth,
+      demo: true,
+      peer: () => "198.51.100.10",
+    });
+
+    try {
+      const unauthVoicePut = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "openai", model: "gpt-4o-transcribe" }),
+      });
+      expect(unauthVoicePut.status).toBe(401);
+
+      const unauthVoiceDel = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
+        method: "DELETE",
+      });
+      expect(unauthVoiceDel.status).toBe(401);
+
+      const unauthTranscribe = await app.request(`${ORIGIN}/api/chat/transcribe`, {
+        method: "POST",
+        headers: { "Content-Type": "audio/webm" },
+        body: new Uint8Array([1, 2, 3]),
+      });
+      expect(unauthTranscribe.status).toBe(401);
+
+      const authTranscribe = await app.request(`${ORIGIN}/api/chat/transcribe`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer operator-secret-token",
+          "Content-Type": "audio/webm",
+        },
+        body: new Uint8Array([1, 2, 3]),
+      });
+      expect(authTranscribe.status).toBe(200);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  test("createSecurityAiRouter transcribes via OpenAI safe fetcher and rejects invalid JSON transcription envelopes", async () => {
+    const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
+    const seenUrls: string[] = [];
+    let returnInvalid = false;
+
+    const bundle = createSecurityAiRouter(settings, TEST_SECRETS, {
+      cooldowns: memoryCooldownStore(),
+      fetcher: async (url) => {
+        seenUrls.push(url);
+        if (returnInvalid) {
+          return Response.json({ unexpected: 123 });
+        }
+        return Response.json({ text: "Check port 8188 exposure", language: "en", duration: 1.8 });
+      },
+    });
+
+    const ok = await bundle.router.transcribe({
+      audio: new Uint8Array([1, 2, 3, 4]),
+      mimeType: "audio/webm",
+      language: "en-US",
+    });
+    expect(seenUrls).toEqual(["https://api.openai.com/v1/audio/transcriptions"]);
+    expect(ok.text).toBe("Check port 8188 exposure");
+    expect(ok.route).toEqual({ provider: "openai", model: "gpt-4o-mini-transcribe" });
+
+    returnInvalid = true;
+    await expect(
+      bundle.router.transcribe({
+        audio: new Uint8Array([1, 2, 3, 4]),
+        mimeType: "audio/webm",
+      }),
+    ).rejects.toThrow();
+  });
 });

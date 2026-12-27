@@ -441,6 +441,10 @@ function validateResponseEnvelope(body: Record<string, unknown>, pathname: strin
     ) {
       throw new PelenError("invalid_output");
     }
+  } else if (pathname.endsWith("/audio/transcriptions")) {
+    if (typeof body.text !== "string") {
+      throw new PelenError("invalid_output");
+    }
   }
 }
 

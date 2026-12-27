@@ -27,6 +27,7 @@ import {
   Textarea,
   toast,
   VStack,
+  type VoiceController,
 } from "@pelen/kit/ui";
 import { SecurityScheduleSettingsTab } from "../components/security/SecurityScheduleSettingsTab";
 import type { SecurityStore } from "../stores/security";
@@ -38,6 +39,7 @@ export type SettingsTabId = "ai" | "security" | "prompt";
 export interface SettingsViewProps {
   security: SecurityStore;
   authorizedFetch: typeof fetch;
+  voice?: VoiceController;
   activeTab?: Accessor<SettingsTabId>;
   onTabChange?: (tab: SettingsTabId) => void;
 }
@@ -123,7 +125,7 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
     <VStack gap="xl" class="mx-auto w-full max-w-5xl px-4 py-6 md:px-6">
       <PageHeader
         title="Settings"
-        description="Configure AI models, security scan scheduling, containment policy, alert channels, and the audit system prompt."
+        description="Configure AI models, voice speech-to-text, security scan scheduling, containment policy, alert channels, and the audit system prompt."
       />
 
       <Show when={props.security.session()?.authenticated && !canMutate()}>
@@ -170,6 +172,8 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
           <AiSettingsPanel
             apiBase="/api"
             fetch={props.authorizedFetch}
+            {...(props.voice ? { voiceController: props.voice } : {})}
+            sections={{ voice: true }}
             onSaveOverride={(override) => {
               toast({
                 title: "Default AI model updated",

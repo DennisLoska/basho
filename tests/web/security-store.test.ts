@@ -2498,4 +2498,23 @@ describe("web/src/stores/security hardening", () => {
     expect(settingsPostCall).toBe(1);
     expect(recordedToasts.some((t) => t.title === "Action rejected")).toBe(true);
   });
+
+  test("SettingsView, App, and ChatView wire unified @pelen/kit voice settings and composer controls", async () => {
+    const [settingsSrc, appSrc, chatSrc] = await Promise.all([
+      Bun.file("web/src/views/SettingsView.tsx").text(),
+      Bun.file("web/src/App.tsx").text(),
+      Bun.file("web/src/views/ChatView.tsx").text(),
+    ]);
+
+    expect(settingsSrc).toContain("voiceController");
+    expect(settingsSrc).toContain("sections={{ voice: true }}");
+
+    expect(appSrc).toContain("createVoiceController");
+    expect(appSrc).toContain("createProviderTranscriber");
+    expect(appSrc).toContain("createBashoLocalVoiceEngine");
+    expect(appSrc).toContain("voice.composerVoice()");
+    expect(appSrc).toContain("voice={voice}");
+
+    expect(chatSrc).toContain("props.voice.composerVoice()");
+  });
 });

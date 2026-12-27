@@ -1,4 +1,5 @@
-import { createEffect, createResource, createSignal, on, onCleanup, type JSX } from "solid-js";
+import { createEffect, createResource, createSignal, on, onCleanup, type Accessor, type JSX } from "solid-js";
+import type { ChatAttachmentRef } from "@pelen/kit/chat";
 import {
   Button,
   ChatPanel,
@@ -8,6 +9,7 @@ import {
   IconShield,
   toast,
   type PelenChat,
+  type VoiceController,
 } from "@pelen/kit/ui";
 import { createChatSessionsApi } from "../lib/pelen-fetch";
 
@@ -20,6 +22,10 @@ export const AUDITOR_CHAT_SUGGESTIONS: string[] = [
 
 export interface ChatViewProps {
   chat: PelenChat;
+  voice?: VoiceController;
+  composerDraft?: Accessor<string>;
+  onComposerDraftChange?: (value: string) => void;
+  onSendMessage?: (text: string, attachments?: ChatAttachmentRef[]) => void;
   authorizedFetch: typeof fetch;
   hostLabel?: string;
 }
@@ -86,6 +92,9 @@ export function ChatView(props: ChatViewProps): JSX.Element {
     requestSeq += 1;
     setSelecting(false);
     setHistoryOpen(false);
+    if (props.voice && props.voice.state() !== "idle") {
+      props.voice.cancel();
+    }
     props.chat.reset();
   };
 
@@ -93,6 +102,9 @@ export function ChatView(props: ChatViewProps): JSX.Element {
     if (props.chat.sessionId() === id) {
       setHistoryOpen(false);
       return;
+    }
+    if (props.voice && props.voice.state() !== "idle") {
+      props.voice.cancel();
     }
     const seq = ++requestSeq;
     setSelecting(true);
@@ -211,6 +223,7 @@ export function ChatView(props: ChatViewProps): JSX.Element {
           chat={props.chat}
           variant="page"
           showUsage
+          {...(props.onSendMessage ? { onSend: props.onSendMessage } : {})}
           suggestions={AUDITOR_CHAT_SUGGESTIONS}
           emptyState={
             <div class="grid max-w-md justify-items-center gap-3">
@@ -225,6 +238,9 @@ export function ChatView(props: ChatViewProps): JSX.Element {
             </div>
           }
           composer={{
+            ...(props.composerDraft ? { value: props.composerDraft() } : {}),
+            ...(props.onComposerDraftChange ? { onInput: props.onComposerDraftChange } : {}),
+            ...(props.voice ? { voice: props.voice.composerVoice() } : {}),
             disabled: selecting(),
             placeholder: "Ask about findings, processes, warnings, exposure, or proposals...",
           }}

@@ -23,6 +23,7 @@ import {
   createReconnectingTelemetryClient,
   type ReconnectingTelemetryState,
 } from "../../web/src/lib/telemetry";
+import { appendTranscript, createProviderTranscriber } from "../../web/src/lib/voice";
 import type { ExposureEntry, SecurityViewDto } from "../../web/src/lib/types";
 
 function makeBaseView(overrides: Partial<SecurityViewDto> = {}): SecurityViewDto {
@@ -1007,5 +1008,62 @@ describe("web/src/lib/security-api", () => {
       data: { ok: false, error: "Too many attempts" },
       retryAfterSec: 45,
     });
+  });
+});
+
+describe("web/src/lib/voice", () => {
+  test("appendTranscript joins non-empty transcripts without double spaces", () => {
+    expect(appendTranscript("", "Check open ports")).toBe("Check open ports");
+    expect(appendTranscript("   ", "  Check open ports  ")).toBe("Check open ports");
+    expect(appendTranscript("Check open ports", "on LAN")).toBe("Check open ports on LAN");
+    expect(appendTranscript("Check open ports ", "on LAN")).toBe("Check open ports on LAN");
+    expect(appendTranscript("Existing draft", "   ")).toBe("Existing draft");
+  });
+
+  test("createProviderTranscriber forwards raw audio, language header, signal, and authorizedFetch to POST /api/chat/transcribe", async () => {
+    const calls: Array<{
+      url: string;
+      method: string;
+      contentType: string | null;
+      csrf: string | null;
+      language: string | null;
+      filename: string | null;
+    }> = [];
+    const fakeAuthorizedFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      headers.set("X-CSRF-Token", "csrf-voice-1");
+      calls.push({
+        url: String(input),
+        method: String(init?.method ?? "GET"),
+        contentType: headers.get("Content-Type"),
+        csrf: headers.get("X-CSRF-Token"),
+        language: headers.get("X-Pelen-Language"),
+        filename: headers.get("X-Pelen-Filename"),
+      });
+      return Response.json({
+        text: "Inspect exposed listeners",
+        route: { provider: "openai", model: "gpt-4o-mini-transcribe" },
+        language: "en",
+      });
+    }) as typeof fetch;
+
+    const transcribe = createProviderTranscriber(fakeAuthorizedFetch, "/api");
+    const ac = new AbortController();
+    const result = await transcribe(
+      new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }),
+      { language: "en-US", signal: ac.signal },
+    );
+
+    expect(result).toEqual({ text: "Inspect exposed listeners", language: "en" });
+    expect(calls).toEqual([
+      {
+        url: "/api/chat/transcribe",
+        method: "POST",
+        contentType: "audio/webm",
+        csrf: "csrf-voice-1",
+        language: "en-US",
+        filename: "audio.webm",
+      },
+    ]);
   });
 });

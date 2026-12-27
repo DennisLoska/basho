@@ -2,6 +2,7 @@ import {
   custom,
   defineAgent,
   defineTool,
+  KNOWN_TRANSCRIPTION_MODELS,
   listKnownModels,
   maxLengthGuardrail,
   pelen,
@@ -813,6 +814,18 @@ function createDemoTransport(providerId: string, getView: () => SecurityView): T
         ...(completion.usage ? { usage: completion.usage } : {}),
       };
     },
+    ...(providerId === "openai"
+      ? {
+          async transcribe(transportRequest) {
+            return {
+              text: "Summarize the latest security findings and warnings",
+              route: { provider: providerId, model: transportRequest.route.model },
+              ...(transportRequest.language ? { language: transportRequest.language } : {}),
+              durationSec: 2.4,
+            };
+          },
+        }
+      : {}),
   };
 }
 
@@ -871,6 +884,10 @@ export function createDemoAiRouter(getView: () => SecurityView): {
       }),
     ],
     fallback: ["opencode-go", "openai", "anthropic"],
+    transcription: {
+      models: [...KNOWN_TRANSCRIPTION_MODELS.openai],
+      routes: [{ provider: "openai", model: "gpt-4o-mini-transcribe" }],
+    },
     env: {},
   });
 

@@ -118,6 +118,17 @@ export function createBashoPelenRouter(options: PelenRouterOptions): Hono {
       router: pelenCtx.router,
       getOverride: pelenCtx.getOverride,
       setOverride: pelenCtx.setOverride,
+      ...(pelenCtx.router.transcriptionSettings
+        ? {
+            voice:
+              pelenCtx.getVoiceOverride && pelenCtx.setVoiceOverride
+                ? {
+                    getOverride: pelenCtx.getVoiceOverride,
+                    setOverride: pelenCtx.setVoiceOverride,
+                  }
+                : true,
+          }
+        : {}),
       ladder: { store: pelenCtx.ladderStore },
       models: { store: pelenCtx.disabledModelStore },
       quickPicks: pelenCtx.quickPicks,
@@ -126,6 +137,7 @@ export function createBashoPelenRouter(options: PelenRouterOptions): Hono {
     chat: chatFeature<string>({
       engine: chatEngine,
       sessions: true,
+      voice: true,
     }),
     onError: (err, info) => {
       console.warn(`[pelen:${info.feature}]`, safeErrorMessage(err));

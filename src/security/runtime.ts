@@ -7,7 +7,7 @@ import {
   type AiSettingsService,
   type ChatSessionStore,
 } from "@pelen/kit/chat/server";
-import type { AiModelOverride, AiQuickPick } from "@pelen/kit/chat";
+import type { AiModelOverride, AiQuickPick, AiVoiceOverride } from "@pelen/kit/chat";
 import type { Router } from "@pelen/kit/ai";
 import {
   AiAnalyst,
@@ -99,6 +99,8 @@ export interface SecurityPelenContext {
   aiSettingsService: AiSettingsService<string>;
   getOverride(ctx: string): AiModelOverride | null | Promise<AiModelOverride | null>;
   setOverride(ctx: string, override: AiModelOverride | null): void | Promise<void>;
+  getVoiceOverride?(ctx: string): AiVoiceOverride | null | Promise<AiVoiceOverride | null>;
+  setVoiceOverride?(ctx: string, override: AiVoiceOverride | null): void | Promise<void>;
   ladderStore: AiLadderStore<string>;
   disabledModelStore: AiDisabledModelStore<string>;
   quickPicks: readonly AiQuickPick[];
@@ -1390,6 +1392,8 @@ export function createLiveSecurityRuntime(
       router: aiRouterBundle.router,
       getOverride: aiSettingsStores.getOverride,
       setOverride: aiSettingsStores.setOverride,
+      getVoiceOverride: aiSettingsStores.getVoiceOverride,
+      setVoiceOverride: aiSettingsStores.setVoiceOverride,
       ladderStore: aiSettingsStores.ladderStore,
       disabledModelStore: aiSettingsStores.disabledModelStore,
       quickPicks: aiRouterBundle.quickPicks,
@@ -1487,6 +1491,8 @@ export function createLiveSecurityRuntime(
         aiSettingsService,
         getOverride: aiSettingsStores.getOverride,
         setOverride: aiSettingsStores.setOverride,
+        getVoiceOverride: aiSettingsStores.getVoiceOverride,
+        setVoiceOverride: aiSettingsStores.setVoiceOverride,
         ladderStore: aiSettingsStores.ladderStore,
         disabledModelStore: aiSettingsStores.disabledModelStore,
         quickPicks: aiRouterBundle.quickPicks,

@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js";
-import { sseTransport } from "@pelen/kit/chat";
+import { sseTransport, type ChatAttachmentRef } from "@pelen/kit/chat";
 import {
   Alert,
   AlertDescription,
@@ -12,6 +12,7 @@ import {
   ChatSidebar,
   createPelenChat,
   createSystemTelemetry,
+  createVoiceController,
   EmptyState,
   IconCpu,
   IconMessage,
@@ -36,6 +37,8 @@ import {
   createReconnectingTelemetryClient,
   type ReconnectingTelemetryState,
 } from "./lib/telemetry";
+import { createBashoLocalVoiceEngine } from "./lib/local-voice-engine";
+import { appendTranscript, createProviderTranscriber } from "./lib/voice";
 import type { SecurityDotState } from "./lib/types";
 import { createSecurityStore } from "./stores/security";
 import { AUDITOR_CHAT_SUGGESTIONS, ChatView } from "./views/ChatView";
@@ -91,6 +94,7 @@ function AppContent(): JSX.Element {
     });
   const [chatOpen, setChatOpen] = createSignal(false);
   const [chatSidebarWidth, setChatSidebarWidth] = createSignal(CHAT_SIDEBAR_DEFAULT_WIDTH_PX);
+  const [composerDraft, setComposerDraft] = createSignal("");
   const [viewportWidth, setViewportWidth] = createSignal(
     typeof window !== "undefined" ? window.innerWidth : STATUS_STRIP_MIN_SHELL_WIDTH_PX,
   );
@@ -132,6 +136,38 @@ function AppContent(): JSX.Element {
     },
   });
 
+  const voice = createVoiceController({
+    transcribeAudio: createProviderTranscriber(authorizedFetch, "/api"),
+    localEngine: createBashoLocalVoiceEngine(),
+    onTranscript: (text) => {
+      setComposerDraft((prev) => appendTranscript(prev, text));
+    },
+    onError: (message) => {
+      toast({
+        title: "Voice input error",
+        description: message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const handleSendChatMessage = (
+    text: string,
+    attachments?: ChatAttachmentRef[],
+  ): void => {
+    if (voice.state() !== "idle") {
+      voice.cancel();
+    }
+    if (composerDraft().trim() === text.trim()) {
+      setComposerDraft("");
+    }
+    if (attachments !== undefined) {
+      void auditorChat.send(text, attachments);
+    } else {
+      void auditorChat.send(text);
+    }
+  };
+
   const hideChatDrawer = () =>
     currentPath() === "/chat" ||
     currentPath() === "/security/login" ||
@@ -157,6 +193,16 @@ function AppContent(): JSX.Element {
   createEffect(() => {
     if (hideChatDrawer() && chatOpen()) {
       setChatOpen(false);
+    }
+  });
+
+  const chatUiVisible = () =>
+    (currentPath() === "/chat" && security.session()?.authenticated === true) ||
+    chatDrawerOpen();
+
+  createEffect(() => {
+    if (!chatUiVisible() && voice.state() !== "idle") {
+      voice.cancel();
     }
   });
 
@@ -340,6 +386,10 @@ function AppContent(): JSX.Element {
             >
               <ChatView
                 chat={auditorChat}
+                voice={voice}
+                composerDraft={composerDraft}
+                onComposerDraftChange={setComposerDraft}
+                onSendMessage={handleSendChatMessage}
                 authorizedFetch={authorizedFetch}
                 hostLabel={security.view()?.hostLabel}
               />
@@ -353,6 +403,7 @@ function AppContent(): JSX.Element {
               <SettingsView
                 security={security}
                 authorizedFetch={authorizedFetch}
+                voice={voice}
                 activeTab={settingsTab}
                 onTabChange={setSettingsTab}
               />
@@ -383,6 +434,7 @@ function AppContent(): JSX.Element {
           chat={auditorChat}
           variant="drawer"
           showUsage
+          onSend={handleSendChatMessage}
           suggestions={AUDITOR_CHAT_SUGGESTIONS}
           emptyState={
             <div class="grid max-w-xs justify-items-center gap-2">
@@ -396,6 +448,9 @@ function AppContent(): JSX.Element {
             </div>
           }
           composer={{
+            value: composerDraft(),
+            onInput: setComposerDraft,
+            voice: voice.composerVoice(),
             placeholder: "Ask about findings, processes, warnings...",
           }}
         />
