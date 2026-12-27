@@ -8,7 +8,10 @@ import type {
   PostureCheck,
   ScanIntensity,
   SecurityViewDto,
+  ServiceEntryDto,
+  ServiceUrlSource,
   Severity,
+  SystemdUnitState,
 } from "./types";
 
 export const CRITERION_IDS: readonly CriterionId[] = [
@@ -353,4 +356,77 @@ export function actionStateVariant(
     case "rolled_back":
       return "success";
   }
+}
+
+export function systemdStateVariant(
+  state: SystemdUnitState | undefined,
+): "success" | "warning" | "destructive" | "info" | "secondary" {
+  switch (state) {
+    case "active":
+      return "success";
+    case "activating":
+    case "reloading":
+      return "info";
+    case "deactivating":
+      return "warning";
+    case "failed":
+      return "destructive";
+    case "inactive":
+    case "unknown":
+    default:
+      return "secondary";
+  }
+}
+
+export function serviceUrlSourceLabel(source: ServiceUrlSource | undefined): string {
+  switch (source) {
+    case "public":
+      return "Public HTTPS";
+    case "tailscale-serve":
+      return "Tailscale HTTPS";
+    case "tailscale-direct":
+      return "Tailnet";
+    case "local":
+    default:
+      return "Local";
+  }
+}
+
+export function resolveDisplayUrl(svc: ServiceEntryDto, windowHostname: string): string {
+  if (svc.urlSource === undefined || svc.urlSource === "local") {
+    return rewriteServiceUrl(svc.url, windowHostname);
+  }
+  return svc.url;
+}
+
+export function formatLocalMetadata(svc: ServiceEntryDto): string {
+  if (svc.localUrl) {
+    try {
+      const parsed = new URL(svc.localUrl);
+      const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+      return `${parsed.hostname}:${port}`;
+    } catch {
+      return svc.localUrl;
+    }
+  }
+  if (typeof svc.port === "number" && Number.isInteger(svc.port)) {
+    return `:${svc.port}`;
+  }
+  return "-";
+}
+
+export function partitionServices(services: readonly ServiceEntryDto[]): {
+  primary: ServiceEntryDto[];
+  stoppedOptional: ServiceEntryDto[];
+} {
+  const primary: ServiceEntryDto[] = [];
+  const stoppedOptional: ServiceEntryDto[] = [];
+  for (const svc of services) {
+    if (svc.optional && svc.online !== true) {
+      stoppedOptional.push(svc);
+    } else {
+      primary.push(svc);
+    }
+  }
+  return { primary, stoppedOptional };
 }

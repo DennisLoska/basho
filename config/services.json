@@ -1,8 +1,143 @@
 [
   {
-    "name": "Silicon Seeds",
-    "url": "http://localhost:3000",
-    "description": "AI media generation platform",
-    "icon": "🧬"
+    "id": "brrrr",
+    "name": "Brrrr",
+    "description": "Companion monitoring and workflow dashboard",
+    "icon": "🚀",
+    "category": "service",
+    "port": 8788,
+    "probeUrl": "http://127.0.0.1:8788",
+    "probeUrls": ["http://127.0.0.1:8787"],
+    "systemdUnit": "brrrr-web.service"
+  },
+  {
+    "id": "art-attack",
+    "name": "Art-Attack",
+    "description": "Generative art and creative workflow studio",
+    "icon": "🎨",
+    "category": "service",
+    "port": 3006,
+    "probeUrl": "http://127.0.0.1:3006",
+    "systemdUnit": "art-attack-ui.service"
+  },
+  {
+    "id": "telos",
+    "name": "Telos",
+    "description": "Live productivity platform (public HTTPS for Google OAuth)",
+    "icon": "🧭",
+    "category": "service",
+    "port": 3002,
+    "probeUrl": "http://127.0.0.1:3002",
+    "publicUrl": "https://telendil.com",
+    "systemdUnit": "telos-live.service"
+  },
+  {
+    "id": "voka",
+    "name": "Voka",
+    "description": "Spaced-repetition vocabulary web app",
+    "icon": "📚",
+    "category": "service",
+    "port": 3010,
+    "probeUrl": "http://127.0.0.1:3010",
+    "systemdUnit": "voka.service"
+  },
+  {
+    "id": "ccc",
+    "name": "Christian Character Circle (CCC)",
+    "description": "Organizer and admin dashboard",
+    "icon": "🤝",
+    "category": "service",
+    "port": 4320,
+    "probeTailscaleIp": true,
+    "systemdUnit": "ccc-dashboard.service"
+  },
+  {
+    "id": "musy-eval-lab",
+    "name": "Musy Eval Lab",
+    "description": "Model evaluation workbench for Musy",
+    "icon": "🧪",
+    "category": "service",
+    "port": 4319,
+    "probeUrl": "http://127.0.0.1:4319",
+    "systemdUnit": "musy-eval-lab.service"
+  },
+  {
+    "id": "musy-web",
+    "name": "Musy Web",
+    "description": "Musy interactive web application",
+    "icon": "🎵",
+    "category": "service",
+    "port": 8082,
+    "probeUrl": "http://127.0.0.1:8082",
+    "systemdUnit": "musy-web.service"
+  },
+  {
+    "id": "musy-landing",
+    "name": "Musy Landing",
+    "description": "Musy landing website",
+    "icon": "🌐",
+    "category": "service",
+    "port": 8083,
+    "probeUrl": "http://127.0.0.1:8083",
+    "systemdUnit": "musy-landing.service"
+  },
+  {
+    "id": "libre",
+    "name": "Libre",
+    "description": "Local transcript and reading studio",
+    "icon": "📖",
+    "category": "dev",
+    "optional": true,
+    "port": 8767,
+    "probeTailscaleIp": true,
+    "probeUrls": ["http://127.0.0.1:8767", "http://127.0.0.1:8765"],
+    "probeTitleMatch": "libre",
+    "systemdUnit": "transcript-studio.service"
+  },
+  {
+    "id": "musy-webapp-preview",
+    "name": "Musy Web Preview",
+    "description": "Musy web app preview server",
+    "icon": "🎛️",
+    "category": "dev",
+    "optional": true,
+    "port": 4326,
+    "probeTailscaleIp": true,
+    "systemdUnit": "musy-webapp-preview.service"
+  },
+  {
+    "id": "musy-landing-preview",
+    "name": "Musy Landing Preview",
+    "description": "Musy static landing preview server",
+    "icon": "🪟",
+    "category": "dev",
+    "optional": true,
+    "port": 4325,
+    "probeTailscaleIp": true,
+    "systemdUnit": "musy-landing-preview.service"
+  },
+  {
+    "id": "lothendil",
+    "name": "Lothendil",
+    "description": "Local Lothendil web and landing dev server",
+    "icon": "🌿",
+    "category": "dev",
+    "optional": true,
+    "port": 8081,
+    "probeUrl": "http://127.0.0.1:8081",
+    "probeUrls": ["http://127.0.0.1:4173"],
+    "probeTitleMatch": "lothendil"
+  },
+  {
+    "id": "local-pelen",
+    "name": "Local Pelen",
+    "description": "Pelen kit local demo and documentation server",
+    "icon": "🧱",
+    "category": "dev",
+    "optional": true,
+    "port": 4173,
+    "probeUrl": "http://127.0.0.1:4173",
+    "probeUrls": ["http://127.0.0.1:5173"],
+    "probeTitleMatch": "pelen"
   }
 ]

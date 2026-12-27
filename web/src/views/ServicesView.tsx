@@ -1,131 +1,116 @@
-import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import {
   Alert,
   AlertDescription,
   AlertTitle,
   Badge,
   Button,
-  DataTable,
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
   EmptyState,
   Grid,
+  HStack,
+  IconChevronDown,
+  IconChevronRight,
   IconExternalLink,
   IconRefresh,
+  IconSearch,
   IconServer,
+  Input,
   MetricCard,
   PageHeader,
   Select,
+  Skeleton,
+  toast,
   VStack,
-  type DataTableColumn,
 } from "@pelen/kit/ui";
-import { classifyServiceProbeStatus, isSafeHttpUrl, rewriteServiceUrl } from "../lib/format";
-import { fetchServices } from "../lib/security-api";
-import type { ServiceEntryDto } from "../lib/types";
+import {
+  formatLocalMetadata,
+  isSafeHttpUrl,
+  partitionServices,
+  resolveDisplayUrl,
+  serviceUrlSourceLabel,
+  systemdStateVariant,
+} from "../lib/format";
+import { fetchServices, restartService } from "../lib/security-api";
+import type { ServiceEntryDto, ServicesTailscaleDto } from "../lib/types";
+import type { SecurityStore } from "../stores/security";
 
-type ProbeStatus = "checking" | "online" | "offline" | "demo";
+export interface ServicesViewProps {
+  security?: Pick<SecurityStore, "session" | "canMutate" | "csrfToken" | "refreshSession">;
+  authorizedFetch?: typeof fetch;
+}
 
-interface ServiceRow {
-  id: string;
-  name: string;
-  description: string;
-  rawUrl: string;
-  resolvedUrl: string;
+interface CardFeedback {
+  tone: "success" | "error";
+  message: string;
+}
+
+interface PreparedService {
+  key: string;
+  id?: string;
+  entry: ServiceEntryDto;
+  displayUrl: string;
   safeUrl: boolean;
-  port: string;
-  status: ProbeStatus;
+  localMeta: string;
+  online: boolean;
 }
 
-const PROBE_TIMEOUT_MS = 2_500;
+function matchesSearch(item: PreparedService, rawQuery: string): boolean {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return true;
+  const hay = [
+    item.entry.name,
+    item.entry.description,
+    item.entry.systemdUnit ?? "",
+    item.displayUrl,
+    item.localMeta,
+    item.entry.port ? String(item.entry.port) : "",
+    item.entry.category ?? "",
+  ]
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(query);
+}
 
-function extractPort(url: string): string {
-  if (!isSafeHttpUrl(url)) return "-";
-  try {
-    const parsed = new URL(url);
-    if (parsed.port) return parsed.port;
-    return parsed.protocol === "https:" ? "443" : "80";
-  } catch {
-    return "-";
+function urlSourceBadgeVariant(
+  source: ServiceEntryDto["urlSource"],
+): "info" | "success" | "secondary" | "outline" {
+  switch (source) {
+    case "public":
+      return "info";
+    case "tailscale-serve":
+      return "success";
+    case "tailscale-direct":
+      return "secondary";
+    case "local":
+    default:
+      return "outline";
   }
 }
 
-function extractHost(url: string): string {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return "";
-  }
-}
-
-function isSameOriginAsPage(url: string): boolean {
-  if (typeof window === "undefined") return false;
-  try {
-    return new URL(url).origin === window.location.origin;
-  } catch {
-    return false;
-  }
-}
-
-export function ServicesView(): JSX.Element {
+export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
   const [services, setServices] = createSignal<ServiceEntryDto[]>([]);
   const [demo, setDemo] = createSignal(false);
+  const [tailscale, setTailscale] = createSignal<ServicesTailscaleDto | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [refreshing, setRefreshing] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
-  const [statusMap, setStatusMap] = createSignal<Record<string, ProbeStatus>>({});
+  const [searchQuery, setSearchQuery] = createSignal("");
   const [statusFilter, setStatusFilter] = createSignal<string>("all");
+  const [stoppedOpen, setStoppedOpen] = createSignal(false);
+  const [restartingIds, setRestartingIds] = createSignal<ReadonlySet<string>>(new Set());
+  const [feedbackById, setFeedbackById] = createSignal<Record<string, CardFeedback>>({});
 
-  let probeController: AbortController | null = null;
   let loadSeq = 0;
   let disposed = false;
-
-  const runProbes = (list: ServiceEntryDto[]) => {
-    probeController?.abort();
-    const controller = new AbortController();
-    probeController = controller;
-
-    const initial: Record<string, ProbeStatus> = {};
-    const host = typeof window !== "undefined" ? window.location.hostname : "localhost";
-    const isDemo = demo() === true;
-
-    for (const svc of list) {
-      const targetUrl = rewriteServiceUrl(svc.url, host);
-      if (!isSafeHttpUrl(targetUrl)) {
-        initial[svc.url] = "offline";
-        continue;
-      }
-      const targetHost = extractHost(targetUrl);
-      initial[svc.url] = classifyServiceProbeStatus(
-        targetHost,
-        isDemo,
-        isSameOriginAsPage(targetUrl),
-      );
-    }
-    setStatusMap(initial);
-
-    for (const svc of list) {
-      if (initial[svc.url] !== "checking") continue;
-      const targetUrl = rewriteServiceUrl(svc.url, host);
-      if (!isSafeHttpUrl(targetUrl)) continue;
-      void (async () => {
-        const itemAc = new AbortController();
-        const timer = setTimeout(() => itemAc.abort(), PROBE_TIMEOUT_MS);
-        const onParentAbort = () => itemAc.abort();
-        controller.signal.addEventListener("abort", onParentAbort, { once: true });
-        try {
-          await fetch(targetUrl, { mode: "no-cors", signal: itemAc.signal });
-          if (!controller.signal.aborted) {
-            setStatusMap((prev) => ({ ...prev, [svc.url]: "online" }));
-          }
-        } catch {
-          if (!controller.signal.aborted) {
-            setStatusMap((prev) => ({ ...prev, [svc.url]: "offline" }));
-          }
-        } finally {
-          clearTimeout(timer);
-          controller.signal.removeEventListener("abort", onParentAbort);
-        }
-      })();
-    }
-  };
 
   const load = async (forceRefresh: boolean) => {
     const seq = ++loadSeq;
@@ -137,7 +122,7 @@ export function ServicesView(): JSX.Element {
       if (disposed || seq !== loadSeq) return;
       setServices(payload.services);
       setDemo(payload.demo);
-      runProbes(payload.services);
+      setTailscale(payload.tailscale ?? null);
     } catch (err) {
       if (disposed || seq !== loadSeq) return;
       setError(err instanceof Error ? err.message : "Unable to load services.");
@@ -155,132 +140,326 @@ export function ServicesView(): JSX.Element {
 
   onCleanup(() => {
     disposed = true;
-    probeController?.abort();
   });
 
-  const rows = createMemo<ServiceRow[]>(() => {
+  const canMutate = () => {
+    if (!props.security) return true;
+    return props.security.canMutate();
+  };
+
+  const restartDisabledReason = (entry: ServiceEntryDto): string | undefined => {
+    if (!entry.id) return "Service has no restart identifier.";
+    if (!entry.restartable) {
+      return entry.systemdUnit?.toLowerCase().startsWith("basho")
+        ? "Restarting Basho itself is disabled."
+        : "Unit is not currently loaded in systemd.";
+    }
+    if (!canMutate()) {
+      const session = props.security?.session();
+      if (session?.tokenConfigured && !session.authenticated) {
+        return "Sign in under Security to restart services.";
+      }
+      return "Restart requires localhost, Tailscale, or an authenticated session.";
+    }
+    return undefined;
+  };
+
+  const handleRestart = async (entry: ServiceEntryDto) => {
+    const id = entry.id;
+    if (!id || !entry.systemdUnit || !entry.restartable) return;
+    if (restartingIds().has(id)) return;
+
+    setRestartingIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+    setFeedbackById((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+
+    try {
+      const fetchImpl = props.authorizedFetch ?? fetch;
+      const result = await restartService(id, fetchImpl);
+      if (disposed) return;
+
+      if (result.ok && result.data?.ok) {
+        const msg =
+          result.data.message ?? `Restarted ${entry.name} (${entry.systemdUnit}).`;
+        setFeedbackById((prev) => ({
+          ...prev,
+          [id]: { tone: "success", message: msg },
+        }));
+        toast({
+          title: `Restarted ${entry.name}`,
+          description: msg,
+          variant: "success",
+        });
+        await load(true);
+      } else {
+        const errMsg =
+          result.data?.error ?? `Restart failed (HTTP ${result.status}).`;
+        setFeedbackById((prev) => ({
+          ...prev,
+          [id]: { tone: "error", message: errMsg },
+        }));
+        toast({
+          title: `Restart failed for ${entry.name}`,
+          description: errMsg,
+          variant: "destructive",
+        });
+      }
+    } catch (err) {
+      if (disposed) return;
+      const errMsg =
+        err instanceof Error ? err.message : "Network error while restarting service.";
+      setFeedbackById((prev) => ({
+        ...prev,
+        [id]: { tone: "error", message: errMsg },
+      }));
+      toast({
+        title: `Restart failed for ${entry.name}`,
+        description: errMsg,
+        variant: "destructive",
+      });
+    } finally {
+      if (!disposed) {
+        setRestartingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
+    }
+  };
+
+  const prepared = createMemo<PreparedService[]>(() => {
     const host = typeof window !== "undefined" ? window.location.hostname : "localhost";
-    const statuses = statusMap();
-    return services().map((svc) => {
-      const resolvedUrl = rewriteServiceUrl(svc.url, host);
-      const safeUrl = isSafeHttpUrl(resolvedUrl);
+    return services().map((entry, idx) => {
+      const displayUrl = resolveDisplayUrl(entry, host);
+      const safeUrl = isSafeHttpUrl(displayUrl);
       return {
-        id: svc.url,
-        name: svc.name,
-        description: svc.description,
-        rawUrl: svc.url,
-        resolvedUrl,
+        key: entry.id ?? `${entry.url}#${idx}`,
+        id: entry.id,
+        entry,
+        displayUrl,
         safeUrl,
-        port: safeUrl ? extractPort(resolvedUrl) : "-",
-        status: safeUrl ? (statuses[svc.url] ?? "checking") : "offline",
+        localMeta: formatLocalMetadata(entry),
+        online: entry.online === true,
       };
     });
   });
 
-  const filteredRows = createMemo(() => {
-    const filter = statusFilter();
-    if (filter === "all") return rows();
-    return rows().filter((r) => r.status === filter);
-  });
-
-  const counts = createMemo(() => {
-    const all = rows();
+  const partitioned = createMemo(() => {
+    const { primary, stoppedOptional } = partitionServices(services());
+    const byKey = new Map(prepared().map((p) => [p.entry, p]));
     return {
-      total: all.length,
-      online: all.filter((r) => r.status === "online").length,
-      offline: all.filter((r) => r.status === "offline").length,
-      checking: all.filter((r) => r.status === "checking").length,
-      demoCount: all.filter((r) => r.status === "demo").length,
+      primary: primary.map((e) => byKey.get(e)!).filter(Boolean),
+      stoppedOptional: stoppedOptional.map((e) => byKey.get(e)!).filter(Boolean),
     };
   });
 
-  const columns: DataTableColumn<ServiceRow>[] = [
-    {
-      key: "name",
-      header: "Service",
-      sortable: true,
-      accessor: (r) => `${r.name} ${r.description}`,
-      cell: (r) => (
-        <div class="flex min-w-0 flex-col">
-          <span class="truncate font-medium text-foreground">{r.name}</span>
-          <span class="truncate text-xs text-muted-foreground">{r.description}</span>
-        </div>
-      ),
-    },
-    {
-      key: "port",
-      header: "Port",
-      sortable: true,
-      align: "right",
-      accessor: (r) => Number(r.port) || 0,
-      cell: (r) => <span class="font-mono text-xs tabular-nums">:{r.port}</span>,
-    },
-    {
-      key: "status",
-      header: "Status",
-      sortable: true,
-      accessor: (r) => r.status,
-      cell: (r) => (
-        <Badge
-          variant={
-            r.status === "online"
-              ? "success"
-              : r.status === "offline"
-                ? "destructive"
-                : r.status === "demo"
-                  ? "info"
-                  : "secondary"
-          }
-        >
-          {r.status === "online"
-            ? "Online"
-            : r.status === "offline"
-              ? "Offline"
-              : r.status === "demo"
-                ? "Demo"
-                : "Checking"}
-        </Badge>
-      ),
-    },
-    {
-      key: "resolvedUrl",
-      header: "Endpoint",
-      accessor: (r) => r.resolvedUrl,
-      cell: (r) => (
-        <Show
-          when={r.safeUrl}
-          fallback={
-            <span class="inline-flex items-center gap-1.5 font-mono text-xs text-muted-foreground">
-              <Badge variant="warning">Unsafe URL</Badge>
-              <span class="max-w-[200px] truncate">{r.resolvedUrl}</span>
-            </span>
-          }
-        >
-          <a
-            href={r.resolvedUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            class="inline-flex items-center gap-1 font-mono text-xs text-primary hover:underline"
-          >
-            <span class="max-w-[240px] truncate">{r.resolvedUrl}</span>
-            <IconExternalLink size={12} />
-          </a>
-        </Show>
-      ),
-    },
-  ];
+  const filterItem = (item: PreparedService): boolean => {
+    const filter = statusFilter();
+    if (filter === "online" && !item.online) return false;
+    if (filter === "offline" && item.online) return false;
+    return matchesSearch(item, searchQuery());
+  };
+
+  const filteredPrimary = createMemo(() => partitioned().primary.filter(filterItem));
+  const filteredStopped = createMemo(() => partitioned().stoppedOptional.filter(filterItem));
 
   createEffect(() => {
-    if (!demo() && statusFilter() === "demo") {
-      setStatusFilter("all");
+    if (searchQuery().trim().length > 0 || statusFilter() === "offline") {
+      setStoppedOpen(true);
     }
   });
+
+  const counts = createMemo(() => {
+    const all = prepared();
+    const hosted = all.filter((item) => !item.entry.optional);
+    const activeOptional = all.filter((item) => item.entry.optional && item.online);
+    const online = all.filter((item) => item.online);
+    const httpsCount = online.filter(
+      (item) =>
+        item.entry.urlSource === "public" || item.entry.urlSource === "tailscale-serve",
+    ).length;
+    const offlineHosted = hosted.filter((item) => !item.online);
+    const failedUnits = all.filter((item) => item.entry.systemdState === "failed");
+    const activeUnits = all.filter((item) => item.entry.systemdState === "active");
+    return {
+      hostedTotal: hosted.length,
+      activeOptionalCount: activeOptional.length,
+      onlineCount: online.length,
+      httpsCount,
+      offlineHostedCount: offlineHosted.length,
+      failedUnitsCount: failedUnits.length,
+      activeUnitsCount: activeUnits.length,
+      stoppedOptionalCount: partitioned().stoppedOptional.length,
+    };
+  });
+
+  const headerDescription = createMemo(() => {
+    if (demo()) {
+      return "Synthetic lab-node-01 services with simulated Tailscale HTTPS links and systemd restart controls.";
+    }
+    const host = tailscale()?.magicDnsHost;
+    if (host) {
+      return `Curated host services on ${host} with Tailscale HTTPS link resolution, local health probes, and systemd restart controls.`;
+    }
+    return "Curated host services with local health probes and systemd user service controls.";
+  });
+
+  const renderCard = (item: PreparedService, muted = false): JSX.Element => {
+    const entry = item.entry;
+    const isRestarting = () => Boolean(item.id && restartingIds().has(item.id));
+    const feedback = () => (item.id ? feedbackById()[item.id] : undefined);
+    const disabledReason = () => restartDisabledReason(entry);
+
+    return (
+      <Card
+        class={
+          muted
+            ? "flex flex-col justify-between border-dashed opacity-85 transition-opacity hover:opacity-100"
+            : "flex flex-col justify-between"
+        }
+      >
+        <CardHeader class="gap-2 pb-3">
+          <div class="flex items-start justify-between gap-2">
+            <div class="flex min-w-0 items-center gap-2">
+              <Show when={entry.icon}>
+                <span class="shrink-0 text-base leading-none" aria-hidden="true">
+                  {entry.icon}
+                </span>
+              </Show>
+              <CardTitle class="truncate text-base">{entry.name}</CardTitle>
+              <Show when={entry.category === "dev"}>
+                <Badge variant="outline" class="shrink-0 text-[10px] uppercase">
+                  Dev
+                </Badge>
+              </Show>
+            </div>
+            <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+              <Badge variant={item.online ? "success" : "destructive"}>
+                {item.online ? "Online" : "Offline"}
+              </Badge>
+              <Show when={entry.systemdState}>
+                {(state) => (
+                  <Badge variant={systemdStateVariant(state())} class="font-mono text-[10px]">
+                    {state()}
+                  </Badge>
+                )}
+              </Show>
+            </div>
+          </div>
+          <CardDescription class="line-clamp-2 text-xs">{entry.description}</CardDescription>
+        </CardHeader>
+
+        <CardContent class="flex flex-col gap-3 pt-0">
+          <div class="flex flex-col gap-1.5 rounded-md border border-border/60 bg-muted/30 px-2.5 py-2">
+            <div class="flex items-center justify-between gap-2">
+              <Badge variant={urlSourceBadgeVariant(entry.urlSource)} class="text-[10px]">
+                {serviceUrlSourceLabel(entry.urlSource)}
+              </Badge>
+              <span class="font-mono text-[11px] text-muted-foreground tabular-nums">
+                {item.localMeta}
+              </span>
+            </div>
+            <Show
+              when={item.safeUrl}
+              fallback={
+                <span class="truncate font-mono text-xs text-muted-foreground">
+                  Unsafe URL
+                </span>
+              }
+            >
+              <a
+                href={item.displayUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-primary hover:underline"
+              >
+                <span class="truncate">{item.displayUrl}</span>
+                <IconExternalLink size={12} class="shrink-0" />
+              </a>
+            </Show>
+          </div>
+
+          <Show when={entry.systemdUnit}>
+            {(unit) => (
+              <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                <span class="truncate font-mono text-[11px]">{unit()}</span>
+                <Show when={entry.systemdSubState && entry.systemdSubState !== entry.systemdState}>
+                  <span class="shrink-0 font-mono text-[10px] opacity-80">
+                    ({entry.systemdSubState})
+                  </span>
+                </Show>
+              </div>
+            )}
+          </Show>
+
+          <Show when={feedback()}>
+            {(fb) => (
+              <p
+                class={
+                  fb().tone === "success"
+                    ? "rounded-md bg-emerald-500/10 px-2 py-1 text-xs text-emerald-600 dark:text-emerald-400"
+                    : "rounded-md bg-destructive/10 px-2 py-1 text-xs text-destructive"
+                }
+                role="status"
+              >
+                {fb().message}
+              </p>
+            )}
+          </Show>
+        </CardContent>
+
+        <CardFooter class="flex items-center justify-between gap-2 pt-2">
+          <Show
+            when={item.safeUrl}
+            fallback={<span class="text-xs text-muted-foreground">Unavailable</span>}
+          >
+            <a
+              href={item.displayUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex h-8 items-center gap-1.5 rounded-md border border-input bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <span>Open</span>
+              <IconExternalLink size={12} />
+            </a>
+          </Show>
+
+          <Show when={entry.systemdUnit}>
+            <Button
+              variant="outline"
+              size="sm"
+              loading={isRestarting()}
+              disabled={isRestarting() || Boolean(disabledReason())}
+              title={disabledReason() ?? `Restart ${entry.systemdUnit}`}
+              aria-label={`Restart ${entry.name}`}
+              onClick={() => {
+                void handleRestart(entry);
+              }}
+            >
+              <Show when={!isRestarting()}>
+                <IconRefresh size={13} />
+              </Show>
+              <span>{isRestarting() ? "Restarting..." : "Restart"}</span>
+            </Button>
+          </Show>
+        </CardFooter>
+      </Card>
+    );
+  };
 
   return (
     <VStack gap="xl" class="mx-auto w-full max-w-7xl px-4 py-6 md:px-6">
       <PageHeader
         title="Services"
-        description="Localhost port discovery (excluding :22) merged with config/services.json and LAN hostname rewrite."
+        description={headerDescription()}
         actions={
           <Button
             variant="outline"
@@ -293,7 +472,7 @@ export function ServicesView(): JSX.Element {
             <Show when={!refreshing()}>
               <IconRefresh size={14} />
             </Show>
-            <span>Rescan</span>
+            <span>Refresh</span>
           </Button>
         }
       />
@@ -301,7 +480,7 @@ export function ServicesView(): JSX.Element {
       <Show when={error()}>
         {(msg) => (
           <Alert variant="destructive">
-            <AlertTitle>Service discovery failed</AlertTitle>
+            <AlertTitle>Service status check failed</AlertTitle>
             <AlertDescription>{msg()}</AlertDescription>
           </Alert>
         )}
@@ -309,85 +488,156 @@ export function ServicesView(): JSX.Element {
 
       <Grid columns={{ base: 1, sm: 3 }} gap="lg">
         <MetricCard
-          label="Total"
-          value={counts().total}
-          subtitle={demo() ? "Synthetic lab-node-01 fixtures" : "Static + TCP scan"}
-        />
-        <MetricCard
-          label="Online"
-          value={counts().online}
-          deltaTone={counts().online > 0 ? "positive" : "neutral"}
+          label="Hosted Services"
+          value={counts().hostedTotal}
           subtitle={
-            counts().demoCount > 0
-              ? `${counts().demoCount} simulated demo`
-              : "Live reachability probes"
+            counts().activeOptionalCount > 0
+              ? `+${counts().activeOptionalCount} active dev / preview`
+              : `${counts().stoppedOptionalCount} stopped dev tracked`
           }
         />
         <MetricCard
-          label={counts().checking > 0 ? "Offline / Checking" : "Offline"}
-          value={counts().offline + counts().checking}
-          tone={counts().offline > 0 ? "warning" : "normal"}
+          label="Online"
+          value={counts().onlineCount}
+          deltaTone={counts().onlineCount > 0 ? "positive" : "neutral"}
           subtitle={
-            counts().checking > 0
-              ? `${counts().offline} offline, ${counts().checking} checking`
-              : "Unreachable from this browser"
+            counts().httpsCount > 0
+              ? `${counts().httpsCount} via HTTPS (Public / Tailscale Serve)`
+              : "Server-verified local probes"
+          }
+        />
+        <MetricCard
+          label={counts().failedUnitsCount > 0 ? "Offline / Failed" : "Offline Hosted"}
+          value={counts().offlineHostedCount}
+          tone={
+            counts().offlineHostedCount > 0 || counts().failedUnitsCount > 0
+              ? "warning"
+              : "normal"
+          }
+          subtitle={
+            counts().failedUnitsCount > 0
+              ? `${counts().failedUnitsCount} failed systemd unit(s)`
+              : `${counts().activeUnitsCount} active systemd units`
           }
         />
       </Grid>
 
-      <DataTable
-        rows={filteredRows()}
-        columns={columns}
-        getRowId={(row) => row.id}
-        searchable
-        searchPlaceholder="Filter services by name, port, or URL..."
-        responsive="stack"
-        loading={loading()}
-        toolbar={
-          <Select
-            aria-label="Filter by status"
-            size="sm"
-            class="w-36"
-            value={statusFilter()}
-            onChange={setStatusFilter}
-            options={[
-              { value: "all", label: "All statuses" },
-              { value: "online", label: "Online" },
-              { value: "offline", label: "Offline" },
-              ...(demo() ? [{ value: "demo", label: "Demo" }] : []),
-            ]}
+      <HStack gap="md" class="flex-wrap items-center justify-between">
+        <div class="relative min-w-[220px] flex-1 sm:max-w-sm">
+          <IconSearch
+            size={14}
+            class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground"
           />
+          <Input
+            type="search"
+            aria-label="Filter services"
+            placeholder="Filter by name, unit, port, or URL..."
+            class="pl-8"
+            value={searchQuery()}
+            onInput={(e) => setSearchQuery(e.currentTarget.value)}
+          />
+        </div>
+        <Select
+          aria-label="Filter by status"
+          size="sm"
+          class="w-36"
+          value={statusFilter()}
+          onChange={setStatusFilter}
+          options={[
+            { value: "all", label: "All statuses" },
+            { value: "online", label: "Online" },
+            { value: "offline", label: "Offline" },
+          ]}
+        />
+      </HStack>
+
+      <Show
+        when={!loading()}
+        fallback={
+          <Grid columns={{ base: 1, md: 2, xl: 3 }} gap="md" aria-busy="true">
+            <Skeleton class="h-48 rounded-xl" />
+            <Skeleton class="h-48 rounded-xl" />
+            <Skeleton class="h-48 rounded-xl" />
+            <Skeleton class="h-48 rounded-xl" />
+            <Skeleton class="h-48 rounded-xl" />
+            <Skeleton class="h-48 rounded-xl" />
+          </Grid>
         }
-        emptyState={
-          <EmptyState
-            icon={<IconServer size={24} />}
-            title="No matching services"
-            description="Adjust your search query or trigger a fresh port scan."
-            action={
-              <div class="flex flex-wrap items-center justify-center gap-2">
-                <Show when={statusFilter() !== "all"}>
-                  <Button size="sm" variant="outline" onClick={() => setStatusFilter("all")}>
-                    Clear filters
-                  </Button>
-                </Show>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  loading={refreshing()}
-                  onClick={() => {
-                    void load(true);
-                  }}
-                >
-                  <Show when={!refreshing()}>
-                    <IconRefresh size={14} />
+      >
+        <Show
+          when={filteredPrimary().length > 0 || filteredStopped().length > 0}
+          fallback={
+            <EmptyState
+              icon={<IconServer size={24} />}
+              title="No matching services"
+              description="Adjust your search filter or refresh live service status."
+              action={
+                <HStack gap="sm" class="flex-wrap justify-center">
+                  <Show when={statusFilter() !== "all" || searchQuery().trim().length > 0}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setStatusFilter("all");
+                        setSearchQuery("");
+                      }}
+                    >
+                      Clear filters
+                    </Button>
                   </Show>
-                  <span>Rescan</span>
-                </Button>
-              </div>
-            }
-          />
-        }
-      />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    loading={refreshing()}
+                    onClick={() => {
+                      void load(true);
+                    }}
+                  >
+                    <Show when={!refreshing()}>
+                      <IconRefresh size={14} />
+                    </Show>
+                    <span>Refresh</span>
+                  </Button>
+                </HStack>
+              }
+            />
+          }
+        >
+          <Show when={filteredPrimary().length > 0}>
+            <Grid columns={{ base: 1, md: 2, xl: 3 }} gap="md">
+              <For each={filteredPrimary()}>{(item) => renderCard(item, false)}</For>
+            </Grid>
+          </Show>
+
+          <Show when={filteredStopped().length > 0}>
+            <Collapsible
+              open={stoppedOpen()}
+              onOpenChange={setStoppedOpen}
+              class="rounded-xl border border-border/60 bg-muted/20 p-4"
+            >
+              <CollapsibleTrigger class="flex w-full items-center justify-between gap-2 text-left text-sm font-medium text-muted-foreground hover:text-foreground">
+                <span class="inline-flex items-center gap-2">
+                  <Show when={stoppedOpen()} fallback={<IconChevronRight size={15} />}>
+                    <IconChevronDown size={15} />
+                  </Show>
+                  <span>Stopped Dev &amp; Preview Services</span>
+                  <Badge variant="secondary" class="font-mono text-[10px]">
+                    {filteredStopped().length}
+                  </Badge>
+                </span>
+                <span class="text-xs font-normal">
+                  {stoppedOpen() ? "Hide" : "Show"}
+                </span>
+              </CollapsibleTrigger>
+              <CollapsibleContent class="pt-4">
+                <Grid columns={{ base: 1, md: 2, xl: 3 }} gap="md">
+                  <For each={filteredStopped()}>{(item) => renderCard(item, true)}</For>
+                </Grid>
+              </CollapsibleContent>
+            </Collapsible>
+          </Show>
+        </Show>
+      </Show>
     </VStack>
   );
 }

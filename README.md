@@ -26,7 +26,7 @@ Local-first server dashboard for monitoring system resources, discovering local 
 
 - **Resource Telemetry** - Real-time CPU (average + per-core load matrix), RAM (usage + cache + swap), GPU (utilization, VRAM allocation, temperature, power, fan speed), and Storage / Block I/O (per-physical-disk LVM-aware usage, read/write byte throughput, and live IOPS) powered by `/api/system` and `/api/system/stream`
 - **@pelen/kit v0.10.0 SolidJS UI** - Built with `AppShell`, `AppHeader`, `TopNav`, `MobileBottomNav`, `ChatLauncher`, `ChatSidebar`, `ChatPanel`, `ChatSessionList`, `SystemStatusStrip`, `CpuCard`, `RamCard`, `GpuCard`, `DiskCard`, `DataTable`, `BarChart`, `SequenceCard`, `MetricCard`, `AiSettingsPanel`, `VoiceSettingsCard`, `ThemeSwitcher`, and `Toaster`
-- **Service Discovery** - Automatic TCP scanning of `localhost:1-9999` (excluding port 22) with HTML `<title>` extraction, live client-side online/offline health checks, instant `DataTable` search and status filtering, and LAN hostname rewriting for mobile access
+- **Curated Services & Systemd Controls** - Typed `config/services.json` registry with Tailscale MagicDNS and Tailscale Serve HTTPS link resolution, server-side local HTTP probing and `systemctl --user show` state checks, grouped optional dev/preview services, and CSRF/allowlist-protected `POST /api/services/:id/restart` controls
 - **Security Posture & Network Exposure** - Continuous host hardening checks across 8 criteria, socket-to-firewall reachability matrix, journald/socket event triage with 24h `BarChart` activity feed, and SQLite audit history
 - **AI Investigation & Triage** - Bounded, read-only evidence investigation using `kerf`, with OpenCode Go subscription inference by default and credential-gated OpenAI and Anthropic fallback, rendered as a `SequenceCard` audit trail. Posture monitoring continues when AI is unconfigured or unavailable.
 - **Tailscale-First Alerts & Guardrailed Containment** - Multi-channel alerting (`in-app`, `desktop`, `ntfy`, `discord`, `telegram`) and time-bounded containment (`monitor`, `approve`, `auto-lockdown`) protected by a `DeadMansSwitch` and independent rollback timers
@@ -65,20 +65,24 @@ bun install
 
 ### Configuration
 
-Edit `config/services.json` to define static service entries:
+Edit `config/services.json` to define curated hosted and optional dev service entries:
 
 ```json
 [
   {
+    "id": "my-app",
     "name": "My App",
-    "url": "http://localhost:3000",
     "description": "Description of my app",
-    "icon": "🚀"
+    "icon": "🚀",
+    "category": "service",
+    "port": 3000,
+    "probeUrl": "http://127.0.0.1:3000",
+    "systemdUnit": "my-app.service"
   }
 ]
 ```
 
-Service scanning is automatic: any service listening on `localhost:1-9999` (excluding port 22 so SSH logs stay clean) is auto-discovered (with a 30s scan cache TTL and automatic `<title>` detection) and merged with the static list. When opening Basho from another device on your LAN, `localhost` service links automatically rewrite to the current host IP.
+Basho resolves each service's clickable URL in priority order: explicit `publicUrl`, active Tailscale Serve HTTPS proxy (`tailscale serve status --json`), Tailscale MagicDNS hostname (`tailscale status --json`), and local fallback. Each service is probed locally on the server alongside `systemctl --user show` state checks, and allowlisted `systemdUnit` services (excluding `basho.service` itself) can be restarted from the Services UI via `POST /api/services/:id/restart` under Basho's `SecurityAuth` CSRF and origin guards. Legacy `src/services/scanner.ts` retains port 22 exclusion when invoked directly.
 
 ### Security
 
@@ -307,8 +311,11 @@ src/
     store.ts              - bun:sqlite persistence, private file permissions & bounded retention
     types.ts              - Domain types (SecurityScan, LockdownMode, SecurityAlert, AlertChannel)
   services/
-    registry.ts           - Static service config loader (config/services.json)
-    scanner.ts            - Local TCP port scanner (port 22 excluded) with HTTP title detection & 30s TTL cache
+    registry.ts           - Curated service schema, validation, and config/services.json loader
+    resolver.ts           - Server-side local probing, Tailscale URL resolution & systemd state aggregation
+    systemd.ts            - Batch systemctl --user show status reader & allowlisted restart runner
+    tailscale.ts          - Cached tailscale status / serve JSON parser & MagicDNS URL resolver
+    scanner.ts            - Legacy local TCP port scanner utility (port 22 excluded)
 web/
   index.html              - SPA entry HTML with pre-paint Pelen theme boot script
   public/
@@ -319,7 +326,7 @@ web/
     styles.css            - Tailwind CSS v4 + @pelen/kit theme and UI stylesheet imports
     views/
       ResourcesView.tsx   - SystemStatusStrip, CpuCard, RamCard, GpuCard & DiskCard telemetry view
-      ServicesView.tsx    - MetricCard KPIs & searchable/filterable service DataTable
+      ServicesView.tsx    - Curated service card grid, Tailscale HTTPS links, live status badges & Restart controls
       SecurityView.tsx    - Security posture KPIs, alert banner, live status bar & 4-tab layout
       SettingsView.tsx    - Tabbed AI Model & Providers, Security & Schedule, and Audit System Prompt settings
       SecurityLoginView.tsx - Same-origin operator token login view

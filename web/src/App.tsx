@@ -387,7 +387,7 @@ function AppContent(): JSX.Element {
             />
           </Match>
           <Match when={currentPath() === "/services"}>
-            <ServicesView />
+            <ServicesView security={security} authorizedFetch={authorizedFetch} />
           </Match>
           <Match when={currentPath() === "/security/login"}>
             <SecurityLoginView security={security} />

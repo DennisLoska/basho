@@ -46,21 +46,63 @@ export type {
   Severity,
 };
 
+export type ServiceCategory = "service" | "dev";
+export type ServiceUrlSource = "public" | "tailscale-serve" | "tailscale-direct" | "local";
+export type SystemdUnitState =
+  | "active"
+  | "reloading"
+  | "inactive"
+  | "failed"
+  | "activating"
+  | "deactivating"
+  | "unknown";
+
 export interface ServiceEntryDto {
+  id?: string;
   name: string;
   url: string;
+  urlSource?: ServiceUrlSource;
   description: string;
   icon?: string;
+  category?: ServiceCategory;
+  optional?: boolean;
+  port?: number;
+  localUrl?: string;
+  publicUrl?: string;
+  tailscaleServeUrl?: string;
+  online?: boolean;
+  probeOk?: boolean;
+  systemdUnit?: string;
+  systemdState?: SystemdUnitState;
+  systemdSubState?: string;
+  restartable?: boolean;
+  demo?: boolean;
 }
 
 export type ServiceEntry = ServiceEntryDto;
 
+export interface ServicesTailscaleDto {
+  available: boolean;
+  magicDnsHost: string | null;
+}
+
 export interface ServicesResponseDto {
   services: ServiceEntryDto[];
   demo: boolean;
+  tailscale?: ServicesTailscaleDto;
 }
 
 export type ServicesResponse = ServicesResponseDto;
+
+export interface ServiceRestartResponseDto {
+  ok: boolean;
+  id?: string;
+  unit?: string;
+  message?: string;
+  error?: string;
+  demo?: boolean;
+  csrfToken?: string | null;
+}
 
 export interface SecurityDotState {
   active: boolean;
