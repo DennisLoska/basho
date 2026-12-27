@@ -853,4 +853,52 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       expect.arrayContaining(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]),
     );
   });
+
+  test("AiSettingsService exposes lmstudio provider and quick-pick when LMSTUDIO_BASE_URL is configured", async () => {
+    const store = new SecurityStore(":memory:");
+    try {
+      const { settings, secrets } = loadSecurityConfig({
+        env: {
+          LMSTUDIO_BASE_URL: "http://127.0.0.1:1234",
+          LMSTUDIO_MODEL: "qwen4-35b-a3b",
+        },
+        fileConfig: {},
+      });
+      const bundle = createSecurityAiRouter(settings, secrets, {
+        cooldowns: memoryCooldownStore(),
+      });
+      const aiStores = createBashoAiSettingsStores(store);
+      const service = createAiSettingsService<string>({
+        router: bundle.router,
+        getOverride: aiStores.getOverride,
+        setOverride: aiStores.setOverride,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+        quickPicks: bundle.quickPicks,
+      });
+
+      const snapshot = await service.get("operator");
+      expect(snapshot.providers.map((p) => p.id)).toEqual([
+        "opencode-go",
+        "openai",
+        "anthropic",
+        "lmstudio",
+      ]);
+      expect(snapshot.effective).toEqual({
+        provider: "lmstudio",
+        model: "qwen4-35b-a3b",
+      });
+      expect(snapshot.quickPicks).toEqual([
+        {
+          id: "lmstudio-local",
+          label: "qwen4-35b-a3b",
+          description: "Local · LM Studio",
+          provider: "lmstudio",
+          model: "qwen4-35b-a3b",
+        },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
 });

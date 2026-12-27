@@ -92,6 +92,7 @@ export const ANTHROPIC_MODELS = [
   "claude-opus-5-5",
 ] as const;
 export const DEFAULT_GO_MODEL = "deepseek-v4.1-flash";
+export const DEFAULT_LMSTUDIO_MODEL = "qwen4-35b-a3b";
 
 const ROUTING_POLICY = {
   fallbackOn: ["rate_limited", "provider_unavailable", "timeout"],
@@ -622,7 +623,7 @@ export function buildSecurityQuickPicks(
     );
   }
   if (configuredProviderIds.has("lmstudio")) {
-    const lmModel = settings.ai.lmstudioModel ?? "qwen4-35b-a3b";
+    const lmModel = settings.ai.lmstudioModel?.trim() || DEFAULT_LMSTUDIO_MODEL;
     picks.push({
       id: "lmstudio-local",
       label: lmModel,
@@ -735,7 +736,7 @@ export function createSecurityAiRouter(
     const openaiKey = secrets.openaiApiKey?.trim();
     const anthropicKey = secrets.anthropicApiKey?.trim();
     const lmstudioBaseURL = settings.ai.lmstudioBaseURL?.trim();
-    const lmstudioModel = settings.ai.lmstudioModel?.trim() || "qwen4-35b-a3b";
+    const lmstudioModel = settings.ai.lmstudioModel?.trim() || DEFAULT_LMSTUDIO_MODEL;
     const lmstudioApiKey = secrets.lmstudioApiKey?.trim();
     if (goKey) configuredProviderIds.add("opencode-go");
     if (openaiKey) configuredProviderIds.add("openai");

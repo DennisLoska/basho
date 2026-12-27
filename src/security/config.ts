@@ -103,6 +103,14 @@ function validateAiBaseURL(value: unknown, label: string): string {
   return url;
 }
 
+function normalizeLmStudioBaseURL(raw: string, label: string): string {
+  const valid = validateAiBaseURL(raw, label);
+  const parsed = new URL(valid);
+  const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = /\/v1$/i.test(trimmedPath) ? trimmedPath : `${trimmedPath}/v1`;
+  return validateAiBaseURL(parsed.toString(), label);
+}
+
 function validateModel(value: unknown, label: string): string {
   if (typeof value !== "string" || !value.trim()) {
     throw new Error(`Invalid ${label}: expected non-empty string`);
@@ -707,14 +715,13 @@ export function loadSecurityConfig(
       (home ? join(home, ".local", "share", "opencode", "auth.json") : undefined);
   }
 
-  const envLmStudioRaw = nonEmptyCredential(env.LMSTUDIO_BASE_URL) ?? nonEmptyCredential(env.LMSTUDIO_URL);
-  const normalizedLmStudioRaw = envLmStudioRaw
-    ? /\/v1\/?$/i.test(envLmStudioRaw)
-      ? envLmStudioRaw.replace(/\/+$/, "")
-      : `${envLmStudioRaw.replace(/\/+$/, "")}/v1`
-    : undefined;
-  const lmstudioBaseURL = normalizedLmStudioRaw
-    ? validateAiBaseURL(normalizedLmStudioRaw, "LMSTUDIO_BASE_URL")
+  const envLmStudioBaseURL = nonEmptyCredential(env.LMSTUDIO_BASE_URL);
+  const envLmStudioRaw = envLmStudioBaseURL ?? nonEmptyCredential(env.LMSTUDIO_URL);
+  const lmstudioBaseURL = envLmStudioRaw
+    ? normalizeLmStudioBaseURL(
+        envLmStudioRaw,
+        envLmStudioBaseURL !== undefined ? "LMSTUDIO_BASE_URL" : "LMSTUDIO_URL",
+      )
     : undefined;
   const envLmStudioModel = nonEmptyCredential(env.LMSTUDIO_MODEL);
   const lmstudioModel = envLmStudioModel
