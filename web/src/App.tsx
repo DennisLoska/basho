@@ -366,6 +366,7 @@ function AppContent(): JSX.Element {
         open={chatOpen()}
         onOpen={() => setChatOpen(true)}
         label="Open Security Auditor"
+        storageKey="basho-chat-launcher-pos"
       />
       <ChatSidebar
         open={chatDrawerOpen()}

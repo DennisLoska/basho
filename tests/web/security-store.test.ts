@@ -1880,7 +1880,7 @@ describe("web/src/stores/security hardening", () => {
     expect(appSource).toContain('headerActions={<ThemeSwitcher align="end" />}');
     expect(appSource).toContain('title="Security Auditor"');
 
-    // No hardcoded bottom-offset or 100dvh workarounds remain; handled natively by @pelen/kit@0.8.0.
+    // No hardcoded bottom-offset or 100dvh workarounds remain; handled natively by @pelen/kit@0.9.0.
     expect(appSource).not.toContain("safe-area-inset-bottom");
     expect(appSource).not.toContain("bottom-[calc(");
     expect(appSource).not.toContain("100dvh");
@@ -1889,6 +1889,8 @@ describe("web/src/stores/security hardening", () => {
     const chatLauncherMatch = appSource.match(/<ChatLauncher[\s\S]*?\/>/);
     expect(chatLauncherMatch).not.toBeNull();
     expect(chatLauncherMatch![0]).toContain('label="Open Security Auditor"');
+    expect(chatLauncherMatch![0]).toContain('storageKey="basho-chat-launcher-pos"');
+    expect(chatLauncherMatch![0]).not.toMatch(/\bdraggable=\{false\}/);
     expect(chatLauncherMatch![0]).not.toMatch(/\b(?:class|bottomOffset)=/);
     const chatSidebarMatch = appSource.match(/<ChatSidebar[\s\S]*?(?=<ChatPanel)/);
     expect(chatSidebarMatch).not.toBeNull();
