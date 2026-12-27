@@ -1832,17 +1832,47 @@ describe("web/src/stores/security hardening", () => {
     expect(customHeaderExists).toBe(false);
     expect(customMobileNavExists).toBe(false);
 
-    expect(appSource).toContain("<AppShell");
-    expect(appSource).toContain('layout="header"');
-    expect(appSource).toContain('mobileNav="bottom-bar"');
-    expect(appSource).toContain('navVariant="tabs"');
-    expect(appSource).toContain("fillViewport={isFullViewportView()}");
-    expect(appSource).toContain("link={AppLink}");
+    const appShellPropsMatch = appSource.match(/<AppShell[\s\S]*?(?=<Switch\b)/);
+    expect(appShellPropsMatch).not.toBeNull();
+    const appShellProps = appShellPropsMatch![0];
+    expect(appShellProps).toContain('layout="header"');
+    expect(appShellProps).toContain('mobileNav="bottom-bar"');
+    expect(appShellProps).toContain('navVariant="tabs"');
+    expect(appShellProps).toContain("fillViewport={isFullViewportView()}");
+    expect(appShellProps).toContain("link={AppLink}");
+    expect(appShellProps).toContain("nav={navItems()}");
+    expect(appShellProps).not.toContain("mobileNavItems");
     expect(appSource).toContain('src="/favicon.svg"');
+
+    // Verify exact 5-item nav order shared by desktop header (TopNav) and mobile bottom-bar (MobileBottomNav):
+    // 1. Resources (/), 2. Services (/services), 3. Chat (/chat), 4. Security (/security), 5. Settings (/settings).
+    const parseNavEntries = (block: string): Array<[string, string]> =>
+      Array.from(block.matchAll(/\{\s*href:\s*"([^"]+)",\s*label:\s*"([^"]+)"/g), (m) => [
+        m[1]!,
+        m[2]!,
+      ]);
+    const prefixMatch = appSource.match(/const STATIC_NAV_PREFIX\b[\s\S]*?=\s*\[([\s\S]*?)\];/);
+    const suffixMatch = appSource.match(/const STATIC_NAV_SUFFIX\b[\s\S]*?=\s*\[([\s\S]*?)\];/);
+    expect(prefixMatch).not.toBeNull();
+    expect(suffixMatch).not.toBeNull();
+    const prefixEntries = parseNavEntries(prefixMatch![1]!);
+    const suffixEntries = parseNavEntries(suffixMatch![1]!);
+    expect(appSource).toContain("return [...STATIC_NAV_PREFIX, securityItem, ...STATIC_NAV_SUFFIX];");
+    expect([...prefixEntries, ["/security", "Security"], ...suffixEntries]).toEqual([
+      ["/", "Resources"],
+      ["/services", "Services"],
+      ["/chat", "Chat"],
+      ["/security", "Security"],
+      ["/settings", "Settings"],
+    ]);
     expect(appSource).toContain('{ href: "/", label: "Resources", icon: IconCpu, match: "exact" }');
     expect(appSource).toContain('{ href: "/services", label: "Services", icon: IconServer, match: "exact" }');
-    expect(appSource).toContain('href: "/security"');
     expect(appSource).toContain('{ href: "/chat", label: "Chat", icon: IconMessage, match: "exact" }');
+    expect(appSource).toContain('href: "/security"');
+    expect(appSource).toContain('label: "Security"');
+    expect(appSource).toContain("icon: IconShield");
+    expect(appSource).toContain("const badge = activeSecurityBadge();");
+    expect(appSource).toContain("badge: (");
     expect(appSource).toContain('{ href: "/settings", label: "Settings", icon: IconSliders, match: "exact" }');
     expect(appSource).toContain("<SystemStatusStrip");
     expect(appSource).toContain('variant="compact"');
