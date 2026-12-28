@@ -36,26 +36,12 @@ export function ResourcesView(props: ResourcesViewProps): JSX.Element {
   };
 
   return (
-    <VStack gap="xl" class="mx-auto w-full max-w-7xl px-4 py-6 md:px-6">
+    <VStack gap="lg" class="mx-auto w-full max-w-7xl px-4 py-6 md:px-6">
       <PageHeader
-        title="Resources"
-        description={
-          <span class="inline-flex flex-wrap items-center gap-2">
-            <span>Real-time host CPU, memory, GPU, and physical storage telemetry.</span>
-            <Show when={snap()}>
-              {(s) => (
-                <Badge variant="outline" class="font-mono tabular-nums">
-                  {s().platform} · up {formatUptimeSec(s().uptimeSec)}
-                </Badge>
-              )}
-            </Show>
-            <Show when={props.demo}>
-              <Badge variant="info">Demo telemetry</Badge>
-            </Show>
-          </span>
-        }
-        actions={
-          <>
+        class="flex-row flex-wrap items-center justify-between gap-2 pb-3"
+        title={
+          <span class="inline-flex items-center gap-2">
+            <span>Resources</span>
             <Badge
               variant={
                 props.telemetry.paused()
@@ -71,25 +57,54 @@ export function ResourcesView(props: ResourcesViewProps): JSX.Element {
                   ? "Reconnecting"
                   : "Live"}
             </Badge>
+          </span>
+        }
+        description={
+          <span class="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span>Host telemetry</span>
+            <Show when={snap()}>
+              {(s) => (
+                <Badge variant="outline" class="font-mono text-[11px] tabular-nums">
+                  {s().platform} · up {formatUptimeSec(s().uptimeSec)}
+                </Badge>
+              )}
+            </Show>
+            <Show when={props.demo}>
+              <Badge variant="info">Demo</Badge>
+            </Show>
+          </span>
+        }
+        actions={
+          <>
             <Button
               variant="outline"
               size="sm"
+              touchTarget="compact"
+              class="px-2 sm:px-3"
+              aria-label={props.telemetry.paused() ? "Resume telemetry" : "Pause telemetry"}
+              title={props.telemetry.paused() ? "Resume" : "Pause"}
               onClick={() => props.telemetry.setPaused(!props.telemetry.paused())}
             >
               <Show when={props.telemetry.paused()} fallback={<IconPause size={14} />}>
                 <IconPlay size={14} />
               </Show>
-              <span>{props.telemetry.paused() ? "Resume" : "Pause"}</span>
+              <span class="hidden sm:inline">
+                {props.telemetry.paused() ? "Resume" : "Pause"}
+              </span>
             </Button>
             <Button
               variant="outline"
               size="sm"
+              touchTarget="compact"
+              class="px-2 sm:px-3"
+              aria-label="Refresh telemetry"
+              title="Refresh"
               onClick={() => {
                 void props.telemetry.refresh();
               }}
             >
               <IconRefresh size={14} />
-              <span>Refresh</span>
+              <span class="hidden sm:inline">Refresh</span>
             </Button>
           </>
         }
