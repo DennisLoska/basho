@@ -102,7 +102,13 @@ export const DEFAULT_GO_MODEL = "deepseek-v4.1-flash";
 export const DEFAULT_LMSTUDIO_MODEL = "qwen4-35b-a3b";
 
 const ROUTING_POLICY = {
-  fallbackOn: ["rate_limited", "provider_unavailable", "timeout"],
+  fallbackOn: [
+    "rate_limited",
+    "provider_unavailable",
+    "timeout",
+    "auth",
+    "unsupported_capability",
+  ],
   cooldownOn: ["rate_limited", "provider_unavailable"],
   retry: { maxRetries: 0, baseDelayMs: 250, maxDelayMs: 2_000 },
 } satisfies Partial<RoutingPolicy>;
@@ -555,9 +561,15 @@ async function normalizeError(
   }
   if (signal.aborted) return new AiProviderError("timeout", "AI provider request timed out");
   if (rateLimited) return new AiProviderError("rate_limited", "AI provider rate limited", hint);
+  const authFailed =
+    code === "auth" ||
+    (realFailures.length > 0 && realFailures.every((attempt) => attempt.code === "auth"));
   return new AiProviderError(
     "provider_unavailable",
-    redactSecrets("AI provider unavailable", secrets),
+    redactSecrets(
+      authFailed ? "AI provider authentication failed" : "AI provider unavailable",
+      secrets,
+    ),
   );
 }
 
@@ -961,12 +973,9 @@ export function createAiProviderClient(
             ? await config.resolveRouting()
             : undefined;
 
-          const registeredProviderIds = new Set(
-            providers.map((provider) => provider.id).filter((id): id is string => Boolean(id)),
-          );
           const dynamicOverride =
             dynamicRouting?.override &&
-            registeredProviderIds.has(dynamicRouting.override.provider) &&
+            configuredProviderIds.has(dynamicRouting.override.provider) &&
             (router.modelSettings?.allows(dynamicRouting.override) ?? true)
               ? dynamicRouting.override
               : undefined;

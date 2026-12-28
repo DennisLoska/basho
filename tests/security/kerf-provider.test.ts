@@ -3289,3 +3289,200 @@ test("rejects malformed Gemini :generateContent envelopes cleanly", async () => 
     calls: [],
   });
 });
+
+// ---------------------------------------------------------------------------
+// Auth and capability fallback handling
+// ---------------------------------------------------------------------------
+
+test("falls back to OpenAI when OpenCode Go returns 401 auth error without cooling Go", async () => {
+  const cooldowns = memoryCooldownStore();
+  const { fetcher, requests } = recordingFetch(({ url }) =>
+    hostOf(url) === "opencode.ai"
+      ? Response.json(
+          { error: { message: "invalid api key" } },
+          { status: 401 },
+        )
+      : openaiResponse('{"fallback":"openai-after-401"}'),
+  );
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns,
+  })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: '{"fallback":"openai-after-401"}',
+    calls: [],
+  });
+  expect(requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.openai.com",
+  ]);
+  expect(requests[1]!.body.model).toBe("gpt-6-luna");
+  expect(await cooldowns.list()).toEqual([]);
+});
+
+test("falls back through 403 and 401 auth errors from Go and OpenAI to Anthropic", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) => {
+    const host = hostOf(url);
+    if (host === "opencode.ai") {
+      return Response.json(
+        { error: { message: "forbidden key" } },
+        { status: 403 },
+      );
+    }
+    if (host === "api.openai.com") {
+      return Response.json(
+        { error: { message: "unauthorized key" } },
+        { status: 401 },
+      );
+    }
+    return anthropicResponse('{"fallback":"anthropic-after-auth"}');
+  });
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: '{"fallback":"anthropic-after-auth"}',
+    calls: [],
+  });
+  expect(requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.openai.com",
+    "api.anthropic.com",
+  ]);
+});
+
+test("falls back on auth errors along a saved subset ladder and from an explicit dynamic override", async () => {
+  // Saved subset ladder ["opencode-go", "anthropic"] skips un-listed openai and lands on anthropic.
+  const subsetFetch = recordingFetch(({ url }) =>
+    hostOf(url) === "opencode.ai"
+      ? Response.json({ error: { message: "bad go key" } }, { status: 401 })
+      : anthropicResponse('{"subset":"anthropic"}'),
+  );
+  const subsetClient = createAiProviderClient(settings(), SECRETS, {
+    fetcher: subsetFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+    resolveRouting: () => ({
+      ladder: [
+        { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+        { provider: "anthropic", model: "claude-haiku-5-5" },
+      ],
+    }),
+  })!;
+
+  expect(await subsetClient.complete(request())).toEqual({
+    content: '{"subset":"anthropic"}',
+    calls: [],
+  });
+  expect(subsetFetch.requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.anthropic.com",
+  ]);
+
+  // Explicit dynamic override on opencode-go falls back to openai on 401.
+  const overrideFetch = recordingFetch(({ url }) =>
+    hostOf(url) === "opencode.ai"
+      ? Response.json({ error: { message: "expired go key" } }, { status: 401 })
+      : openaiResponse('{"overrideFallback":"openai"}'),
+  );
+  const overrideClient = createAiProviderClient(settings(), SECRETS, {
+    fetcher: overrideFetch.fetcher,
+    cooldowns: memoryCooldownStore(),
+    resolveRouting: () => ({
+      override: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+    }),
+  })!;
+
+  expect(await overrideClient.complete(request())).toEqual({
+    content: '{"overrideFallback":"openai"}',
+    calls: [],
+  });
+  expect(overrideFetch.requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.openai.com",
+  ]);
+});
+
+test("falls back to next provider when primary returns unsupported_capability", async () => {
+  const { fetcher, requests } = recordingFetch(({ url }) =>
+    hostOf(url) === "opencode.ai"
+      ? Response.json(
+          {
+            error: {
+              code: "unsupported_parameter",
+              param: "prompt_cache_key",
+              message: "unsupported parameter",
+            },
+          },
+          { status: 400 },
+        )
+      : openaiResponse('{"fallback":"capability"}'),
+  );
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  expect(await client.complete(request())).toEqual({
+    content: '{"fallback":"capability"}',
+    calls: [],
+  });
+  expect(requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.openai.com",
+  ]);
+});
+
+test("fails cleanly without leaking secrets when every configured provider returns 401/403 auth errors", async () => {
+  const marker = "RAW_AUTH_BODY_LEAK_MARKER";
+  const { fetcher, requests } = recordingFetch(({ url }) =>
+    Response.json(
+      {
+        error: {
+          message: `Auth failed for ${SECRETS.aiKey} ${SECRETS.openaiApiKey} ${SECRETS.anthropicApiKey} ${marker}`,
+          authorization: `Bearer ${SECRETS.aiKey}`,
+        },
+      },
+      { status: hostOf(url) === "api.anthropic.com" ? 403 : 401 },
+    ),
+  );
+
+  const client = createAiProviderClient(settings(), SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  })!;
+
+  const error = await captureFailure(() => client.complete(request()));
+  expect(error).toBeInstanceOf(AiProviderError);
+  const providerError = error as AiProviderError;
+  expect(providerError.reason).toBe("provider_unavailable");
+  expect(providerError.message).toBe("AI provider authentication failed");
+  expect(requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.openai.com",
+    "api.anthropic.com",
+  ]);
+
+  const surface = [
+    providerError.message,
+    providerError.stack ?? "",
+    JSON.stringify(providerError),
+  ].join("\n");
+  for (const secret of [
+    SECRETS.aiKey,
+    SECRETS.openaiApiKey,
+    SECRETS.anthropicApiKey,
+    marker,
+  ]) {
+    expect(surface).not.toContain(secret);
+  }
+  expect((providerError as { cause?: unknown }).cause).toBeUndefined();
+  expect(Object.getOwnPropertyNames(providerError)).not.toContain("response");
+  expect(Object.getOwnPropertyNames(providerError)).not.toContain("body");
+  expect(Object.getOwnPropertyNames(providerError)).not.toContain("headers");
+});
