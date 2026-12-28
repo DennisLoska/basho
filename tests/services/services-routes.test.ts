@@ -434,4 +434,91 @@ describe("POST /api/services/:id/restart security, allowlist, and demo behavior"
       await runtime.stop();
     }
   });
+
+  test("POST /api/services/:id/start and /stop enforce auth, block basho self-control, and invalidate cache", async () => {
+    const actions: Array<{ unit: string; action: string }> = [];
+    let invalidateCalls = 0;
+    const runtime = createDemoSecurityRuntime();
+    const auth = createSecurityAuth();
+
+    const app = createApp({
+      runtime,
+      auth,
+      peer: () => LOOPBACK_PEER,
+      demo: false,
+      getServiceConfigs: () => FIXTURE_CONFIGS,
+      servicesResolver: {
+        async resolve() {
+          return {
+            services: [],
+            tailscale: { available: false, magicDnsHost: null },
+          };
+        },
+        invalidate() {
+          invalidateCalls += 1;
+        },
+      },
+      controlSystemdUnit: async (unit, action) => {
+        actions.push({ unit, action });
+        return { ok: true, unit };
+      },
+    });
+
+    try {
+      const { cookie, csrf } = await fetchCsrfSession(app);
+
+      const startRes = await app.request(`${LOCAL_ORIGIN}/api/services/art-attack/start`, {
+        method: "POST",
+        headers: {
+          origin: LOCAL_ORIGIN,
+          cookie,
+          "x-csrf-token": csrf,
+          accept: "application/json",
+        },
+      });
+      expect(startRes.status).toBe(200);
+      expect(await startRes.json()).toMatchObject({
+        ok: true,
+        id: "art-attack",
+        unit: "art-attack-ui.service",
+        action: "start",
+      });
+
+      const stopRes = await app.request(`${LOCAL_ORIGIN}/api/services/art-attack/stop`, {
+        method: "POST",
+        headers: {
+          origin: LOCAL_ORIGIN,
+          cookie,
+          "x-csrf-token": csrf,
+          accept: "application/json",
+        },
+      });
+      expect(stopRes.status).toBe(200);
+      expect(await stopRes.json()).toMatchObject({
+        ok: true,
+        id: "art-attack",
+        unit: "art-attack-ui.service",
+        action: "stop",
+      });
+
+      const stopSelf = await app.request(`${LOCAL_ORIGIN}/api/services/basho/stop`, {
+        method: "POST",
+        headers: {
+          origin: LOCAL_ORIGIN,
+          cookie,
+          "x-csrf-token": csrf,
+          accept: "application/json",
+        },
+      });
+      expect(stopSelf.status).toBe(403);
+
+      expect(actions).toEqual([
+        { unit: "art-attack-ui.service", action: "start" },
+        { unit: "art-attack-ui.service", action: "stop" },
+      ]);
+      expect(invalidateCalls).toBe(2);
+    } finally {
+      await runtime.stop();
+    }
+  });
 });

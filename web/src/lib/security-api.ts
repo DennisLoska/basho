@@ -4,6 +4,7 @@ import type {
   SecurityPromptResponseDto,
   SecuritySessionDto,
   SecurityViewDto,
+  ServiceLifecycleAction,
   ServiceRestartResponseDto,
   ServicesResponseDto,
 } from "./types";
@@ -42,12 +43,13 @@ export async function fetchServices(forceRefresh = false): Promise<ServicesRespo
   return (await res.json()) as ServicesResponseDto;
 }
 
-export async function restartService(
+export async function controlService(
   id: string,
+  action: ServiceLifecycleAction,
   fetchImpl: typeof fetch = fetch,
   signal?: AbortSignal,
 ): Promise<ApiResult<ServiceRestartResponseDto>> {
-  const res = await fetchImpl(`/api/services/${encodeURIComponent(id)}/restart`, {
+  const res = await fetchImpl(`/api/services/${encodeURIComponent(id)}/${action}`, {
     method: "POST",
     credentials: "same-origin",
     headers: { Accept: "application/json" },
@@ -55,6 +57,14 @@ export async function restartService(
   });
   const data = await parseJsonSafe<ServiceRestartResponseDto>(res);
   return { status: res.status, ok: res.ok, data };
+}
+
+export async function restartService(
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<ApiResult<ServiceRestartResponseDto>> {
+  return controlService(id, "restart", fetchImpl, signal);
 }
 
 export async function fetchSecuritySession(signal?: AbortSignal): Promise<SecuritySessionDto> {

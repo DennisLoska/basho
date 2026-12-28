@@ -17,6 +17,7 @@ import { createServicesResolver, type ServicesResolver } from "../services/resol
 import {
   createSystemdController,
   type RestartUnitResult,
+  type ServiceLifecycleAction,
 } from "../services/systemd";
 
 export interface SecurityDotState {
@@ -34,6 +35,10 @@ export interface PagesRouterOptions {
   getServiceConfigs?: () => ServiceConfigEntry[];
   servicesResolver?: ServicesResolver;
   restartSystemdUnit?: (unit: string) => Promise<RestartUnitResult>;
+  controlSystemdUnit?: (
+    unit: string,
+    action: ServiceLifecycleAction,
+  ) => Promise<RestartUnitResult>;
 }
 
 const FALLBACK_SPA_HTML = `<!doctype html>
@@ -105,19 +110,26 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
   const app = new Hono();
   const loadSpaHtml = createSpaHtmlLoader(options.clientDistDir);
   const getConfigs = options.getServiceConfigs ?? getAllServiceConfigs;
-  const systemdController = options.restartSystemdUnit
-    ? null
-    : createSystemdController();
-  const restartSystemdUnit =
-    options.restartSystemdUnit ??
-    ((unit: string) => systemdController!.restartUnit(unit));
+  const systemdController =
+    options.controlSystemdUnit || options.restartSystemdUnit
+      ? null
+      : createSystemdController();
+  const controlSystemdUnit =
+    options.controlSystemdUnit ??
+    ((unit: string, action: ServiceLifecycleAction) => {
+      if (action === "restart" && options.restartSystemdUnit) {
+        return options.restartSystemdUnit(unit);
+      }
+      const ctrl = systemdController ?? createSystemdController();
+      return ctrl.controlUnit(unit, action);
+    });
   const resolver =
     options.servicesResolver ??
     createServicesResolver({
       getConfigs,
     });
   const resolvePeer = options.peer ?? (() => undefined);
-  const inFlightRestarts = new Set<string>();
+  const inFlightActions = new Set<string>();
 
   app.get("/api/services", async (c) => {
     c.header("Cache-Control", "no-store");
@@ -160,12 +172,18 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
     );
   });
 
-  app.post("/api/services/:id/restart", async (c) => {
+  const ACTION_PAST_TENSE: Record<ServiceLifecycleAction, string> = {
+    start: "Started",
+    stop: "Stopped",
+    restart: "Restarted",
+  };
+
+  const handleServiceAction = async (c: Context, action: ServiceLifecycleAction) => {
     c.header("Cache-Control", "no-store");
     const auth = options.auth;
     if (!auth) {
       return c.json(
-        { ok: false, error: "Service restart endpoint is not authorized." },
+        { ok: false, error: `Service ${action} endpoint is not authorized.` },
         403,
       );
     }
@@ -181,7 +199,7 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
       );
     }
 
-    const id = c.req.param("id");
+    const id = c.req.param("id") ?? "";
     if (!isValidServiceId(id)) {
       return c.json({ ok: false, error: "Invalid service identifier." }, 400);
     }
@@ -204,7 +222,7 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
       }
       if (isSelfProtectedUnit(demoService.systemdUnit) || !demoService.restartable) {
         return c.json(
-          { ok: false, error: "Restarting this service is not permitted." },
+          { ok: false, error: `Running ${action} on this service is not permitted.` },
           403,
         );
       }
@@ -213,7 +231,8 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
           ok: true,
           id: demoService.id,
           unit: demoService.systemdUnit,
-          message: `Demo mode: simulated restart for ${demoService.name} (${demoService.systemdUnit}).`,
+          action,
+          message: `Demo mode: simulated ${action} for ${demoService.name} (${demoService.systemdUnit}).`,
           demo: true,
           csrfToken: csrf?.token ?? null,
         },
@@ -239,21 +258,21 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
     }
     if (isSelfProtectedUnit(configEntry.systemdUnit)) {
       return c.json(
-        { ok: false, error: "Restarting Basho itself is not permitted." },
+        { ok: false, error: "Controlling Basho itself is not permitted." },
         403,
       );
     }
 
-    if (inFlightRestarts.has(id)) {
+    if (inFlightActions.has(id)) {
       return c.json(
-        { ok: false, error: "Restart already in progress for this service." },
+        { ok: false, error: "A service action is already in progress for this service." },
         409,
       );
     }
 
-    inFlightRestarts.add(id);
+    inFlightActions.add(id);
     try {
-      const result = await restartSystemdUnit(configEntry.systemdUnit);
+      const result = await controlSystemdUnit(configEntry.systemdUnit, action);
       if (!result.ok) {
         const status =
           result.code === "forbidden_unit"
@@ -281,15 +300,20 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
           ok: true,
           id: configEntry.id,
           unit: configEntry.systemdUnit,
-          message: `Restarted ${configEntry.name} (${configEntry.systemdUnit}).`,
+          action,
+          message: `${ACTION_PAST_TENSE[action]} ${configEntry.name} (${configEntry.systemdUnit}).`,
           csrfToken: csrf?.token ?? null,
         },
         200,
       );
     } finally {
-      inFlightRestarts.delete(id);
+      inFlightActions.delete(id);
     }
-  });
+  };
+
+  app.post("/api/services/:id/start", (c) => handleServiceAction(c, "start"));
+  app.post("/api/services/:id/stop", (c) => handleServiceAction(c, "stop"));
+  app.post("/api/services/:id/restart", (c) => handleServiceAction(c, "restart"));
 
   app.get("/", (c) => renderSpaResponse(c, loadSpaHtml));
   app.get("/services", (c) => renderSpaResponse(c, loadSpaHtml));

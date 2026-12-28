@@ -20,9 +20,11 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconExternalLink,
+  IconPlay,
   IconRefresh,
   IconSearch,
   IconServer,
+  IconSquare,
   Input,
   MetricCard,
   PageHeader,
@@ -44,8 +46,8 @@ import {
   resolveDisplayUrl,
   resolveIpUrl,
 } from "../lib/format";
-import { fetchServices, restartService } from "../lib/security-api";
-import type { ServiceEntryDto } from "../lib/types";
+import { controlService, fetchServices } from "../lib/security-api";
+import type { ServiceEntryDto, ServiceLifecycleAction } from "../lib/types";
 import type { SecurityStore } from "../stores/security";
 
 export interface ServicesViewProps {
@@ -96,7 +98,9 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
   const [searchQuery, setSearchQuery] = createSignal("");
   const [statusFilter, setStatusFilter] = createSignal<string>("all");
   const [stoppedOpen, setStoppedOpen] = createSignal(false);
-  const [restartingIds, setRestartingIds] = createSignal<ReadonlySet<string>>(new Set());
+  const [busyActionById, setBusyActionById] = createSignal<
+    Record<string, ServiceLifecycleAction>
+  >({});
   const [feedbackById, setFeedbackById] = createSignal<Record<string, CardFeedback>>({});
 
   let loadSeq = 0;
@@ -136,31 +140,38 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
     return props.security.canMutate();
   };
 
-  const restartDisabledReason = (entry: ServiceEntryDto): string | undefined => {
-    if (!entry.id) return "Service has no restart identifier.";
+  const actionDisabledReason = (
+    entry: ServiceEntryDto,
+    action: ServiceLifecycleAction,
+  ): string | undefined => {
+    if (!entry.id) return "Service has no control identifier.";
     if (!entry.restartable) {
-      return "Restart is unavailable for this service.";
+      return `${action[0]!.toUpperCase()}${action.slice(1)} is unavailable for this service.`;
     }
     if (!canMutate()) {
       const session = props.security?.session();
       if (session?.tokenConfigured && !session.authenticated) {
-        return "Sign in under Security to restart services.";
+        return `Sign in under Security to ${action} services.`;
       }
-      return "Restart requires a local or authenticated session.";
+      return `${action[0]!.toUpperCase()}${action.slice(1)} requires a local or authenticated session.`;
     }
     return undefined;
   };
 
-  const handleRestart = async (entry: ServiceEntryDto) => {
+  const handleServiceAction = async (
+    entry: ServiceEntryDto,
+    action: ServiceLifecycleAction,
+  ) => {
     const id = entry.id;
-    if (!id || !entry.systemdUnit || !entry.restartable) return;
-    if (restartingIds().has(id)) return;
+    if (!id || !entry.restartable) return;
+    if (busyActionById()[id]) return;
 
-    setRestartingIds((prev) => {
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
+    const pastTense =
+      action === "start" ? "Started" : action === "stop" ? "Stopped" : "Restarted";
+    const actionLabel =
+      action === "start" ? "Start" : action === "stop" ? "Stop" : "Restart";
+
+    setBusyActionById((prev) => ({ ...prev, [id]: action }));
     setFeedbackById((prev) => {
       const next = { ...prev };
       delete next[id];
@@ -169,31 +180,30 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
 
     try {
       const fetchImpl = props.authorizedFetch ?? fetch;
-      const result = await restartService(id, fetchImpl);
+      const result = await controlService(id, action, fetchImpl);
       if (disposed) return;
 
       if (result.ok && result.data?.ok) {
-        const msg =
-          result.data.message ?? `Restarted ${entry.name} (${entry.systemdUnit}).`;
+        const msg = result.data.message ?? `${pastTense} ${entry.name}.`;
         setFeedbackById((prev) => ({
           ...prev,
           [id]: { tone: "success", message: msg },
         }));
         toast({
-          title: `Restarted ${entry.name}`,
+          title: `${pastTense} ${entry.name}`,
           description: msg,
           variant: "success",
         });
         await load(true);
       } else {
         const errMsg =
-          result.data?.error ?? `Restart failed (HTTP ${result.status}).`;
+          result.data?.error ?? `${actionLabel} failed (HTTP ${result.status}).`;
         setFeedbackById((prev) => ({
           ...prev,
           [id]: { tone: "error", message: errMsg },
         }));
         toast({
-          title: `Restart failed for ${entry.name}`,
+          title: `${actionLabel} failed for ${entry.name}`,
           description: errMsg,
           variant: "destructive",
         });
@@ -201,21 +211,23 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
     } catch (err) {
       if (disposed) return;
       const errMsg =
-        err instanceof Error ? err.message : "Network error while restarting service.";
+        err instanceof Error
+          ? err.message
+          : `Network error while trying to ${action} service.`;
       setFeedbackById((prev) => ({
         ...prev,
         [id]: { tone: "error", message: errMsg },
       }));
       toast({
-        title: `Restart failed for ${entry.name}`,
+        title: `${actionLabel} failed for ${entry.name}`,
         description: errMsg,
         variant: "destructive",
       });
     } finally {
       if (!disposed) {
-        setRestartingIds((prev) => {
-          const next = new Set(prev);
-          next.delete(id);
+        setBusyActionById((prev) => {
+          const next = { ...prev };
+          delete next[id];
           return next;
         });
       }
@@ -292,11 +304,74 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
     return "Monitored services and live endpoint health.";
   });
 
+  const renderActionButtons = (item: PreparedService): JSX.Element => {
+    const entry = item.entry;
+    const busyAction = () => (item.id ? busyActionById()[item.id] : undefined);
+    const isBusy = () => Boolean(busyAction());
+
+    return (
+      <Show
+        when={item.online}
+        fallback={
+          <Button
+            variant="outline"
+            size="sm"
+            loading={busyAction() === "start"}
+            disabled={isBusy() || Boolean(actionDisabledReason(entry, "start"))}
+            title={actionDisabledReason(entry, "start") ?? `Start ${entry.name}`}
+            aria-label={`Start ${entry.name}`}
+            onClick={() => {
+              void handleServiceAction(entry, "start");
+            }}
+          >
+            <Show when={busyAction() !== "start"}>
+              <IconPlay size={13} />
+            </Show>
+            <span>{busyAction() === "start" ? "Starting..." : "Start"}</span>
+          </Button>
+        }
+      >
+        <div class="inline-flex items-center justify-end gap-1.5">
+          <Button
+            variant="outline"
+            size="sm"
+            loading={busyAction() === "restart"}
+            disabled={isBusy() || Boolean(actionDisabledReason(entry, "restart"))}
+            title={actionDisabledReason(entry, "restart") ?? `Restart ${entry.name}`}
+            aria-label={`Restart ${entry.name}`}
+            onClick={() => {
+              void handleServiceAction(entry, "restart");
+            }}
+          >
+            <Show when={busyAction() !== "restart"}>
+              <IconRefresh size={13} />
+            </Show>
+            <span>{busyAction() === "restart" ? "Restarting..." : "Restart"}</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            loading={busyAction() === "stop"}
+            disabled={isBusy() || Boolean(actionDisabledReason(entry, "stop"))}
+            title={actionDisabledReason(entry, "stop") ?? `Stop ${entry.name}`}
+            aria-label={`Stop ${entry.name}`}
+            onClick={() => {
+              void handleServiceAction(entry, "stop");
+            }}
+          >
+            <Show when={busyAction() !== "stop"}>
+              <IconSquare size={12} />
+            </Show>
+            <span>{busyAction() === "stop" ? "Stopping..." : "Stop"}</span>
+          </Button>
+        </div>
+      </Show>
+    );
+  };
+
   const renderCard = (item: PreparedService, muted = false): JSX.Element => {
     const entry = item.entry;
-    const isRestarting = () => Boolean(item.id && restartingIds().has(item.id));
     const feedback = () => (item.id ? feedbackById()[item.id] : undefined);
-    const disabledReason = () => restartDisabledReason(entry);
 
     return (
       <Card
@@ -393,22 +468,7 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
 
         <Show when={entry.restartable}>
           <CardFooter class="flex items-center justify-end gap-2 pt-2">
-            <Button
-              variant="outline"
-              size="sm"
-              loading={isRestarting()}
-              disabled={isRestarting() || Boolean(disabledReason())}
-              title={disabledReason() ?? `Restart ${entry.name}`}
-              aria-label={`Restart ${entry.name}`}
-              onClick={() => {
-                void handleRestart(entry);
-              }}
-            >
-              <Show when={!isRestarting()}>
-                <IconRefresh size={13} />
-              </Show>
-              <span>{isRestarting() ? "Restarting..." : "Restart"}</span>
-            </Button>
+            {renderActionButtons(item)}
           </CardFooter>
         </Show>
       </Card>
@@ -421,9 +481,7 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
     showActionColumn = false,
   ): JSX.Element => {
     const entry = item.entry;
-    const isRestarting = () => Boolean(item.id && restartingIds().has(item.id));
     const feedback = () => (item.id ? feedbackById()[item.id] : undefined);
-    const disabledReason = () => restartDisabledReason(entry);
 
     return (
       <TableRow class={muted ? "opacity-80 transition-opacity hover:opacity-100" : undefined}>
@@ -517,24 +575,7 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
 
         <Show when={showActionColumn}>
           <TableCell class="whitespace-nowrap text-right align-middle">
-            <Show when={entry.restartable}>
-              <Button
-                variant="outline"
-                size="sm"
-                loading={isRestarting()}
-                disabled={isRestarting() || Boolean(disabledReason())}
-                title={disabledReason() ?? `Restart ${entry.name}`}
-                aria-label={`Restart ${entry.name}`}
-                onClick={() => {
-                  void handleRestart(entry);
-                }}
-              >
-                <Show when={!isRestarting()}>
-                  <IconRefresh size={13} />
-                </Show>
-                <span>{isRestarting() ? "Restarting..." : "Restart"}</span>
-              </Button>
-            </Show>
+            <Show when={entry.restartable}>{renderActionButtons(item)}</Show>
           </TableCell>
         </Show>
       </TableRow>
