@@ -13,6 +13,10 @@ import {
   type ServiceEntry,
   type ServicesTailscaleInfo,
 } from "../services/registry";
+import {
+  createProcessServiceController,
+  type ProcessServiceController,
+} from "../services/process-manager";
 import { createServicesResolver, type ServicesResolver } from "../services/resolver";
 import {
   createSystemdController,
@@ -39,6 +43,7 @@ export interface PagesRouterOptions {
     unit: string,
     action: ServiceLifecycleAction,
   ) => Promise<RestartUnitResult>;
+  processController?: ProcessServiceController;
 }
 
 const FALLBACK_SPA_HTML = `<!doctype html>
@@ -123,6 +128,8 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
       const ctrl = systemdController ?? createSystemdController();
       return ctrl.controlUnit(unit, action);
     });
+  const processController =
+    options.processController ?? createProcessServiceController();
   const resolver =
     options.servicesResolver ??
     createServicesResolver({
@@ -244,19 +251,22 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
     if (!configEntry) {
       return c.json({ ok: false, error: "Unknown service." }, 404);
     }
-    if (!configEntry.systemdUnit) {
+
+    const hasSystemd = Boolean(configEntry.systemdUnit);
+    const hasCommand = Boolean(configEntry.command && configEntry.command.length > 0);
+    if (!hasSystemd && !hasCommand) {
       return c.json(
-        { ok: false, error: "Service is not managed by systemd." },
+        { ok: false, error: "Service has no systemd unit or command configured." },
         400,
       );
     }
-    if (!isValidUserServiceUnit(configEntry.systemdUnit)) {
+    if (hasSystemd && !isValidUserServiceUnit(configEntry.systemdUnit!)) {
       return c.json(
         { ok: false, error: "Configured systemd unit is invalid." },
         403,
       );
     }
-    if (isSelfProtectedUnit(configEntry.systemdUnit)) {
+    if (hasSystemd && isSelfProtectedUnit(configEntry.systemdUnit!)) {
       return c.json(
         { ok: false, error: "Controlling Basho itself is not permitted." },
         403,
@@ -272,22 +282,59 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
 
     inFlightActions.add(id);
     try {
-      const result = await controlSystemdUnit(configEntry.systemdUnit, action);
-      if (!result.ok) {
+      if (hasSystemd) {
+        const result = await controlSystemdUnit(configEntry.systemdUnit!, action);
+        if (result.ok) {
+          resolver.invalidate();
+          return c.json(
+            {
+              ok: true,
+              id: configEntry.id,
+              unit: configEntry.systemdUnit,
+              action,
+              message: `${ACTION_PAST_TENSE[action]} ${configEntry.name} (${configEntry.systemdUnit}).`,
+              csrfToken: csrf?.token ?? null,
+            },
+            200,
+          );
+        }
+        // If systemd is unavailable on this host and a direct command fallback exists, use it.
+        if (!(result.code === "unavailable" && hasCommand)) {
+          const status =
+            result.code === "forbidden_unit"
+              ? 403
+              : result.code === "invalid_unit"
+                ? 400
+                : result.code === "timeout"
+                  ? 504
+                  : result.code === "unavailable"
+                    ? 503
+                    : 502;
+          return c.json(
+            {
+              ok: false,
+              error: result.error,
+              csrfToken: csrf?.token ?? null,
+            },
+            status,
+          );
+        }
+      }
+
+      const procResult = await processController.control(configEntry, action);
+      if (!procResult.ok) {
         const status =
-          result.code === "forbidden_unit"
-            ? 403
-            : result.code === "invalid_unit"
-              ? 400
-              : result.code === "timeout"
+          procResult.code === "invalid_command"
+            ? 400
+            : procResult.code === "not_running"
+              ? 409
+              : procResult.code === "timeout"
                 ? 504
-                : result.code === "unavailable"
-                  ? 503
-                  : 502;
+                : 502;
         return c.json(
           {
             ok: false,
-            error: result.error,
+            error: procResult.error,
             csrfToken: csrf?.token ?? null,
           },
           status,
@@ -299,9 +346,8 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
         {
           ok: true,
           id: configEntry.id,
-          unit: configEntry.systemdUnit,
           action,
-          message: `${ACTION_PAST_TENSE[action]} ${configEntry.name} (${configEntry.systemdUnit}).`,
+          message: `${ACTION_PAST_TENSE[action]} ${configEntry.name}.`,
           csrfToken: csrf?.token ?? null,
         },
         200,

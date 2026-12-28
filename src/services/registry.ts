@@ -25,6 +25,9 @@ export interface ServiceConfigEntry {
   probeTitleMatch?: string;
   publicUrl?: string;
   systemdUnit?: string;
+  command?: string[];
+  stopCommand?: string[];
+  cwd?: string;
 }
 
 export interface ServiceEntry {
@@ -77,6 +80,28 @@ export function isValidUserServiceUnit(unit: string): boolean {
 
 export function isSelfProtectedUnit(unit: string): boolean {
   return typeof unit === "string" && SELF_PROTECTED_UNIT_PATTERN.test(unit.trim());
+}
+
+export function isValidCommandArgv(raw: unknown): raw is string[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 32) return false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const arg = raw[i];
+    if (typeof arg !== "string" || arg.length > 1024 || arg.includes("\0")) {
+      return false;
+    }
+    if (i === 0 && arg.trim().length === 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isValidServiceCwd(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 1024) return false;
+  if (trimmed.includes("\0") || /[\r\n]/.test(trimmed)) return false;
+  return true;
 }
 
 function isLoopbackIpv4(ip: string): boolean {
@@ -229,6 +254,30 @@ export function parseServiceConfigs(raw: unknown): ServiceConfigEntry[] {
       systemdUnit = record.systemdUnit.trim();
     }
 
+    let command: string[] | undefined;
+    if (record.command !== undefined) {
+      if (!isValidCommandArgv(record.command)) {
+        continue;
+      }
+      command = record.command.map((arg, idx) => (idx === 0 ? arg.trim() : arg));
+    }
+
+    let stopCommand: string[] | undefined;
+    if (record.stopCommand !== undefined) {
+      if (!isValidCommandArgv(record.stopCommand)) {
+        continue;
+      }
+      stopCommand = record.stopCommand.map((arg, idx) => (idx === 0 ? arg.trim() : arg));
+    }
+
+    let cwd: string | undefined;
+    if (record.cwd !== undefined) {
+      if (!isValidServiceCwd(record.cwd)) {
+        continue;
+      }
+      cwd = record.cwd.trim();
+    }
+
     const icon =
       typeof record.icon === "string" && record.icon.trim().length > 0
         ? record.icon.trim()
@@ -256,6 +305,9 @@ export function parseServiceConfigs(raw: unknown): ServiceConfigEntry[] {
       ...(probeTitleMatch ? { probeTitleMatch } : {}),
       ...(publicUrl ? { publicUrl } : {}),
       ...(systemdUnit ? { systemdUnit } : {}),
+      ...(command ? { command } : {}),
+      ...(stopCommand ? { stopCommand } : {}),
+      ...(cwd ? { cwd } : {}),
     });
   }
 
