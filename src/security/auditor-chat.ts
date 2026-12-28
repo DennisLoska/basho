@@ -44,6 +44,7 @@ import {
   createSystemTools,
   type SystemToolsDeps,
 } from "./chat-tools/system-tools";
+import { getDemoServices } from "./demo";
 import type { SecurityRuntime, SecurityView } from "./runtime";
 import type { Evidence, Facts } from "./types";
 
@@ -660,72 +661,127 @@ function extractMessageText(message: Message | undefined): string {
     .join("\n");
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function resolveDemoServiceTarget(raw: string): string | null {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return null;
+  for (const svc of getDemoServices()) {
+    const id = svc.id?.toLowerCase();
+    if (!id) continue;
+    if (normalized === id || normalized === svc.name.toLowerCase()) {
+      return id;
+    }
+  }
+  return null;
+}
+
+function matchKnownDemoServiceInText(text: string): string | null {
+  const lower = text.toLowerCase();
+  for (const svc of getDemoServices()) {
+    const id = svc.id?.toLowerCase();
+    if (!id) continue;
+    const name = svc.name.toLowerCase();
+    if (
+      new RegExp(`\\b${escapeRegExp(id)}\\b`, "i").test(lower) ||
+      new RegExp(`\\b${escapeRegExp(name)}\\b`, "i").test(lower)
+    ) {
+      return id;
+    }
+  }
+  return null;
+}
+
 function chooseDemoToolCall(userPrompt: string, availableTools: readonly string[]): ToolCall | null {
   const pick = (name: string, args: Record<string, unknown> = {}): ToolCall | null =>
     availableTools.includes(name)
       ? { id: `demo-call-${crypto.randomUUID().slice(0, 8)}`, name, arguments: JSON.stringify(args) }
       : null;
 
-  const controlMatch = userPrompt.match(
-    /\b(start|stop|restart)\s+(?:the\s+)?(?:service\s+)?([a-z0-9][a-z0-9-]{0,63})\b/i,
-  );
-  if (controlMatch) {
-    const action = controlMatch[1]!.toLowerCase();
-    const candidate = controlMatch[2]!.toLowerCase();
-    const ignoredTargets = new Set([
-      "scan",
-      "scans",
-      "audit",
-      "lockdown",
-      "containment",
-      "all",
-      "my",
-      "the",
-      "a",
-      "an",
-      "this",
-      "that",
-    ]);
-    if (!ignoredTargets.has(candidate)) {
-      return pick("control_service", { id: candidate, action });
+  const explicitControlStopWords = new Set([
+    "the",
+    "a",
+    "an",
+    "this",
+    "that",
+    "my",
+    "any",
+    "all",
+  ]);
+  const explicitControl =
+    userPrompt.match(
+      /\b(start|stop|restart)\s+(?:the\s+)?service\s+([a-z0-9][a-z0-9-]{0,63})\b/i,
+    ) ??
+    userPrompt.match(
+      /\b(start|stop|restart)\s+(?:the\s+)?([a-z0-9][a-z0-9-]{0,63})\s+service\b/i,
+    );
+  if (
+    explicitControl &&
+    !explicitControlStopWords.has(explicitControl[2]!.toLowerCase())
+  ) {
+    const action = explicitControl[1]!.toLowerCase();
+    const rawTarget = explicitControl[2]!.toLowerCase();
+    const resolved = resolveDemoServiceTarget(rawTarget) ?? rawTarget;
+    return pick("control_service", { id: resolved, action });
+  }
+
+  const actionMatch = userPrompt.match(/\b(start|stop|restart)\s+(?:the\s+)?(.+)/i);
+  if (actionMatch) {
+    const action = actionMatch[1]!.toLowerCase();
+    const rest = actionMatch[2]!.trim().toLowerCase();
+    for (const svc of getDemoServices()) {
+      const id = svc.id?.toLowerCase();
+      if (!id) continue;
+      const name = svc.name.toLowerCase();
+      if (
+        new RegExp(`^${escapeRegExp(id)}(?:\\b|$)`, "i").test(rest) ||
+        new RegExp(`^${escapeRegExp(name)}(?:\\b|$)`, "i").test(rest)
+      ) {
+        return pick("control_service", { id, action });
+      }
     }
   }
 
-  const logNonServices = new Set([
-    "security",
-    "ssh",
-    "ufw",
-    "firewall",
-    "event",
-    "events",
-    "recent",
-    "audit",
-    "journal",
-    "service",
-    "services",
+  const explicitServiceLogs =
+    userPrompt.match(
+      /\blogs?\s+(?:for|of)\s+(?:the\s+)?service\s+([a-z0-9][a-z0-9-]{0,63})\b/i,
+    ) ??
+    userPrompt.match(
+      /\blogs?\s+(?:for|of)\s+(?:the\s+)?([a-z0-9][a-z0-9-]{0,63})\s+service\b/i,
+    ) ??
+    userPrompt.match(/\b([a-z0-9][a-z0-9-]{0,63})\s+service\s+logs?\b/i);
+  const explicitLogVerbStopWords = new Set([
+    "show",
+    "get",
+    "check",
+    "read",
+    "view",
+    "list",
     "the",
+    "a",
+    "an",
     "all",
+    "my",
   ]);
-  const logsForMatch = userPrompt.match(
-    /\blogs?\s+(?:for|of)\s+(?:the\s+)?(?:service\s+)?([a-z0-9][a-z0-9-]{0,63})\b/i,
-  );
-  const serviceBeforeLogs = userPrompt.match(
-    /\b([a-z0-9][a-z0-9-]{0,63})\s+(?:service\s+)?logs?\b/i,
-  );
   if (
-    /\b(service\s+logs?|journalctl)\b/i.test(userPrompt) ||
-    (logsForMatch?.[1] && !logNonServices.has(logsForMatch[1].toLowerCase())) ||
-    (serviceBeforeLogs?.[1] && !logNonServices.has(serviceBeforeLogs[1].toLowerCase()))
+    explicitServiceLogs?.[1] &&
+    !explicitLogVerbStopWords.has(explicitServiceLogs[1].toLowerCase())
   ) {
-    const candidate =
-      (logsForMatch?.[1] && !logNonServices.has(logsForMatch[1].toLowerCase())
-        ? logsForMatch[1]
-        : undefined) ??
-      (serviceBeforeLogs?.[1] && !logNonServices.has(serviceBeforeLogs[1].toLowerCase())
-        ? serviceBeforeLogs[1]
-        : undefined) ??
-      "comfyui";
-    return pick("get_service_logs", { id: candidate.toLowerCase(), lines: 20 });
+    const rawId = explicitServiceLogs[1].toLowerCase();
+    const resolved = resolveDemoServiceTarget(rawId) ?? rawId;
+    return pick("get_service_logs", { id: resolved, lines: 20 });
+  }
+
+  if (/\b(logs?|journalctl)\b/i.test(userPrompt)) {
+    const knownDemoId = matchKnownDemoServiceInText(userPrompt);
+    if (knownDemoId) {
+      return pick("get_service_logs", { id: knownDemoId, lines: 20 });
+    }
+    if (/\b(service\s+logs?|journalctl)\b/i.test(userPrompt)) {
+      return pick("get_service_logs", { id: "comfyui", lines: 20 });
+    }
   }
 
   if (

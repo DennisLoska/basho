@@ -719,6 +719,7 @@ describe("chat-tools/services-tools", () => {
       "art-attack-ui.service",
       "-n",
       "100",
+      "--reverse",
       "--no-pager",
       "--output=short-iso",
     ]);
@@ -727,6 +728,9 @@ describe("chat-tools/services-tools", () => {
     expect(joined).not.toContain("tok_live_secret123");
     expect(joined).not.toContain("super-secret-token-xyz");
     expect(joined).toContain("[redacted]");
+    // Chronological order restored after reversing journalctl --reverse output
+    expect(res.lines[0]).toContain("Config value");
+    expect(res.lines[res.lines.length - 1]).toContain("Boot complete");
 
     // Output exceeding 16 KiB is cleanly capped and flagged truncated
     const [, , getHugeLogs] = createServicesTools({
@@ -744,6 +748,7 @@ describe("chat-tools/services-tools", () => {
     expect(capped.ok).toBe(true);
     expect(capped.truncated).toBe(true);
     expect(Buffer.byteLength(capped.lines.join("\n"), "utf8")).toBeLessThanOrEqual(16 * 1024);
+    expect(capped.lines.every((line) => line.length === 120)).toBe(true);
 
     // Demo mode returns synthetic logs without running journalctl
     let demoRanJournal = false;
@@ -763,6 +768,175 @@ describe("chat-tools/services-tools", () => {
     expect(demoLogs.demo).toBe(true);
     expect(demoLogs.unit).toBe("comfyui.service");
     expect(demoLogs.lines).toHaveLength(3);
+  });
+
+  test("F1 regression: get_service_logs uses --reverse, drops severed trailing line on truncation, and restores chronological order", async () => {
+    // 1. Bounded truncation inside get_service_logs drops severed oldest line and keeps newest lines in chronological order
+    const newestLines: string[] = [];
+    for (let i = 200; i >= 1; i -= 1) {
+      newestLines.push(
+        `2026-12-28T22:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}+0000 flux art-attack[101]: entry-${String(i).padStart(3, "0")} ${"x".repeat(120)}`,
+      );
+    }
+    const [, , getServiceLogs] = createServicesTools({
+      getServiceConfigs: () => FIXTURE_CONFIGS,
+      runJournalctl: async (args) => {
+        expect(args).toContain("--reverse");
+        return {
+          ok: true,
+          stdout: `${newestLines.join("\n")}\n`,
+        };
+      },
+    });
+
+    const boundedRes = await getServiceLogs.execute({ id: "art-attack", lines: 100 }, "operator");
+    expect(boundedRes.ok).toBe(true);
+    if (!boundedRes.ok) throw new Error("expected ok");
+    expect(boundedRes.truncated).toBe(true);
+    expect(boundedRes.lines.length).toBeGreaterThan(10);
+    // Newest entry (entry-200) must be preserved and placed LAST (chronological order)
+    expect(boundedRes.lines[boundedRes.lines.length - 1]).toContain("entry-200");
+    // Oldest surviving entry must precede the newest entry chronologically
+    expect(boundedRes.lines[0]).not.toContain("entry-200");
+    // Every surviving line must be complete (never severed mid-payload)
+    expect(boundedRes.lines.every((line) => line.endsWith("x".repeat(120)))).toBe(true);
+
+    // 2. When runJournalctl itself reports outcome.truncated with an unterminated trailing line, drop that partial line
+    const [, , getStreamTruncatedLogs] = createServicesTools({
+      getServiceConfigs: () => FIXTURE_CONFIGS,
+      runJournalctl: async () => ({
+        ok: true,
+        truncated: true,
+        stdout: [
+          "2026-12-28T22:03:00+0000 flux art-attack[101]: newest",
+          "2026-12-28T22:02:00+0000 flux art-attack[101]: middle",
+          "2026-12-28T22:01:00+0000 flux art-attack[101]: partial_severed_tok",
+        ].join("\n"),
+      }),
+    });
+
+    const streamRes = await getStreamTruncatedLogs.execute({ id: "art-attack" }, "operator");
+    expect(streamRes.ok).toBe(true);
+    if (!streamRes.ok) throw new Error("expected ok");
+    expect(streamRes.truncated).toBe(true);
+    expect(streamRes.lines).toEqual([
+      "2026-12-28T22:02:00+0000 flux art-attack[101]: middle",
+      "2026-12-28T22:03:00+0000 flux art-attack[101]: newest",
+    ]);
+  });
+
+  test("F2 regression: get_service_logs redacts secrets BEFORE 16 KiB stdout truncation and BEFORE 180-char stderr slicing", async () => {
+    // 1. Stdout: custom secret straddling the 16 KiB boundary must be redacted before truncateUtf8
+    const straddlingSecret = "BOUNDARY_SECRET_TOKEN_ALPHA_OMEGA_9876543210";
+    const fillerLine = `2026-12-28T22:05:00+0000 flux art-attack[101]: ${"z".repeat(100)}\n`;
+    const repeatCount = Math.floor((16 * 1024 - 80) / Buffer.byteLength(fillerLine, "utf8"));
+    const prefix = fillerLine.repeat(repeatCount);
+    const straddleLine = `2026-12-28T22:01:00+0000 flux art-attack[101]: prefix ${straddlingSecret} suffix\n`;
+    expect(Buffer.byteLength(prefix, "utf8")).toBeLessThan(16 * 1024);
+    expect(Buffer.byteLength(prefix + straddleLine, "utf8")).toBeGreaterThan(16 * 1024);
+
+    const [, , getStdoutBoundaryLogs] = createServicesTools({
+      getServiceConfigs: () => FIXTURE_CONFIGS,
+      redactError: (msg) => msg.replaceAll(straddlingSecret, "[redacted]"),
+      runJournalctl: async () => ({
+        ok: true,
+        stdout: `${prefix}${straddleLine}2026-12-28T22:00:00+0000 flux art-attack[101]: older\n`,
+      }),
+    });
+
+    const outRes = await getStdoutBoundaryLogs.execute({ id: "art-attack" }, "operator");
+    expect(outRes.ok).toBe(true);
+    if (!outRes.ok) throw new Error("expected ok");
+    const outJoined = outRes.lines.join("\n");
+    expect(outJoined).not.toContain("BOUNDARY_SECRET");
+    expect(outJoined).not.toContain("ALPHA_OMEGA");
+
+    // 2. Stderr: secret straddling the 180-char slice boundary must be redacted BEFORE .slice(0, 180)
+    const stderrSecret = "STDERR_SECRET_ACROSS_180_BOUNDARY_XYZ999";
+    const stderrPadding = "e".repeat(165);
+    const [, , getStderrBoundaryLogs] = createServicesTools({
+      getServiceConfigs: () => FIXTURE_CONFIGS,
+      redactError: (msg) => msg.replaceAll(stderrSecret, "[redacted]"),
+      runJournalctl: async () => ({
+        ok: false,
+        stdout: "",
+        stderr: `${stderrPadding} ${stderrSecret} trailing`,
+      }),
+    });
+
+    const errRes = await getStderrBoundaryLogs.execute({ id: "art-attack" }, "operator");
+    expect(errRes.ok).toBe(false);
+    if (errRes.ok) throw new Error("expected failure");
+    expect(errRes.error).not.toContain("STDERR_SECRET");
+    expect(errRes.error).toContain("[redacted]");
+  });
+
+  test("F3 regression: get_service_logs scrubs third-party secrets (URIs, cookies, KV/query params, token prefixes, PEM blocks)", async () => {
+    const rawLogs = [
+      "2026-12-28T22:10:09+0000 flux svc[1]: Connected postgres://admin:dbPass99@db.local:5432/prod",
+      "2026-12-28T22:10:08+0000 flux svc[1]: Redis redis://:redisSecret88@127.0.0.1:6379/0",
+      "2026-12-28T22:10:07+0000 flux svc[1]: Set-Cookie: sid=super_session_cookie_123; HttpOnly; Secure",
+      "2026-12-28T22:10:06+0000 flux svc[1]: Cookie: auth_cookie=cookie_val_456; prefs=dark",
+      '2026-12-28T22:10:05+0000 flux svc[1]: {"Set-Cookie": "json_sid=secret777", "status": 200}',
+      "2026-12-28T22:10:04+0000 flux svc[1]: GET /hook?api_key=queryKey123&access_token=accTok456&page=1",
+      '2026-12-28T22:10:03+0000 flux svc[1]: {"password": "myPassword!", "client_secret": "cliSec789", "refresh_token": "refTok321"}',
+      "2026-12-28T22:10:03+0000 flux svc[1]: env passwd=passVal11 secret=secVal22 token=tokVal33 apikey=apiVal44 private_key=privVal55",
+      "2026-12-28T22:10:02+0000 flux svc[1]: Keys sk-proj-abcdefghijklmnop1234 ghp_1234567890abcdefghij gho_abcdefghij1234567890 github_pat_11ABC_1234567890 tskey-auth-k1234567890-abcdef AIzaSyB1234567890abcdef123456 xoxb-1234567890-abcdefghij",
+      "2026-12-28T22:10:01+0000 flux svc[1]: -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAs3cr3tK3yM4t3r14l\n-----END RSA PRIVATE KEY-----",
+      "2026-12-28T22:10:00+0000 flux svc[1]: -----END EC PRIVATE KEY-----",
+      "2026-12-28T22:10:00+0000 flux svc[1]: MHcCAQEEIReversedPemSecretBody999",
+      "2026-12-28T22:10:00+0000 flux svc[1]: -----BEGIN EC PRIVATE KEY-----",
+      "2026-12-28T22:10:00+0000 flux svc[1]: Normal line on /dev/nvme0n1 disk-0 ready",
+    ].join("\n");
+
+    const [, , getServiceLogs] = createServicesTools({
+      getServiceConfigs: () => FIXTURE_CONFIGS,
+      runJournalctl: async () => ({
+        ok: true,
+        stdout: `${rawLogs}\n`,
+      }),
+    });
+
+    const res = await getServiceLogs.execute({ id: "art-attack" }, "operator");
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error("expected ok");
+    const joined = res.lines.join("\n");
+
+    for (const leaked of [
+      "dbPass99",
+      "redisSecret88",
+      "super_session_cookie_123",
+      "cookie_val_456",
+      "secret777",
+      "queryKey123",
+      "accTok456",
+      "myPassword!",
+      "cliSec789",
+      "refTok321",
+      "passVal11",
+      "secVal22",
+      "tokVal33",
+      "apiVal44",
+      "privVal55",
+      "sk-proj-abcdefghijklmnop1234",
+      "ghp_1234567890abcdefghij",
+      "gho_abcdefghij1234567890",
+      "github_pat_11ABC_1234567890",
+      "tskey-auth-k1234567890-abcdef",
+      "AIzaSyB1234567890abcdef123456",
+      "xoxb-1234567890-abcdefghij",
+      "MIIEpAIBAAKCAQEAs3cr3tK3yM4t3r14l",
+      "MHcCAQEEIReversedPemSecretBody999",
+    ]) {
+      expect(joined).not.toContain(leaked);
+    }
+
+    // Non-secret structure remains intact
+    expect(joined).toContain("postgres://[redacted]@db.local:5432/prod");
+    expect(joined).toContain("redis://[redacted]@127.0.0.1:6379/0");
+    expect(joined).toContain('"status": 200');
+    expect(joined).toContain("&page=1");
+    expect(joined).toContain("Normal line on /dev/nvme0n1 disk-0 ready");
   });
 
   test("control_service prevents concurrent duplicate actions on the same service ID", async () => {
@@ -1150,6 +1324,36 @@ describe("Security Auditor agent registration, guardrails, and /api/chat integra
       expect(netSse).toContain("lab-node-01.example.ts.net");
       expect(netSse).toContain("workstation-01");
       expect(netSse).toContain('"type":"done"');
+
+      // F4 regressions: general log/security prompts must NOT hijack into get_service_logs or control_service
+      const showLogsSse = await sendChatPrompt(app, authHeaders, "Show logs");
+      expect(showLogsSse).toContain("list_recent_events");
+      expect(showLogsSse).not.toContain("get_service_logs");
+
+      const authLogsSse = await sendChatPrompt(app, authHeaders, "Check auth logs");
+      expect(authLogsSse).toContain("list_recent_events");
+      expect(authLogsSse).not.toContain("get_service_logs");
+
+      const stopBruteSse = await sendChatPrompt(app, authHeaders, "How do I stop brute force attacks?");
+      expect(stopBruteSse).toContain("list_recent_events");
+      expect(stopBruteSse).not.toContain("control_service");
+
+      const stopSshSse = await sendChatPrompt(app, authHeaders, "Stop ssh attacks");
+      expect(stopSshSse).toContain("list_recent_events");
+      expect(stopSshSse).not.toContain("control_service");
+
+      const blockBruteSse = await sendChatPrompt(app, authHeaders, "How do I stop and block brute force attacks?");
+      expect(blockBruteSse).toContain("list_containment");
+      expect(blockBruteSse).not.toContain("control_service");
+
+      // Explicit demo service names/IDs and "service <id>" still route to get_service_logs / control_service
+      const ntfyLogsSse = await sendChatPrompt(app, authHeaders, "Show Ntfy Alerts logs");
+      expect(ntfyLogsSse).toContain("get_service_logs");
+      expect(ntfyLogsSse).toContain("ntfy.service");
+
+      const explicitSvcRestartSse = await sendChatPrompt(app, authHeaders, "Restart service ollama");
+      expect(explicitSvcRestartSse).toContain("control_service");
+      expect(explicitSvcRestartSse).toContain("ollama.service");
     } finally {
       await runtime.stop();
     }

@@ -64,9 +64,69 @@ function isServiceAction(value: unknown): value is ServiceLifecycleAction {
   return value === "start" || value === "stop" || value === "restart";
 }
 
+const SENSITIVE_PARAM_KEYS =
+  "(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key)";
+
+const PEM_PRIVATE_KEY_CLOSED_FORWARD_PATTERN =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+
+const PEM_PRIVATE_KEY_CLOSED_REVERSE_PATTERN =
+  /-----END [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g;
+
+const PEM_PRIVATE_KEY_OPEN_FORWARD_PATTERN =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
+
+const PEM_PRIVATE_KEY_OPEN_REVERSE_PATTERN =
+  /-----END [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
+
+const CREDENTIALED_URI_PATTERN =
+  /\b([a-zA-Z][a-zA-Z0-9+.-]{1,20}:\/\/)([^\s/@"'<>]*):([^\s/@"'<>]+)@/g;
+
+const QUOTED_COOKIE_PATTERN =
+  /(["'](?:set-)?cookie["']\s*:\s*)(["'])([^"'\r\n]*)\2/gi;
+
+const HEADER_COOKIE_PATTERN =
+  /\b((?:set-)?cookie\s*[:=]\s*)(?!\[redacted\])([^\r\n]+)/gi;
+
+const QUOTED_SENSITIVE_PARAM_PATTERN = new RegExp(
+  `(["']?\\b${SENSITIVE_PARAM_KEYS}["']?\\s*[:=]\\s*)(["'])(?!\\[redacted\\])([^"'\\r\\n]+)\\2`,
+  "gi",
+);
+
+const UNQUOTED_SENSITIVE_PARAM_PATTERN = new RegExp(
+  `(\\b${SENSITIVE_PARAM_KEYS}\\s*[:=]\\s*)(?!\\[redacted\\])([^\\s&"'\\r\\n,;}]+)`,
+  "gi",
+);
+
+const COMMON_SECRET_PREFIX_PATTERN =
+  /\b(?:sk-[A-Za-z0-9_-]{12,}|gh[po]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|tskey-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[0-9A-Za-z-]{10,})\b/g;
+
+function scrubLogSecrets(text: string): string {
+  if (!text) return text;
+  let result = text;
+  result = result.replace(PEM_PRIVATE_KEY_CLOSED_FORWARD_PATTERN, "[redacted]");
+  result = result.replace(PEM_PRIVATE_KEY_CLOSED_REVERSE_PATTERN, "[redacted]");
+  result = result.replace(PEM_PRIVATE_KEY_OPEN_FORWARD_PATTERN, "[redacted]");
+  result = result.replace(PEM_PRIVATE_KEY_OPEN_REVERSE_PATTERN, "[redacted]");
+  result = result.replace(CREDENTIALED_URI_PATTERN, "$1[redacted]@");
+  result = result.replace(QUOTED_COOKIE_PATTERN, "$1$2[redacted]$2");
+  result = result.replace(HEADER_COOKIE_PATTERN, "$1[redacted]");
+  result = result.replace(QUOTED_SENSITIVE_PARAM_PATTERN, "$1$2[redacted]$2");
+  result = result.replace(UNQUOTED_SENSITIVE_PARAM_PATTERN, "$1[redacted]");
+  result = result.replace(COMMON_SECRET_PREFIX_PATTERN, "[redacted]");
+  return result;
+}
+
 function sanitizeText(text: string, redactError?: (message: string) => string): string {
   const afterCustom = redactError ? redactError(text) : text;
-  return redactSecrets(afterCustom, {});
+  const afterBasho = redactSecrets(afterCustom, {});
+  return scrubLogSecrets(afterBasho);
+}
+
+function dropIncompleteTrailingLine(text: string): string {
+  if (!text || text.endsWith("\n")) return text;
+  const lastNewline = text.lastIndexOf("\n");
+  return lastNewline === -1 ? "" : text.slice(0, lastNewline + 1);
 }
 
 export function getDemoServiceLogs(
@@ -561,6 +621,7 @@ export function createServicesTools(deps: ServicesToolsDeps = {}) {
         unit,
         "-n",
         String(requestedLines),
+        "--reverse",
         "--no-pager",
         "--output=short-iso",
       ]);
@@ -586,12 +647,13 @@ export function createServicesTools(deps: ServicesToolsDeps = {}) {
         };
       }
       if (!outcome.ok) {
-        const stderrLine = (outcome.stderr ?? "")
+        const sanitizedStderr = sanitizeText(outcome.stderr ?? "", deps.redactError);
+        const stderrLine = sanitizedStderr
           .split(/\r?\n/)
           .map((line) => line.trim())
           .find((line) => line.length > 0);
         const safeErr = stderrLine
-          ? sanitizeText(stderrLine.slice(0, 180), deps.redactError)
+          ? stderrLine.slice(0, 180)
           : "journalctl returned an error.";
         return {
           ok: false,
@@ -603,12 +665,20 @@ export function createServicesTools(deps: ServicesToolsDeps = {}) {
         };
       }
 
-      const bounded = truncateUtf8(outcome.stdout, MAX_JOURNAL_OUTPUT_BYTES);
-      const sanitized = sanitizeText(bounded.text, deps.redactError);
-      const lines = sanitized
+      const completeRaw = outcome.truncated
+        ? dropIncompleteTrailingLine(outcome.stdout)
+        : outcome.stdout;
+      const sanitized = sanitizeText(completeRaw, deps.redactError);
+      const bounded = truncateUtf8(sanitized, MAX_JOURNAL_OUTPUT_BYTES);
+      const truncated = Boolean(outcome.truncated || bounded.truncated);
+      const finalText = bounded.truncated
+        ? dropIncompleteTrailingLine(bounded.text)
+        : bounded.text;
+      const lines = finalText
         .split(/\r?\n/)
         .map((line) => line.trimEnd())
-        .filter((line) => line.length > 0);
+        .filter((line) => line.length > 0)
+        .reverse();
 
       return {
         ok: true,
@@ -617,7 +687,7 @@ export function createServicesTools(deps: ServicesToolsDeps = {}) {
         unit,
         requestedLines,
         lineCount: lines.length,
-        truncated: Boolean(outcome.truncated || bounded.truncated),
+        truncated,
         demo: false,
         lines,
       };
