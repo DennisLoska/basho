@@ -36,6 +36,7 @@ import {
   isSafeHttpUrl,
   partitionServices,
   resolveDisplayUrl,
+  resolveIpUrl,
   serviceUrlSourceLabel,
   systemdStateVariant,
 } from "../lib/format";
@@ -59,6 +60,7 @@ interface PreparedService {
   entry: ServiceEntryDto;
   displayUrl: string;
   safeUrl: boolean;
+  ipUrl: string | null;
   localMeta: string;
   online: boolean;
 }
@@ -71,6 +73,7 @@ function matchesSearch(item: PreparedService, rawQuery: string): boolean {
     item.entry.description,
     item.entry.systemdUnit ?? "",
     item.displayUrl,
+    item.ipUrl ?? "",
     item.localMeta,
     item.entry.port ? String(item.entry.port) : "",
     item.entry.category ?? "",
@@ -240,12 +243,14 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
     return services().map((entry, idx) => {
       const displayUrl = resolveDisplayUrl(entry, host);
       const safeUrl = isSafeHttpUrl(displayUrl);
+      const ipUrl = resolveIpUrl(entry, host);
       return {
         key: entry.id ?? `${entry.url}#${idx}`,
         id: entry.id,
         entry,
         displayUrl,
         safeUrl,
+        ipUrl,
         localMeta: formatLocalMetadata(entry),
         online: entry.online === true,
       };
@@ -385,6 +390,24 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
                 <IconExternalLink size={12} class="shrink-0" />
               </a>
             </Show>
+            <Show when={item.ipUrl && item.ipUrl !== item.displayUrl ? item.ipUrl : undefined}>
+              {(ipUrl) => (
+                <div class="flex min-w-0 items-center gap-1.5 border-t border-border/50 pt-1.5">
+                  <Badge variant="outline" class="shrink-0 px-1.5 py-0 text-[10px]">
+                    IP
+                  </Badge>
+                  <a
+                    href={ipUrl()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-muted-foreground hover:text-primary hover:underline"
+                  >
+                    <span class="truncate">{ipUrl()}</span>
+                    <IconExternalLink size={11} class="shrink-0" />
+                  </a>
+                </div>
+              )}
+            </Show>
           </div>
 
           <Show when={entry.systemdUnit}>
@@ -416,23 +439,8 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
           </Show>
         </CardContent>
 
-        <CardFooter class="flex items-center justify-between gap-2 pt-2">
-          <Show
-            when={item.safeUrl}
-            fallback={<span class="text-xs text-muted-foreground">Unavailable</span>}
-          >
-            <a
-              href={item.displayUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              class="inline-flex h-8 items-center gap-1.5 rounded-md border border-input bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <span>Open</span>
-              <IconExternalLink size={12} />
-            </a>
-          </Show>
-
-          <Show when={entry.systemdUnit}>
+        <Show when={entry.systemdUnit}>
+          <CardFooter class="flex items-center justify-end gap-2 pt-2">
             <Button
               variant="outline"
               size="sm"
@@ -449,8 +457,8 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
               </Show>
               <span>{isRestarting() ? "Restarting..." : "Restart"}</span>
             </Button>
-          </Show>
-        </CardFooter>
+          </CardFooter>
+        </Show>
       </Card>
     );
   };

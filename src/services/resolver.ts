@@ -205,6 +205,9 @@ export function createServicesResolver(
 
         const localUrl = matchedUrl ?? candidates[0] ?? `http://127.0.0.1:${config.port}`;
         const activePort = (matchedUrl ? extractPortFromUrl(matchedUrl) : null) ?? config.port;
+        const ipUrl = tailscale.tailscaleIpv4
+          ? `http://${tailscale.tailscaleIpv4}:${activePort}`
+          : undefined;
         const resolved = resolveServiceUrl({
           port: activePort,
           localUrl,
@@ -241,6 +244,7 @@ export function createServicesResolver(
           optional: config.optional,
           port: activePort,
           localUrl,
+          ...(ipUrl ? { ipUrl } : {}),
           ...(config.publicUrl ? { publicUrl: config.publicUrl } : {}),
           ...(resolved.tailscaleServeUrl
             ? { tailscaleServeUrl: resolved.tailscaleServeUrl }

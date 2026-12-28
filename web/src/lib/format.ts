@@ -399,6 +399,13 @@ export function resolveDisplayUrl(svc: ServiceEntryDto, windowHostname: string):
   return svc.url;
 }
 
+export function resolveIpUrl(svc: ServiceEntryDto, windowHostname: string): string | null {
+  const raw = svc.ipUrl ?? svc.localUrl;
+  if (!raw) return null;
+  const resolved = rewriteServiceUrl(raw, windowHostname);
+  return isSafeHttpUrl(resolved) ? resolved : null;
+}
+
 export function formatLocalMetadata(svc: ServiceEntryDto): string {
   if (svc.localUrl) {
     try {

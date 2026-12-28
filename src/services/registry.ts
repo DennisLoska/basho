@@ -38,6 +38,7 @@ export interface ServiceEntry {
   optional?: boolean;
   port?: number;
   localUrl?: string;
+  ipUrl?: string;
   publicUrl?: string;
   tailscaleServeUrl?: string;
   online?: boolean;

@@ -68,6 +68,7 @@ export interface ServiceEntryDto {
   optional?: boolean;
   port?: number;
   localUrl?: string;
+  ipUrl?: string;
   publicUrl?: string;
   tailscaleServeUrl?: string;
   online?: boolean;
