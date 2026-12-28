@@ -5,6 +5,7 @@ import {
   formatLocalMetadata,
   partitionServices,
   resolveDisplayUrl,
+  resolveIpUrl,
   serviceUrlSourceLabel,
   systemdStateVariant,
 } from "../../web/src/lib/format";
@@ -142,6 +143,33 @@ describe("web/src/lib/format service helpers", () => {
         description: "Studio UI",
       }),
     ).toBe("127.0.0.1:3006");
+
+    expect(
+      resolveIpUrl(
+        {
+          name: "Art-Attack",
+          url: "https://node-a.example.ts.net:3443",
+          urlSource: "tailscale-serve",
+          ipUrl: "http://100.64.10.5:3006",
+          localUrl: "http://127.0.0.1:3006",
+          description: "Studio UI",
+        },
+        "node-a.example.ts.net",
+      ),
+    ).toBe("http://100.64.10.5:3006");
+
+    expect(
+      resolveIpUrl(
+        {
+          name: "Fallback",
+          url: "http://127.0.0.1:3010",
+          urlSource: "local",
+          localUrl: "http://127.0.0.1:3010",
+          description: "Local fallback",
+        },
+        "192.168.1.50",
+      ),
+    ).toBe("http://192.168.1.50:3010");
   });
 });
 
