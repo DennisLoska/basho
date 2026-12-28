@@ -1878,7 +1878,7 @@ describe("web/src/stores/security hardening", () => {
     expect(appSource).toContain('variant="compact"');
     expect(appSource).toContain('class="hidden xl:inline-flex"');
     expect(appSource).toContain('headerActions={<ThemeSwitcher align="end" />}');
-    expect(appSource).toContain('title="Security Auditor"');
+    expect(appSource).toContain('title="Basho Assistant"');
 
     // No hardcoded bottom-offset or 100dvh workarounds remain; handled natively by @pelen/kit@0.9.0.
     expect(appSource).not.toContain("safe-area-inset-bottom");
@@ -1888,7 +1888,7 @@ describe("web/src/stores/security hardening", () => {
     expect(appSource).not.toContain("./components/MobileBottomNav");
     const chatLauncherMatch = appSource.match(/<ChatLauncher[\s\S]*?\/>/);
     expect(chatLauncherMatch).not.toBeNull();
-    expect(chatLauncherMatch![0]).toContain('label="Open Security Auditor"');
+    expect(chatLauncherMatch![0]).toContain('label="Open Basho Assistant"');
     expect(chatLauncherMatch![0]).toContain('storageKey="basho-chat-launcher-pos"');
     expect(chatLauncherMatch![0]).not.toMatch(/\bdraggable=\{false\}/);
     expect(chatLauncherMatch![0]).not.toMatch(/\b(?:class|bottomOffset)=/);
@@ -2528,5 +2528,61 @@ describe("web/src/stores/security hardening", () => {
     expect(chatSrc).toContain("props.voice.composerVoice()");
     expect(chatSrc).toContain("cancelActiveVoice()");
     expect(chatSrc).not.toContain('props.voice.state() !== "idle"');
+  });
+
+  test("ChatView, App, and SecurityView expose Basho Assistant identity and full-stack starter prompts", async () => {
+    const [chatSrc, appSrc, securitySrc] = await Promise.all([
+      Bun.file("web/src/views/ChatView.tsx").text(),
+      Bun.file("web/src/App.tsx").text(),
+      Bun.file("web/src/views/SecurityView.tsx").text(),
+    ]);
+
+    // Backwards-compatible AUDITOR_CHAT_SUGGESTIONS export with 6 starter prompts across all operational domains.
+    const suggestionsMatch = chatSrc.match(
+      /export const AUDITOR_CHAT_SUGGESTIONS:\s*string\[\]\s*=\s*\[([\s\S]*?)\];/,
+    );
+    expect(suggestionsMatch).not.toBeNull();
+    const suggestions = Array.from(
+      suggestionsMatch![1]!.matchAll(/"([^"]+)"/g),
+      (m) => m[1]!,
+    );
+    expect(suggestions).toHaveLength(6);
+    expect(suggestions.some((s) => /cpu|memory|os|performance/i.test(s))).toBe(true);
+    expect(suggestions.some((s) => /service/i.test(s) && /restart|status/i.test(s))).toBe(true);
+    expect(suggestions.some((s) => /tailscale/i.test(s) && /network|port|expos/i.test(s))).toBe(true);
+    expect(suggestions.some((s) => /security/i.test(s) && /finding|posture/i.test(s))).toBe(true);
+    expect(suggestions.some((s) => /firewall/i.test(s) && /containment|lease|proposal/i.test(s))).toBe(true);
+    expect(suggestions.some((s) => /setting|ai model/i.test(s) && /prompt/i.test(s))).toBe(true);
+
+    // ChatView empty state & composer copy.
+    expect(chatSrc).toContain("Ask Basho Assistant");
+    expect(chatSrc).toContain(
+      'placeholder: "Ask about system performance, services, Tailscale, security, firewall, or settings..."',
+    );
+    expect(chatSrc).toMatch(/system performance[\s\S]*services[\s\S]*Tailscale[\s\S]*security[\s\S]*firewall[\s\S]*(?:settings|prompt)/i);
+    expect(chatSrc).not.toContain("Ask the Security Auditor");
+    expect(chatSrc).not.toContain("\u2014");
+
+    // App drawer, launcher, and error toast copy.
+    expect(appSrc).toContain('title: "Basho chat error"');
+    expect(appSrc).toContain('label="Open Basho Assistant"');
+    expect(appSrc).toContain('title="Basho Assistant"');
+    expect(appSrc).toContain("Ask Basho Assistant");
+    expect(appSrc).toMatch(
+      /variant="drawer"[\s\S]*Ask Basho Assistant[\s\S]*system performance[\s\S]*services[\s\S]*Tailscale[\s\S]*security[\s\S]*firewall[\s\S]*(?:settings|prompt)/i,
+    );
+    expect(appSrc).toMatch(
+      /variant="drawer"[\s\S]*placeholder:\s*"Ask about [^"]*services[^"]*Tailscale[^"]*security[^"]*firewall[^"]*settings\.\.\."/i,
+    );
+    expect(appSrc).not.toContain("Security Auditor");
+    expect(appSrc).not.toContain("Auditor chat error");
+    expect(appSrc).not.toContain("\u2014");
+
+    // SecurityView keeps onOpenAuditorChat callback while using updated Assistant label.
+    expect(securitySrc).toContain("onOpenAuditorChat?: () => void;");
+    expect(securitySrc).toContain("onClick={() => props.onOpenAuditorChat?.()}");
+    expect(securitySrc).toContain("<span>Ask Assistant</span>");
+    expect(securitySrc).not.toContain("<span>Ask Auditor</span>");
+    expect(securitySrc).not.toContain("\u2014");
   });
 });

@@ -14,10 +14,12 @@ import {
 import { createChatSessionsApi } from "../lib/pelen-fetch";
 
 export const AUDITOR_CHAT_SUGGESTIONS: string[] = [
-  "Summarize the latest security findings and warnings",
-  "Which processes and ports are currently exposed?",
-  "Explain the AI investigation trail and verdict",
-  "Are there any pending containment proposals or active leases?",
+  "Check CPU, memory, GPU, disk, and OS performance",
+  "List services status and flag any that need a restart",
+  "Check Tailscale status and exposed network ports",
+  "Summarize latest security findings and posture",
+  "Show firewall status, containment leases, and proposals",
+  "Review security settings, AI model, and audit prompt",
 ];
 
 export interface ChatViewProps {
@@ -234,10 +236,10 @@ export function ChatView(props: ChatViewProps): JSX.Element {
             <div class="grid max-w-md justify-items-center gap-3">
               <IconShield size={32} class="text-primary" />
               <p class="text-xl font-semibold text-foreground">
-                Ask the Security Auditor
+                Ask Basho Assistant
               </p>
               <p class="text-sm text-muted-foreground">
-                Inspect findings, exposed ports, listening processes, warnings, and containment proposals
+                Inspect system performance, manage services, check Tailscale &amp; network exposure, review security &amp; firewall containment, and adjust settings or the audit prompt
                 {props.hostLabel ? ` on ${props.hostLabel}` : ""}.
               </p>
             </div>
@@ -247,7 +249,7 @@ export function ChatView(props: ChatViewProps): JSX.Element {
             ...(props.onComposerDraftChange ? { onInput: props.onComposerDraftChange } : {}),
             ...(props.voice ? { voice: props.voice.composerVoice() } : {}),
             disabled: selecting(),
-            placeholder: "Ask about findings, processes, warnings, exposure, or proposals...",
+            placeholder: "Ask about system performance, services, Tailscale, security, firewall, or settings...",
           }}
         />
       </div>

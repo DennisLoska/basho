@@ -63,6 +63,7 @@ Edit `config/services.json` to monitor and control any local service. Basho supp
 - **System Telemetry:** Live CPU (per-core matrix), RAM/swap, GPU (`systeminformation` + `nvidia-smi`), and physical disk I/O with LVM awareness streamed over SSE (`/api/system/stream`).
 - **Services:** Desktop single-row table and mobile card layout with live probing, search/status filters, collapsible optional dev services, and Start / Stop / Restart controls.
 - **Host Security:** 8-criterion posture checks, socket-to-firewall exposure matrix, journald/socket event triage, bounded read-only AI investigation via [`kerf`](https://github.com/DennisLoska/kerf), multi-channel alerts (`in-app`, `desktop`, `ntfy`, `discord`, `telegram`), and guardrailed containment (`monitor`, `approve`, `auto-lockdown`).
+- **Basho Assistant (Chat):** Full-stack host operations & security assistant (`/chat` and floating `ChatSidebar` drawer) powered by `@pelen/kit` with session persistence and voice input, supporting OS/system performance telemetry, service inspection & allowlisted lifecycle control, Tailscale & network status, security scans/findings/alerts, `DeadMansSwitch`-enforced firewall/containment actions, and security/AI/audit prompt settings adjustments.
 - **UI:** SolidJS + [`@pelen/kit`](https://github.com/DennisLoska/pelen) + Tailwind CSS v4 with 20 built-in themes.
 
 <details>
@@ -161,8 +162,8 @@ basho ALL=(root) NOPASSWD: /usr/local/libexec/basho-lockdown-helper status, \
 
 ## Architecture
 
-- **Backend (`src/`):** `src/main.ts`, `src/monitors/system.ts`, `src/routes/pages.ts`, `src/routes/security.ts`, `src/routes/system.ts`, `src/routes/sse.ts`, `src/routes/pelen.ts`, `src/services/` (`registry.ts`, `process-manager.ts`, `resolver.ts`, `systemd.ts`, `tailscale.ts`, `scanner.ts`), and `src/security/` (`ai-provider.ts`, `collector.ts`, `lockdown.ts`, `runtime.ts`, `store.ts`).
-- **Frontend (`web/`):** SolidJS + `@pelen/kit` SPA with `web/src/views/ResourcesView.tsx`, `web/src/views/ServicesView.tsx`, `web/src/views/SecurityView.tsx`, `web/src/views/SettingsView.tsx`, and `web/src/views/SecurityLoginView.tsx`.
+- **Backend (`src/`):** `src/main.ts`, `src/monitors/system.ts`, `src/routes/pages.ts`, `src/routes/security.ts`, `src/routes/system.ts`, `src/routes/sse.ts`, `src/routes/pelen.ts`, `src/services/` (`registry.ts`, `process-manager.ts`, `resolver.ts`, `systemd.ts`, `tailscale.ts`, `scanner.ts`), and `src/security/` (`ai-provider.ts`, `auditor-chat.ts`, `collector.ts`, `lockdown.ts`, `runtime.ts`, `store.ts`).
+- **Frontend (`web/`):** SolidJS + `@pelen/kit` SPA with `web/src/views/ResourcesView.tsx`, `web/src/views/ServicesView.tsx`, `web/src/views/ChatView.tsx`, `web/src/views/SecurityView.tsx`, `web/src/views/SettingsView.tsx`, and `web/src/views/SecurityLoginView.tsx`.
 - **Config & Scripts:** `config/services.json`, `config/security.json`, `scripts/basho-lockdown-helper.sh`.
 
 </details>

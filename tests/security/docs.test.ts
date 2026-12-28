@@ -210,3 +210,32 @@ test("demo screenshot metadata leaks no local paths, secrets, or hostnames", asy
     }
   }
 });
+
+test("README and GLOSSARY document Basho Assistant full-stack host operations and guardrails", async () => {
+  const [readme, glossary] = await Promise.all([
+    Bun.file("README.md").text(),
+    Bun.file("GLOSSARY.md").text(),
+  ]);
+
+  // README highlights Basho Assistant (Chat) across host operations & security capabilities.
+  expect(readme).toContain("**Basho Assistant (Chat):**");
+  expect(readme).toMatch(
+    /\*\*Basho Assistant \(Chat\):\*\*[^\n]*(?:system performance|OS)[^\n]*service[^\n]*Tailscale[^\n]*security[^\n]*DeadMansSwitch[^\n]*(?:settings|prompt)/i,
+  );
+  expect(readme).not.toContain("\u2014");
+
+  // GLOSSARY updates AuditorChat to reflect the guardrailed Host Operations & Security Assistant.
+  const auditorChatMatch = glossary.match(/\*\*AuditorChat\*\*:[\s\S]*?(?=\n\n\*\*|$)/);
+  expect(auditorChatMatch).not.toBeNull();
+  const auditorChatEntry = auditorChatMatch![0];
+  expect(auditorChatEntry).toContain("Basho Assistant");
+  expect(auditorChatEntry).toMatch(/Host Operations\s*&\s*Security Assistant/i);
+  expect(auditorChatEntry).toMatch(/OS|system performance/i);
+  expect(auditorChatEntry).toMatch(/service/i);
+  expect(auditorChatEntry).toMatch(/Tailscale/i);
+  expect(auditorChatEntry).toContain("DeadMansSwitch");
+  expect(auditorChatEntry).toMatch(/settings|AuditSystemPrompt|prompt/i);
+  expect(auditorChatEntry).toContain("AiAnalyst");
+  expect(auditorChatEntry).not.toContain("interactive, read-only conversational assistant");
+  expect(auditorChatEntry).not.toContain("\u2014");
+});

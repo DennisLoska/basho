@@ -184,7 +184,7 @@ export function SecurityView(props: SecurityViewProps): JSX.Element {
                 onClick={() => props.onOpenAuditorChat?.()}
               >
                 <IconMessage size={14} />
-                <span>Ask Auditor</span>
+                <span>Ask Assistant</span>
               </Button>
             </Show>
             <Button
