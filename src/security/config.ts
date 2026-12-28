@@ -444,6 +444,8 @@ function extractSecrets(
     aiKey: nonEmptyCredential(env.OPENCODE_API_KEY) ?? readOpencodeGoKey(authFile),
     openaiApiKey: nonEmptyCredential(env.OPENAI_API_KEY),
     anthropicApiKey: nonEmptyCredential(env.ANTHROPIC_API_KEY),
+    geminiApiKey:
+      nonEmptyCredential(env.GEMINI_API_KEY) ?? nonEmptyCredential(env.GOOGLE_API_KEY),
     lmstudioApiKey: nonEmptyCredential(env.LMSTUDIO_API_KEY),
     authToken: readSecret("BASHO_AUTH_TOKEN"),
     ntfyToken: readSecret("BASHO_NTFY_TOKEN"),
@@ -462,6 +464,7 @@ export function redactSecrets(text: string, secrets: SecuritySecrets): string {
     secrets.aiKey,
     secrets.openaiApiKey,
     secrets.anthropicApiKey,
+    secrets.geminiApiKey,
     secrets.lmstudioApiKey,
     secrets.authToken,
     secrets.ntfyToken,
@@ -492,6 +495,10 @@ export function redactSecrets(text: string, secrets: SecuritySecrets): string {
   result = result.replace(
     /\bx-api-key["']?\s*[:=]\s*["']?[^\s"',;]+/gi,
     "x-api-key: [redacted]",
+  );
+  result = result.replace(
+    /\bx-goog-api-key["']?\s*[:=]\s*["']?[^\s"',;]+/gi,
+    "x-goog-api-key: [redacted]",
   );
 
   return result;

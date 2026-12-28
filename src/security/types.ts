@@ -293,6 +293,7 @@ export interface SecuritySecrets {
   aiKey?: string;
   openaiApiKey?: string;
   anthropicApiKey?: string;
+  geminiApiKey?: string;
   lmstudioApiKey?: string;
   authToken?: string;
   ntfyToken?: string;

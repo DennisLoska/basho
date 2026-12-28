@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import {
   anthropic,
+  gemini,
   listKnownModels,
   lmstudio,
   openai,
@@ -90,6 +91,12 @@ export const ANTHROPIC_MODELS = [
   "claude-haiku-5-5",
   "claude-sonnet-5-5",
   "claude-opus-5-5",
+] as const;
+export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
+export const GEMINI_MODELS = [
+  DEFAULT_GEMINI_MODEL,
+  "gemini-4-hydrogen",
+  "gemini-4-carbon",
 ] as const;
 export const DEFAULT_GO_MODEL = "deepseek-v4.1-flash";
 export const DEFAULT_LMSTUDIO_MODEL = "qwen4-35b-a3b";
@@ -441,6 +448,14 @@ function validateResponseEnvelope(body: Record<string, unknown>, pathname: strin
     ) {
       throw new PelenError("invalid_output");
     }
+  } else if (pathname.endsWith(":generateContent")) {
+    const hasCandidates =
+      Array.isArray(body.candidates) &&
+      body.candidates.every(isPlainObject);
+    const hasPromptFeedback = isPlainObject(body.promptFeedback);
+    if (!hasCandidates && !hasPromptFeedback) {
+      throw new PelenError("invalid_output");
+    }
   } else if (pathname.endsWith("/audio/transcriptions")) {
     if (typeof body.text !== "string") {
       throw new PelenError("invalid_output");
@@ -627,6 +642,31 @@ export function buildSecurityQuickPicks(
       },
     );
   }
+  if (configuredProviderIds.has("gemini")) {
+    picks.push(
+      {
+        id: "gemini-3-8-flash",
+        label: "Gemini 3.8 Flash",
+        description: "Default · Google Gemini",
+        provider: "gemini",
+        model: DEFAULT_GEMINI_MODEL,
+      },
+      {
+        id: "gemini-4-hydrogen",
+        label: "Gemini 4 Hydrogen",
+        description: "Fast · Google Gemini",
+        provider: "gemini",
+        model: "gemini-4-hydrogen",
+      },
+      {
+        id: "gemini-4-carbon",
+        label: "Gemini 4 Carbon",
+        description: "Flagship · Google Gemini",
+        provider: "gemini",
+        model: "gemini-4-carbon",
+      },
+    );
+  }
   if (configuredProviderIds.has("lmstudio")) {
     const lmModel = settings.ai.lmstudioModel?.trim() || DEFAULT_LMSTUDIO_MODEL;
     picks.push({
@@ -667,16 +707,25 @@ export function createSecurityAiRouter(
   const knownAnthropicModels = listKnownModels({ provider: "anthropic", lifecycle: "current" }).map(
     (entry) => entry.id,
   );
+  const knownGeminiModels = listKnownModels({ provider: "gemini", lifecycle: "current" }).map(
+    (entry) => entry.id,
+  );
   const knownGoModels = listKnownModels({ provider: "opencode-go", lifecycle: "current" }).map(
     (entry) => entry.id,
   );
   const openAiSeedModels = [...new Set([...OPENAI_MODELS, ...knownOpenAiModels])];
   const anthropicSeedModels = [...new Set([...ANTHROPIC_MODELS, ...knownAnthropicModels])];
+  const geminiSeedModels = [...new Set([...GEMINI_MODELS, ...knownGeminiModels])];
   const goSeedModels = explicitGoAllow ?? [...new Set([DEFAULT_GO_MODEL, ...knownGoModels])];
-  // Exclude OpenAI/Anthropic canonical IDs from the bare-name Go lookup table so bare
-  // names like "gpt-6-luna" or "claude-haiku-5-5" still resolve unambiguously to their
-  // native provider, while explicit "opencode-go/<model>" routes work for every Go model.
-  const nativeModelIds = new Set([...openAiSeedModels, ...anthropicSeedModels]);
+  // Exclude OpenAI/Anthropic/Gemini canonical IDs from the bare-name Go lookup table so bare
+  // names like "gpt-6-luna", "claude-haiku-5-5", or "gemini-3.8-flash" still resolve
+  // unambiguously to their native provider, while explicit "opencode-go/<model>" routes
+  // work for every Go model.
+  const nativeModelIds = new Set([
+    ...openAiSeedModels,
+    ...anthropicSeedModels,
+    ...geminiSeedModels,
+  ]);
   const goBareLookupModels = goSeedModels.filter((id) => !nativeModelIds.has(id));
   if (explicitGoAllow) {
     providerAllowlists.set("opencode-go", explicitGoAllow);
@@ -685,6 +734,7 @@ export function createSecurityAiRouter(
     ["opencode-go", goBareLookupModels],
     ["openai", openAiSeedModels],
     ["anthropic", anthropicSeedModels],
+    ["gemini", geminiSeedModels],
   ]);
   const headers = { "User-Agent": USER_AGENT };
   const session =
@@ -740,16 +790,18 @@ export function createSecurityAiRouter(
     const goKey = secrets.aiKey?.trim();
     const openaiKey = secrets.openaiApiKey?.trim();
     const anthropicKey = secrets.anthropicApiKey?.trim();
+    const geminiKey = secrets.geminiApiKey?.trim();
     const lmstudioBaseURL = settings.ai.lmstudioBaseURL?.trim();
     const lmstudioModel = settings.ai.lmstudioModel?.trim() || DEFAULT_LMSTUDIO_MODEL;
     const lmstudioApiKey = secrets.lmstudioApiKey?.trim();
     if (goKey) configuredProviderIds.add("opencode-go");
     if (openaiKey) configuredProviderIds.add("openai");
     if (anthropicKey) configuredProviderIds.add("anthropic");
+    if (geminiKey) configuredProviderIds.add("gemini");
     if (lmstudioBaseURL) {
       configuredProviderIds.add("lmstudio");
       const configuredCloudModels = new Set<string>();
-      for (const cloudId of ["opencode-go", "openai", "anthropic"] as const) {
+      for (const cloudId of ["opencode-go", "openai", "anthropic", "gemini"] as const) {
         if (!configuredProviderIds.has(cloudId)) continue;
         const cloudModels = providerAllowlists.get(cloudId) ?? catalog.get(cloudId) ?? [];
         for (const id of cloudModels) configuredCloudModels.add(id);
@@ -791,6 +843,13 @@ export function createSecurityAiRouter(
         defaultModel: "claude-haiku-5-5",
         headers,
         fetch: createSafeFetcher("https://api.anthropic.com", config.fetcher),
+      }),
+      gemini({
+        id: "gemini",
+        ...(geminiKey ? { apiKey: geminiKey } : {}),
+        defaultModel: DEFAULT_GEMINI_MODEL,
+        headers,
+        fetch: createSafeFetcher("https://generativelanguage.googleapis.com", config.fetcher),
       }),
     );
     if (lmstudioBaseURL) {

@@ -113,6 +113,7 @@ Edit `config/services.json` to monitor and control any local service. Basho supp
 | `OPENCODE_API_KEY` | *(unset)* | OpenCode Go credential (falls back to `~/.local/share/opencode/auth.json` in `kerf` mode) |
 | `OPENAI_API_KEY` | *(unset)* | Enables OpenAI fallback (`gpt-6-luna`, allowlisting `gpt-6.2-sol`) |
 | `ANTHROPIC_API_KEY` | *(unset)* | Enables Anthropic fallback (`claude-haiku-5-5`, allowlisting `claude-sonnet-5-5`, `claude-opus-5-5`) |
+| `GEMINI_API_KEY` | *(unset)* | Enables Google Gemini fallback (`gemini-3.8-flash` default; falls back to `GOOGLE_API_KEY` when unset) |
 | `OPENCODE_BASE_URL` | *(unset)* | Explicit custom URL for `openai-compatible` mode (Zen URLs unsupported) |
 | `BASHO_NTFY_TOKEN` | *(unset)* | Bearer token for private `ntfy` topics |
 | `BASHO_DISCORD_WEBHOOK` | *(unset)* | Discord webhook URL for `discord` alerts |
@@ -126,7 +127,7 @@ Edit `config/services.json` to monitor and control any local service. Basho supp
 
 ### AI Investigation (`kerf`)
 
-By default (`BASHO_AI_PROVIDER=kerf`), Basho uses the `kerf` LLM router with OpenCode Go subscription inference at `https://opencode.ai/inference/go/{openai,anthropic}/v1` (default model `deepseek-v4.1-flash`), optional OpenAI (`gpt-6-luna`, `gpt-6.2-sol`) and Anthropic (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`) fallback, and `fileCooldownStore()` cross-process cooldowns. Disable **Extra Usage** in the OpenCode Console if you want quota exhaustion to trigger fallback rather than prepaid charges. Investigation tools remain strictly read-only and evidence-bound; posture monitoring continues when AI is unconfigured.
+By default (`BASHO_AI_PROVIDER=kerf`), Basho uses the `kerf` LLM router with OpenCode Go subscription inference at `https://opencode.ai/inference/go/{openai,anthropic}/v1` (default model `deepseek-v4.1-flash`), optional OpenAI (`gpt-6-luna`, `gpt-6.2-sol`), Anthropic (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`), and Google Gemini (`gemini-3.8-flash` default) fallback, and `fileCooldownStore()` cross-process cooldowns. Disable **Extra Usage** in the OpenCode Console if you want quota exhaustion to trigger fallback rather than prepaid charges. Investigation tools remain strictly read-only and evidence-bound; posture monitoring continues when AI is unconfigured.
 
 **Migration:** The former `opencode-harness` backend and legacy `/zen/go/v1` endpoint are no longer supported. Operators who previously set `BASHO_AI_PROVIDER=openai-compatible` with `OPENCODE_API_KEY` relying on `/zen/go/v1` without `OPENCODE_BASE_URL` must either unset `BASHO_AI_PROVIDER` (or set it to `kerf`) or configure an explicit non-Zen `OPENCODE_BASE_URL`.
 
