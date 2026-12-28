@@ -1710,4 +1710,48 @@ describe("Security Auditor agent registration, guardrails, and /api/chat integra
       store.close();
     }
   });
+
+  test("get_service_logs secret redaction runs in bounded linear time on unclosed backslash runs (no ReDoS)", async () => {
+    const slashes = "\\".repeat(200);
+    const adversarial = [
+      `2026-12-28T23:00:01+01:00 flux svc[1]: password="${slashes}`,
+      `2026-12-28T23:00:02+01:00 flux svc[1]: password='${slashes}`,
+      `2026-12-28T23:00:03+01:00 flux svc[1]: "cookie":"${slashes}`,
+      `2026-12-28T23:00:04+01:00 flux svc[1]: 'set-cookie':'${slashes}`,
+      `2026-12-28T23:00:05+01:00 flux svc[1]: "set-cookie":["${slashes}`,
+    ].join("\n");
+
+    const tools = createServicesTools({
+      getServiceConfigs: () => [
+        {
+          id: "svc",
+          name: "Svc",
+          description: "Test service",
+          icon: "x",
+          category: "service",
+          optional: false,
+          port: 8080,
+          systemdUnit: "svc.service",
+        },
+      ],
+      runJournalctl: async () => ({
+        ok: true,
+        stdout: adversarial,
+        stderr: "",
+        exitCode: 0,
+        timedOut: false,
+        truncated: false,
+      }),
+    });
+    const getLogs = tools.find((t) => t.name === "get_service_logs")!;
+    const t0 = performance.now();
+    const res = (await getLogs.execute({ id: "svc", lines: 20 }, undefined as never)) as {
+      ok: boolean;
+      lines: string[];
+    };
+    const elapsedMs = performance.now() - t0;
+    expect(res.ok).toBe(true);
+    expect(res.lines.length).toBe(5);
+    expect(elapsedMs).toBeLessThan(250);
+  });
 });

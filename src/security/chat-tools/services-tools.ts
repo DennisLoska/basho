@@ -82,24 +82,24 @@ const CREDENTIALED_URI_PATTERN =
   /\b([a-zA-Z][a-zA-Z0-9+.-]{1,20}:\/\/)([^\s/@"'<>]*):([^\s/@"'<>]+)@/g;
 
 const JSON_ARRAY_COOKIE_PATTERN =
-  /(["'](?:set-)?cookie["']\s*:\s*)\[\s*(?:"(?:\\.|[^"\r\n])*"|'(?:\\.|[^'\r\n])*')(?:\s*,\s*(?:"(?:\\.|[^"\r\n])*"|'(?:\\.|[^'\r\n])*'))*\s*\]/gi;
+  /(["'](?:set-)?cookie["']\s*:\s*)\[\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')(?:\s*,\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'))*\s*\]/gi;
 
 const DOUBLE_QUOTED_COOKIE_PATTERN =
-  /(["'](?:set-)?cookie["']\s*:\s*)"(?!\[redacted\]")(?:\\.|[^"\r\n])+"/gi;
+  /(["'](?:set-)?cookie["']\s*:\s*)"(?!\[redacted\]")(?:\\.|[^"\\\r\n])+"/gi;
 
 const SINGLE_QUOTED_COOKIE_PATTERN =
-  /(["'](?:set-)?cookie["']\s*:\s*)'(?!\[redacted\]')(?:\\.|[^'\r\n])+'/gi;
+  /(["'](?:set-)?cookie["']\s*:\s*)'(?!\[redacted\]')(?:\\.|[^'\\\r\n])+'/gi;
 
 const HEADER_COOKIE_PATTERN =
   /\b((?:set-)?cookie\s*[:=]\s*)(?!\[redacted\])([^\r\n]+)/gi;
 
 const DOUBLE_QUOTED_SENSITIVE_PARAM_PATTERN = new RegExp(
-  `((?:^|[^A-Za-z0-9_-])["']?[A-Za-z0-9_-]*${SENSITIVE_KEY_SUFFIX}["']?\\s*[:=]\\s*)"(?!\\[redacted\\]")(?:\\\\.|[^"\\r\\n])+"`,
+  `((?:^|[^A-Za-z0-9_-])["']?[A-Za-z0-9_-]*${SENSITIVE_KEY_SUFFIX}["']?\\s*[:=]\\s*)"(?!\\[redacted\\]")(?:\\\\.|[^"\\\\\\r\\n])+"`,
   "gi",
 );
 
 const SINGLE_QUOTED_SENSITIVE_PARAM_PATTERN = new RegExp(
-  `((?:^|[^A-Za-z0-9_-])["']?[A-Za-z0-9_-]*${SENSITIVE_KEY_SUFFIX}["']?\\s*[:=]\\s*)'(?!\\[redacted\\]')(?:\\\\.|[^'\\r\\n])+'`,
+  `((?:^|[^A-Za-z0-9_-])["']?[A-Za-z0-9_-]*${SENSITIVE_KEY_SUFFIX}["']?\\s*[:=]\\s*)'(?!\\[redacted\\]')(?:\\\\.|[^'\\\\\\r\\n])+'`,
   "gi",
 );
 
