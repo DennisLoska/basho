@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileCooldownStore, memoryCooldownStore } from "kerf";
 import type { CooldownStore } from "kerf";
 import {
+  DEFAULT_GEMINI_MODEL,
   DEFAULT_LMSTUDIO_MODEL,
   buildSecurityQuickPicks,
   createSecurityAiRouter,
@@ -2740,6 +2741,7 @@ test("routes directly to LM Studio when only LMSTUDIO_BASE_URL is configured", a
     "opencode-go",
     "openai",
     "anthropic",
+    "gemini",
     "lmstudio",
   ]);
   expect(bundle.quickPicks).toEqual([
@@ -3152,4 +3154,138 @@ test("ignores stale dynamic lmstudio override and falls back to configured cloud
   });
   expect(deploymentFetch.requests).toHaveLength(1);
   expect(hostOf(deploymentFetch.requests[0]!.url)).toBe("opencode.ai");
+});
+
+function geminiResponse(text = "{}"): Response {
+  return Response.json({
+    candidates: [
+      {
+        content: {
+          role: "model",
+          parts: [{ text }],
+        },
+        finishReason: "STOP",
+      },
+    ],
+  });
+}
+
+test("routes directly to Google Gemini with gemini-3.8-flash default via GEMINI_API_KEY and GOOGLE_API_KEY fallback", async () => {
+  for (const [envKey, keyValue] of [
+    ["GEMINI_API_KEY", "fixture-gemini-key"],
+    ["GOOGLE_API_KEY", "fixture-google-fallback-key"],
+  ] as const) {
+    const { fetcher, requests } = recordingFetch(() => geminiResponse('{"verdict":"ok"}'));
+    const { settings: loadedSettings, secrets } = loadSecurityConfig({
+      env: { [envKey]: keyValue },
+      fileConfig: {},
+    });
+
+    const bundle = createSecurityAiRouter(loadedSettings, secrets, {
+      fetcher,
+      cooldowns: memoryCooldownStore(),
+    });
+    expect(bundle.hasConfiguredProvider).toBe(true);
+    expect([...bundle.configuredProviderIds]).toEqual(["gemini"]);
+    expect(bundle.providers.map((provider) => provider.id)).toEqual([
+      "opencode-go",
+      "openai",
+      "anthropic",
+      "gemini",
+    ]);
+    expect(bundle.quickPicks.map((pick) => `${pick.provider}/${pick.model}`)).toEqual([
+      `gemini/${DEFAULT_GEMINI_MODEL}`,
+      "gemini/gemini-4-hydrogen",
+      "gemini/gemini-4-carbon",
+    ]);
+
+    const client = createAiProviderClient(loadedSettings, secrets, { router: bundle });
+    expect(client).toBeDefined();
+    expect(await client!.complete(request())).toEqual({
+      content: '{"verdict":"ok"}',
+      calls: [],
+    });
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.url).toBe(
+      `https://generativelanguage.googleapis.com/v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`,
+    );
+    expect(requests[0]!.headers.get("x-goog-api-key")).toBe(keyValue);
+    expect(requests[0]!.headers.get("user-agent")).toBe("basho-security-analyst/1.0");
+    expect(requests[0]!.init.redirect).toBe("error");
+  }
+});
+
+test("supports explicit Gemini model selection and fallback from earlier providers", async () => {
+  const explicitFetch = recordingFetch(() => geminiResponse('{"selected":"carbon"}'));
+  const explicitClient = createAiProviderClient(
+    settings({ model: "gemini/gemini-4-carbon" }),
+    { geminiApiKey: "fixture-gemini-key" },
+    { fetcher: explicitFetch.fetcher, cooldowns: memoryCooldownStore() },
+  )!;
+  expect(await explicitClient.complete(request())).toEqual({
+    content: '{"selected":"carbon"}',
+    calls: [],
+  });
+  expect(explicitFetch.requests).toHaveLength(1);
+  expect(explicitFetch.requests[0]!.url).toBe(
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent",
+  );
+
+  const bareFetch = recordingFetch(() => geminiResponse('{"selected":"hydrogen"}'));
+  const bareClient = createAiProviderClient(
+    settings({ model: "gemini-4-hydrogen" }),
+    { aiKey: SECRETS.aiKey, geminiApiKey: "fixture-gemini-key" },
+    { fetcher: bareFetch.fetcher, cooldowns: memoryCooldownStore() },
+  )!;
+  expect(await bareClient.complete(request())).toEqual({
+    content: '{"selected":"hydrogen"}',
+    calls: [],
+  });
+  expect(bareFetch.requests).toHaveLength(1);
+  expect(bareFetch.requests[0]!.url).toBe(
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent",
+  );
+
+  const fallbackFetch = recordingFetch(({ url }) =>
+    hostOf(url) === "generativelanguage.googleapis.com"
+      ? geminiResponse('{"fallback":"gemini"}')
+      : Response.json(
+          { error: { message: "fixture rate limit" } },
+          { status: 429, headers: { "retry-after": "30" } },
+        ),
+  );
+  const fallbackClient = createAiProviderClient(
+    settings(),
+    {
+      aiKey: SECRETS.aiKey,
+      openaiApiKey: SECRETS.openaiApiKey,
+      anthropicApiKey: SECRETS.anthropicApiKey,
+      geminiApiKey: "fixture-gemini-key",
+    },
+    { fetcher: fallbackFetch.fetcher, cooldowns: memoryCooldownStore() },
+  )!;
+  expect(await fallbackClient.complete(request())).toEqual({
+    content: '{"fallback":"gemini"}',
+    calls: [],
+  });
+  expect(fallbackFetch.requests.map((entry) => hostOf(entry.url))).toEqual([
+    "opencode.ai",
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+  ]);
+});
+
+test("rejects malformed Gemini :generateContent envelopes cleanly", async () => {
+  const { fetcher } = recordingFetch(() => Response.json({ unexpected: true }));
+  const client = createAiProviderClient(
+    settings(),
+    { geminiApiKey: "fixture-gemini-key" },
+    { fetcher, cooldowns: memoryCooldownStore() },
+  )!;
+  expect(await client.complete(request())).toEqual({
+    content: "",
+    calls: [],
+  });
 });

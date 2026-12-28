@@ -19,7 +19,13 @@ import {
   type TransportRequest,
 } from "@pelen/kit/ai";
 import type { AiQuickPick } from "@pelen/kit/chat";
-import { ANTHROPIC_MODELS, DEFAULT_GO_MODEL, OPENAI_MODELS } from "./ai-provider";
+import {
+  ANTHROPIC_MODELS,
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_GO_MODEL,
+  GEMINI_MODELS,
+  OPENAI_MODELS,
+} from "./ai-provider";
 import type { SecurityRuntime, SecurityView } from "./runtime";
 import type { Evidence, Facts } from "./types";
 
@@ -834,7 +840,7 @@ export function createDemoAiRouter(getView: () => SecurityView): {
   quickPicks: readonly AiQuickPick[];
 } {
   const demoModels = (
-    provider: "opencode-go" | "openai" | "anthropic",
+    provider: "opencode-go" | "openai" | "anthropic" | "gemini",
     fallbackIds: readonly string[],
   ) => {
     const known = listKnownModels({ provider, lifecycle: "current" });
@@ -882,8 +888,14 @@ export function createDemoAiRouter(getView: () => SecurityView): {
         models: demoModels("anthropic", ANTHROPIC_MODELS),
         transport: createDemoTransport("anthropic", getView),
       }),
+      custom({
+        id: "gemini",
+        defaultModel: DEFAULT_GEMINI_MODEL,
+        models: demoModels("gemini", GEMINI_MODELS),
+        transport: createDemoTransport("gemini", getView),
+      }),
     ],
-    fallback: ["opencode-go", "openai", "anthropic"],
+    fallback: ["opencode-go", "openai", "anthropic", "gemini"],
     transcription: {
       models: [...KNOWN_TRANSCRIPTION_MODELS.openai],
       routes: [{ provider: "openai", model: "gpt-4o-mini-transcribe" }],
@@ -919,6 +931,13 @@ export function createDemoAiRouter(getView: () => SecurityView): {
       description: "Balanced · Anthropic",
       provider: "anthropic",
       model: "claude-sonnet-5-5",
+    },
+    {
+      id: "gemini-3-8-flash",
+      label: "Gemini 3.8 Flash",
+      description: "Default · Google Gemini",
+      provider: "gemini",
+      model: DEFAULT_GEMINI_MODEL,
     },
   ];
 

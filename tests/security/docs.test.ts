@@ -138,6 +138,9 @@ test("README documents Kerf inference, fallback, and provider migration", async 
     "~/.local/share/opencode/auth.json",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "gemini-3.8-flash",
     "BASHO_AI_PROVIDER",
     "BASHO_AI_MODEL",
     "OPENCODE_BASE_URL",
@@ -178,6 +181,10 @@ test("README documents Kerf inference, fallback, and provider migration", async 
   expect(openaiCompatibleMigration).toMatch(
     /explicit\s+non-Zen\s+`?OPENCODE_BASE_URL`?/i,
   );
+  const envExample = await Bun.file(".env.example").text();
+  for (const term of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]) {
+    expect(envExample).toContain(term);
+  }
 });
 
 test("demo screenshot metadata leaks no local paths, secrets, or hostnames", async () => {

@@ -362,7 +362,12 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
         modelSettings?: { editable: boolean };
       };
       expect(snap.effective).toEqual({ provider: "opencode-go", model: "deepseek-v4.1-flash" });
-      expect(snap.providers.map((p) => p.id)).toEqual(["opencode-go", "openai", "anthropic"]);
+      expect(snap.providers.map((p) => p.id)).toEqual([
+        "opencode-go",
+        "openai",
+        "anthropic",
+        "gemini",
+      ]);
       expect(snap.ladderSettings).toBeDefined();
       expect(snap.modelSettings?.editable).toBe(true);
 
@@ -882,6 +887,7 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
         "opencode-go",
         "openai",
         "anthropic",
+        "gemini",
         "lmstudio",
       ]);
       expect(snapshot.effective).toEqual({
@@ -1369,6 +1375,82 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
         }),
       ).rejects.toThrow();
       expect(lmstudioTranscribeCalls).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("AiSettingsService exposes gemini provider with gemini-3.8-flash default and live model discovery", async () => {
+    const store = new SecurityStore(":memory:");
+    try {
+      const { settings, secrets } = loadSecurityConfig({
+        env: {
+          GEMINI_API_KEY: "test-gemini-key",
+        },
+        fileConfig: {},
+      });
+      const bundle = createSecurityAiRouter(settings, secrets, {
+        cooldowns: memoryCooldownStore(),
+        fetcher: async (url) => {
+          if (url.startsWith("https://generativelanguage.googleapis.com/v1beta/models")) {
+            return Response.json({
+              models: [
+                {
+                  name: "models/gemini-3.8-flash",
+                  displayName: "Gemini 3.8 Flash",
+                  supportedGenerationMethods: ["generateContent"],
+                },
+                {
+                  name: "models/gemini-4-hydrogen",
+                  displayName: "Gemini 4 Hydrogen",
+                  supportedGenerationMethods: ["generateContent"],
+                },
+                {
+                  name: "models/gemini-4-carbon",
+                  displayName: "Gemini 4 Carbon",
+                  supportedGenerationMethods: ["generateContent"],
+                },
+              ],
+            });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const aiStores = createBashoAiSettingsStores<string>(store);
+      const service = createAiSettingsService<string>({
+        router: bundle.router,
+        getOverride: aiStores.getOverride,
+        setOverride: aiStores.setOverride,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+        quickPicks: bundle.quickPicks,
+      });
+
+      const snapshot = await service.get("operator");
+      expect(snapshot.providers.map((p) => p.id)).toEqual([
+        "opencode-go",
+        "openai",
+        "anthropic",
+        "gemini",
+      ]);
+      expect(snapshot.effective).toEqual({
+        provider: "gemini",
+        model: "gemini-3.8-flash",
+      });
+      expect(snapshot.quickPicks.map((pick) => `${pick.provider}/${pick.model}`)).toEqual([
+        "gemini/gemini-3.8-flash",
+        "gemini/gemini-4-hydrogen",
+        "gemini/gemini-4-carbon",
+      ]);
+
+      const discovery = await bundle.router.modelSettings!.listProviderModels("gemini", {
+        refresh: true,
+      });
+      expect(discovery.models.map((m) => m.id)).toEqual([
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
+      ]);
     } finally {
       store.close();
     }

@@ -18,6 +18,7 @@ const SECRET_ENV_KEYS = [
   "OPENCODE_API_KEY",
   "OPENAI_API_KEY",
   "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
   "BASHO_AUTH_TOKEN",
   "BASHO_NTFY_TOKEN",
   "BASHO_DISCORD_WEBHOOK",
@@ -129,6 +130,7 @@ test("missing secrets stay undefined and never become settings fields", () => {
   expect(secrets.aiKey).toBeUndefined();
   expect(secrets.openaiApiKey).toBeUndefined();
   expect(secrets.anthropicApiKey).toBeUndefined();
+  expect(secrets.geminiApiKey).toBeUndefined();
   expect(secrets.authToken).toBeUndefined();
   expect(secrets.ntfyToken).toBeUndefined();
   expect(secrets.discordWebhook).toBeUndefined();
@@ -172,6 +174,7 @@ test("every environment secret lands only in the secrets object", () => {
     aiKey: values.OPENCODE_API_KEY,
     openaiApiKey: values.OPENAI_API_KEY,
     anthropicApiKey: values.ANTHROPIC_API_KEY,
+    geminiApiKey: values.GEMINI_API_KEY,
     authToken: values.BASHO_AUTH_TOKEN,
     ntfyToken: values.BASHO_NTFY_TOKEN,
     discordWebhook: values.BASHO_DISCORD_WEBHOOK,
@@ -1765,6 +1768,8 @@ test("explicit API credentials take precedence and are trimmed", () => {
         OPENCODE_API_KEY: "  go-key  ",
         OPENAI_API_KEY: "  openai-key  ",
         ANTHROPIC_API_KEY: "  anthropic-key  ",
+        GEMINI_API_KEY: "  gemini-key  ",
+        GOOGLE_API_KEY: "  google-fallback-key  ",
       },
       fileConfig: {},
       authFile,
@@ -1773,11 +1778,22 @@ test("explicit API credentials take precedence and are trimmed", () => {
     expect(secrets.aiKey).toBe("go-key");
     expect(secrets.openaiApiKey).toBe("openai-key");
     expect(secrets.anthropicApiKey).toBe("anthropic-key");
+    expect(secrets.geminiApiKey).toBe("gemini-key");
 
     const serializedSettings = JSON.stringify(settings);
-    for (const value of ["go-key", "openai-key", "anthropic-key"]) {
+    for (const value of ["go-key", "openai-key", "anthropic-key", "gemini-key", "google-fallback-key"]) {
       expect(serializedSettings).not.toContain(value);
     }
+
+    const googleFallback = loadSecurityConfig({
+      env: {
+        GEMINI_API_KEY: "   ",
+        GOOGLE_API_KEY: "  google-fallback-key  ",
+      },
+      fileConfig: {},
+    });
+    expect(googleFallback.secrets.geminiApiKey).toBe("google-fallback-key");
+    expect(JSON.stringify(googleFallback.settings)).not.toContain("google-fallback-key");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1981,6 +1997,7 @@ test("redacts all inference provider credentials and authorization patterns", ()
     aiKey: "go/key+fixture",
     openaiApiKey: "openai/key+fixture",
     anthropicApiKey: "anthropic/key+fixture",
+    geminiApiKey: "gemini/key+fixture",
     lmstudioApiKey: "lmstudio/key+fixture",
   };
 
@@ -1991,11 +2008,14 @@ test("redacts all inference provider credentials and authorization patterns", ()
     `encoded openai ${encodeURIComponent(secrets.openaiApiKey)}`,
     `raw anthropic ${secrets.anthropicApiKey}`,
     `encoded anthropic ${encodeURIComponent(secrets.anthropicApiKey)}`,
+    `raw gemini ${secrets.geminiApiKey}`,
+    `encoded gemini ${encodeURIComponent(secrets.geminiApiKey)}`,
     `raw lmstudio ${secrets.lmstudioApiKey}`,
     `encoded lmstudio ${encodeURIComponent(secrets.lmstudioApiKey)}`,
     "Bearer unknown-fixture",
     "Basic Zml4dHVyZQ==",
     "x-api-key: unknown-anthropic-fixture",
+    "x-goog-api-key: unknown-gemini-fixture",
   ].join("\n");
 
   const redacted = redactSecrets(input, secrets);
@@ -2006,11 +2026,14 @@ test("redacts all inference provider credentials and authorization patterns", ()
     encodeURIComponent(secrets.openaiApiKey),
     secrets.anthropicApiKey,
     encodeURIComponent(secrets.anthropicApiKey),
+    secrets.geminiApiKey,
+    encodeURIComponent(secrets.geminiApiKey),
     secrets.lmstudioApiKey,
     encodeURIComponent(secrets.lmstudioApiKey),
     "unknown-fixture",
     "Zml4dHVyZQ==",
     "unknown-anthropic-fixture",
+    "unknown-gemini-fixture",
   ];
 
   for (const value of mustNotRemain) {
