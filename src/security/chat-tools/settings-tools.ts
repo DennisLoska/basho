@@ -692,49 +692,31 @@ export function createSettingsTools(
       }
 
       const disabled = input.disabled;
-      try {
-        if (pelenCtx.aiSettingsService.models?.editable) {
-          const snap = await pelenCtx.aiSettingsService.models.setEnabled(
-            OPERATOR_PRINCIPAL,
-            {
-              provider,
-              model,
-              enabled: !disabled,
-            },
-          );
-          return {
-            ok: true,
-            provider,
-            model,
-            disabled,
-            disabledModels: snap.modelSettings?.disabled ?? [],
-          };
-        }
-
-        if (
-          disabled &&
-          pelenCtx.router.modelSettings?.allows({ provider, model }) === false
-        ) {
-          return {
-            ok: false,
-            provider,
-            model,
-            disabled,
-            error: `Model "${provider}/${model}" is not allowed by router policy.`,
-          };
-        }
-        await pelenCtx.disabledModelStore.setDisabled(
-          OPERATOR_PRINCIPAL,
-          { provider, model },
+      if (!pelenCtx.aiSettingsService.models?.editable) {
+        return {
+          ok: false,
+          provider,
+          model,
           disabled,
+          error: "Disabled model settings are read-only or unavailable in this runtime.",
+        };
+      }
+
+      try {
+        const snap = await pelenCtx.aiSettingsService.models.setEnabled(
+          OPERATOR_PRINCIPAL,
+          {
+            provider,
+            model,
+            enabled: !disabled,
+          },
         );
-        const disabledModels = await pelenCtx.disabledModelStore.list(OPERATOR_PRINCIPAL);
         return {
           ok: true,
           provider,
           model,
           disabled,
-          disabledModels,
+          disabledModels: snap.modelSettings?.disabled ?? [],
         };
       } catch (error) {
         return {
@@ -797,7 +779,10 @@ export function createSettingsTools(
       const model = typeof input.model === "string" ? input.model.trim() : "";
 
       const clearVoiceOverride = async () => {
-        if (pelenCtx.aiSettingsService.voice?.editable) {
+        if (pelenCtx.aiSettingsService.voice) {
+          if (!pelenCtx.aiSettingsService.voice.editable) {
+            throw new Error("Voice transcription settings are read-only in this runtime.");
+          }
           const snap = await pelenCtx.aiSettingsService.voice.resetOverride(
             OPERATOR_PRINCIPAL,
           );

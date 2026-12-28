@@ -33,6 +33,7 @@ function sanitizeErrorMessage(
 function resolveWorkloadIdentityFromScan(
   runtime: SecurityRuntime,
   workloadId: string,
+  filter?: { pid?: number; startedAt?: number },
 ): { pid: number; startedAt: number } | null {
   const scan = runtime.view().latestScan;
   if (!scan) return null;
@@ -49,6 +50,12 @@ function resolveWorkloadIdentityFromScan(
       Number.isSafeInteger(startedAt) &&
       startedAt > 0
     ) {
+      if (filter?.pid !== undefined && pid !== filter.pid) {
+        continue;
+      }
+      if (filter?.startedAt !== undefined && startedAt !== filter.startedAt) {
+        continue;
+      }
       return { pid, startedAt };
     }
   }
@@ -298,25 +305,52 @@ export function createSecurityActionTools(
             mode,
           };
         }
-        const explicitPid =
-          typeof input.pid === "number" && Number.isSafeInteger(input.pid) && input.pid > 1
-            ? input.pid
-            : undefined;
-        const explicitStartedAt =
-          typeof input.startedAt === "number" &&
-          Number.isSafeInteger(input.startedAt) &&
-          input.startedAt > 0
-            ? input.startedAt
-            : undefined;
+        let explicitPid: number | undefined;
+        if (input.pid !== undefined) {
+          if (
+            typeof input.pid !== "number" ||
+            !Number.isSafeInteger(input.pid) ||
+            input.pid < 1
+          ) {
+            return {
+              ok: false,
+              error: "Invalid pid: expected a positive safe integer.",
+              helperReady,
+              mode,
+            };
+          }
+          explicitPid = input.pid;
+        }
+
+        let explicitStartedAt: number | undefined;
+        if (input.startedAt !== undefined) {
+          if (
+            typeof input.startedAt !== "number" ||
+            !Number.isSafeInteger(input.startedAt) ||
+            input.startedAt < 0
+          ) {
+            return {
+              ok: false,
+              error: "Invalid startedAt: expected a non-negative safe integer timestamp.",
+              helperReady,
+              mode,
+            };
+          }
+          explicitStartedAt = input.startedAt;
+        }
+
         const fromScan =
           explicitPid !== undefined && explicitStartedAt !== undefined
-            ? { pid: explicitPid, startedAt: explicitStartedAt }
-            : resolveWorkloadIdentityFromScan(runtime, workloadId);
+            ? null
+            : resolveWorkloadIdentityFromScan(runtime, workloadId, {
+                ...(explicitPid !== undefined ? { pid: explicitPid } : {}),
+                ...(explicitStartedAt !== undefined ? { startedAt: explicitStartedAt } : {}),
+              });
         target = {
           kind: "pause_workload",
           workloadId,
-          pid: fromScan?.pid ?? explicitPid ?? 0,
-          startedAt: fromScan?.startedAt ?? explicitStartedAt ?? 0,
+          pid: explicitPid ?? fromScan?.pid ?? 0,
+          startedAt: explicitStartedAt ?? fromScan?.startedAt ?? 0,
         };
       } else {
         target = { kind: "isolate_lan_ingress" };

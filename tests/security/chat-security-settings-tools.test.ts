@@ -1055,6 +1055,241 @@ describe("chat-tools/settings-tools", () => {
       store.close();
     }
   });
+
+  test("F1 regression: create_containment_proposal validates pid/startedAt upfront, filters scan lookup by explicit pid, and never substitutes another process", async () => {
+    const processMap = new Map<number, ProcessIdentity>([
+      [
+        5151,
+        {
+          pid: 5151,
+          uid: 1000,
+          startedAt: 1_764_998_500_000,
+          comm: "worker",
+          unit: "user@1000.service",
+          uunit: "worker.service",
+          unitScope: "user",
+        },
+      ],
+      [
+        5152,
+        {
+          pid: 5152,
+          uid: 1000,
+          startedAt: 1_764_998_600_000,
+          comm: "worker",
+          unit: "user@1000.service",
+          uunit: "worker.service",
+          unitScope: "user",
+        },
+      ],
+    ]);
+
+    const { runtime } = createTestLiveRuntime({
+      mode: "approve",
+      helperEnabled: true,
+      helperReady: true,
+      rollbackReady: true,
+      workloads: [{ id: "worker", unit: "worker.service", name: "Worker" }],
+      processMap,
+      currentUid: 1000,
+      scanEvidence: [
+        {
+          id: "ev:proc:worker:5151",
+          kind: "process",
+          facts: {
+            workloadId: "worker",
+            pid: 5151,
+            startedAt: 1_764_998_500_000,
+            comm: "worker",
+            unit: "worker.service",
+          },
+        },
+        {
+          id: "ev:proc:worker:5152",
+          kind: "process",
+          facts: {
+            workloadId: "worker",
+            pid: 5152,
+            startedAt: 1_764_998_600_000,
+            comm: "worker",
+            unit: "worker.service",
+          },
+        },
+      ],
+    });
+
+    try {
+      await runtime.requestScan("manual");
+      const tools = createSecurityActionTools(runtime);
+      const createProposal = tools.find((t) => t.name === "create_containment_proposal")!;
+
+      // Invalid pid values rejected upfront without calling proposeContainment or falling back to scan
+      for (const badPid of [0, -10, 1.5, Number.NaN]) {
+        const res = (await createProposal.execute(
+          { kind: "pause_workload", workloadId: "worker", pid: badPid },
+          "operator",
+        )) as { ok: boolean; error?: string };
+        expect(res.ok).toBe(false);
+        expect(res.error?.toLowerCase()).toContain("pid");
+      }
+
+      // Invalid startedAt values rejected upfront
+      for (const badStart of [-1, 12.5, Number.NaN]) {
+        const res = (await createProposal.execute(
+          { kind: "pause_workload", workloadId: "worker", startedAt: badStart },
+          "operator",
+        )) as { ok: boolean; error?: string };
+        expect(res.ok).toBe(false);
+        expect(res.error?.toLowerCase()).toContain("startedat");
+      }
+
+      // pid: 1 is preserved (not silently dropped to scan PID 5151) and refused by DeadMansSwitch
+      const pidOneRes = (await createProposal.execute(
+        { kind: "pause_workload", workloadId: "worker", pid: 1 },
+        "operator",
+      )) as { ok: boolean; error?: string };
+      expect(pidOneRes.ok).toBe(false);
+      expect(pidOneRes.error).toContain("DeadMansSwitch");
+
+      // Explicit pid that does NOT exist in scan is never overwritten by scan's PID 5151
+      const unmatchedPidRes = (await createProposal.execute(
+        { kind: "pause_workload", workloadId: "worker", pid: 9999 },
+        "operator",
+      )) as { ok: boolean; error?: string };
+      expect(unmatchedPidRes.ok).toBe(false);
+      expect(unmatchedPidRes.error).toContain("DeadMansSwitch");
+      expect(runtime.view().proposals).toHaveLength(0);
+
+      // Explicit pid matching the second scan process (5152) selects 5152's startedAt, not 5151's
+      const matchedSecondRes = (await createProposal.execute(
+        { kind: "pause_workload", workloadId: "worker", pid: 5152 },
+        "operator",
+      )) as { ok: boolean; target?: ContainmentTarget };
+      expect(matchedSecondRes.ok).toBe(true);
+      expect(matchedSecondRes.target).toEqual({
+        kind: "pause_workload",
+        workloadId: "worker",
+        pid: 5152,
+        startedAt: 1_764_998_600_000,
+      });
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  test("F2 regression: set_model_disabled refuses without mutating disabledModelStore when models.editable is false or models is absent", async () => {
+    const baseDemo = createDemoSecurityRuntime();
+    try {
+      const basePelen = baseDemo.pelen!;
+      let disabledStoreCalls = 0;
+      const trackingDisabledStore = {
+        async list() {
+          return [];
+        },
+        async setDisabled() {
+          disabledStoreCalls += 1;
+        },
+      };
+
+      // Case A: aiSettingsService.models exists with editable: false
+      const readOnlyModelsRuntime: SecurityRuntime = {
+        ...baseDemo,
+        pelen: {
+          ...basePelen,
+          disabledModelStore: trackingDisabledStore,
+          aiSettingsService: {
+            ...basePelen.aiSettingsService,
+            models: {
+              editable: false,
+              list: basePelen.aiSettingsService.models!.list,
+              setEnabled: basePelen.aiSettingsService.models!.setEnabled,
+            },
+          },
+        },
+      };
+      const readOnlyTools = createSettingsTools(readOnlyModelsRuntime);
+      const readOnlyDisable = readOnlyTools.find((t) => t.name === "set_model_disabled")!;
+      const resA = (await readOnlyDisable.execute(
+        { provider: "openai", model: "gpt-6.2-sol", disabled: true },
+        "operator",
+      )) as unknown as { ok: boolean; error?: string };
+      expect(resA.ok).toBe(false);
+      expect(resA.error).toContain("read-only");
+      expect(disabledStoreCalls).toBe(0);
+
+      // Case B: aiSettingsService.models is absent
+      const noModelsRuntime: SecurityRuntime = {
+        ...baseDemo,
+        pelen: {
+          ...basePelen,
+          disabledModelStore: trackingDisabledStore,
+          aiSettingsService: {
+            get: basePelen.aiSettingsService.get,
+            setOverride: basePelen.aiSettingsService.setOverride,
+            resetOverride: basePelen.aiSettingsService.resetOverride,
+            ladder: basePelen.aiSettingsService.ladder,
+            voice: basePelen.aiSettingsService.voice,
+          },
+        },
+      };
+      const noModelsTools = createSettingsTools(noModelsRuntime);
+      const noModelsDisable = noModelsTools.find((t) => t.name === "set_model_disabled")!;
+      const resB = (await noModelsDisable.execute(
+        { provider: "openai", model: "gpt-6.2-sol", disabled: true },
+        "operator",
+      )) as unknown as { ok: boolean; error?: string };
+      expect(resB.ok).toBe(false);
+      expect(resB.error).toContain("read-only");
+      expect(disabledStoreCalls).toBe(0);
+    } finally {
+      await baseDemo.stop();
+    }
+  });
+
+  test("F3 regression: set_voice_override refuses clear, browser, and local modes without calling setVoiceOverride when voice.editable is false", async () => {
+    const baseDemo = createDemoSecurityRuntime();
+    try {
+      const basePelen = baseDemo.pelen!;
+      let voiceWriteCalls = 0;
+      const readOnlyVoiceRuntime: SecurityRuntime = {
+        ...baseDemo,
+        pelen: {
+          ...basePelen,
+          setVoiceOverride() {
+            voiceWriteCalls += 1;
+          },
+          aiSettingsService: {
+            ...basePelen.aiSettingsService,
+            voice: {
+              editable: false,
+              setOverride: basePelen.aiSettingsService.voice!.setOverride,
+              resetOverride: basePelen.aiSettingsService.voice!.resetOverride,
+              resolveOverride: basePelen.aiSettingsService.voice!.resolveOverride,
+            },
+          },
+        },
+      };
+
+      const tools = createSettingsTools(readOnlyVoiceRuntime);
+      const setVoice = tools.find((t) => t.name === "set_voice_override")!;
+
+      for (const payload of [
+        { clear: true },
+        { mode: "browser" },
+        { mode: "local" },
+      ]) {
+        const res = (await setVoice.execute(payload, "operator")) as unknown as {
+          ok: boolean;
+          error?: string;
+        };
+        expect(res.ok).toBe(false);
+        expect(res.error).toContain("read-only");
+      }
+      expect(voiceWriteCalls).toBe(0);
+    } finally {
+      await baseDemo.stop();
+    }
+  });
 });
 
 describe("Auditor agent registration and /api/chat end-to-end integration", () => {
