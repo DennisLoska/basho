@@ -43,11 +43,9 @@ import {
   partitionServices,
   resolveDisplayUrl,
   resolveIpUrl,
-  serviceUrlSourceLabel,
-  systemdStateVariant,
 } from "../lib/format";
 import { fetchServices, restartService } from "../lib/security-api";
-import type { ServiceEntryDto, ServicesTailscaleDto } from "../lib/types";
+import type { ServiceEntryDto } from "../lib/types";
 import type { SecurityStore } from "../stores/security";
 
 export interface ServicesViewProps {
@@ -89,26 +87,9 @@ function matchesSearch(item: PreparedService, rawQuery: string): boolean {
   return hay.includes(query);
 }
 
-function urlSourceBadgeVariant(
-  source: ServiceEntryDto["urlSource"],
-): "info" | "success" | "secondary" | "outline" {
-  switch (source) {
-    case "public":
-      return "info";
-    case "tailscale-serve":
-      return "success";
-    case "tailscale-direct":
-      return "secondary";
-    case "local":
-    default:
-      return "outline";
-  }
-}
-
 export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
   const [services, setServices] = createSignal<ServiceEntryDto[]>([]);
   const [demo, setDemo] = createSignal(false);
-  const [tailscale, setTailscale] = createSignal<ServicesTailscaleDto | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [refreshing, setRefreshing] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -131,7 +112,6 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
       if (disposed || seq !== loadSeq) return;
       setServices(payload.services);
       setDemo(payload.demo);
-      setTailscale(payload.tailscale ?? null);
     } catch (err) {
       if (disposed || seq !== loadSeq) return;
       setError(err instanceof Error ? err.message : "Unable to load services.");
@@ -159,16 +139,14 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
   const restartDisabledReason = (entry: ServiceEntryDto): string | undefined => {
     if (!entry.id) return "Service has no restart identifier.";
     if (!entry.restartable) {
-      return entry.systemdUnit?.toLowerCase().startsWith("basho")
-        ? "Restarting Basho itself is disabled."
-        : "Unit is not currently loaded in systemd.";
+      return "Restart is unavailable for this service.";
     }
     if (!canMutate()) {
       const session = props.security?.session();
       if (session?.tokenConfigured && !session.authenticated) {
         return "Sign in under Security to restart services.";
       }
-      return "Restart requires localhost, Tailscale, or an authenticated session.";
+      return "Restart requires a local or authenticated session.";
     }
     return undefined;
   };
@@ -294,33 +272,24 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
     const activeOptional = all.filter((item) => item.entry.optional && item.online);
     const online = all.filter((item) => item.online);
     const httpsCount = online.filter(
-      (item) =>
-        item.entry.urlSource === "public" || item.entry.urlSource === "tailscale-serve",
+      (item) => item.safeUrl && item.displayUrl.startsWith("https://"),
     ).length;
     const offlineHosted = hosted.filter((item) => !item.online);
-    const failedUnits = all.filter((item) => item.entry.systemdState === "failed");
-    const activeUnits = all.filter((item) => item.entry.systemdState === "active");
     return {
       hostedTotal: hosted.length,
       activeOptionalCount: activeOptional.length,
       onlineCount: online.length,
       httpsCount,
       offlineHostedCount: offlineHosted.length,
-      failedUnitsCount: failedUnits.length,
-      activeUnitsCount: activeUnits.length,
       stoppedOptionalCount: partitioned().stoppedOptional.length,
     };
   });
 
   const headerDescription = createMemo(() => {
     if (demo()) {
-      return "Synthetic lab-node-01 services with simulated Tailscale HTTPS links and systemd restart controls.";
+      return "Simulated lab-node-01 services and live endpoint health.";
     }
-    const host = tailscale()?.magicDnsHost;
-    if (host) {
-      return `Curated host services on ${host} with Tailscale HTTPS link resolution, local health probes, and systemd restart controls.`;
-    }
-    return "Curated host services with local health probes and systemd user service controls.";
+    return "Monitored services and live endpoint health.";
   });
 
   const renderCard = (item: PreparedService, muted = false): JSX.Element => {
@@ -352,17 +321,10 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
                 </Badge>
               </Show>
             </div>
-            <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+            <div class="flex shrink-0 items-center justify-end gap-1.5">
               <Badge variant={item.online ? "success" : "destructive"}>
                 {item.online ? "Online" : "Offline"}
               </Badge>
-              <Show when={entry.systemdState}>
-                {(state) => (
-                  <Badge variant={systemdStateVariant(state())} class="font-mono text-[10px]">
-                    {state()}
-                  </Badge>
-                )}
-              </Show>
             </div>
           </div>
           <CardDescription class="line-clamp-2 text-xs">{entry.description}</CardDescription>
@@ -371,31 +333,28 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
         <CardContent class="flex flex-col gap-3 pt-0">
           <div class="flex flex-col gap-1.5 rounded-md border border-border/60 bg-muted/30 px-2.5 py-2">
             <div class="flex items-center justify-between gap-2">
-              <Badge variant={urlSourceBadgeVariant(entry.urlSource)} class="text-[10px]">
-                {serviceUrlSourceLabel(entry.urlSource)}
-              </Badge>
-              <span class="font-mono text-[11px] text-muted-foreground tabular-nums">
+              <Show
+                when={item.safeUrl}
+                fallback={
+                  <span class="truncate font-mono text-xs text-muted-foreground">
+                    Unsafe URL
+                  </span>
+                }
+              >
+                <a
+                  href={item.displayUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-primary hover:underline"
+                >
+                  <span class="truncate">{item.displayUrl}</span>
+                  <IconExternalLink size={12} class="shrink-0" />
+                </a>
+              </Show>
+              <span class="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
                 {item.localMeta}
               </span>
             </div>
-            <Show
-              when={item.safeUrl}
-              fallback={
-                <span class="truncate font-mono text-xs text-muted-foreground">
-                  Unsafe URL
-                </span>
-              }
-            >
-              <a
-                href={item.displayUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-primary hover:underline"
-              >
-                <span class="truncate">{item.displayUrl}</span>
-                <IconExternalLink size={12} class="shrink-0" />
-              </a>
-            </Show>
             <Show when={item.ipUrl && item.ipUrl !== item.displayUrl ? item.ipUrl : undefined}>
               {(ipUrl) => (
                 <div class="flex min-w-0 items-center gap-1.5 border-t border-border/50 pt-1.5">
@@ -416,19 +375,6 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
             </Show>
           </div>
 
-          <Show when={entry.systemdUnit}>
-            {(unit) => (
-              <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                <span class="truncate font-mono text-[11px]">{unit()}</span>
-                <Show when={entry.systemdSubState && entry.systemdSubState !== entry.systemdState}>
-                  <span class="shrink-0 font-mono text-[10px] opacity-80">
-                    ({entry.systemdSubState})
-                  </span>
-                </Show>
-              </div>
-            )}
-          </Show>
-
           <Show when={feedback()}>
             {(fb) => (
               <p
@@ -445,14 +391,14 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
           </Show>
         </CardContent>
 
-        <Show when={entry.systemdUnit}>
+        <Show when={entry.restartable}>
           <CardFooter class="flex items-center justify-end gap-2 pt-2">
             <Button
               variant="outline"
               size="sm"
               loading={isRestarting()}
               disabled={isRestarting() || Boolean(disabledReason())}
-              title={disabledReason() ?? `Restart ${entry.systemdUnit}`}
+              title={disabledReason() ?? `Restart ${entry.name}`}
               aria-label={`Restart ${entry.name}`}
               onClick={() => {
                 void handleRestart(entry);
@@ -469,7 +415,11 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
     );
   };
 
-  const renderRow = (item: PreparedService, muted = false): JSX.Element => {
+  const renderRow = (
+    item: PreparedService,
+    muted = false,
+    showActionColumn = false,
+  ): JSX.Element => {
     const entry = item.entry;
     const isRestarting = () => Boolean(item.id && restartingIds().has(item.id));
     const feedback = () => (item.id ? feedbackById()[item.id] : undefined);
@@ -513,45 +463,31 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
         </TableCell>
 
         <TableCell class="whitespace-nowrap align-middle">
-          <div class="flex items-center gap-1.5">
-            <Badge variant={item.online ? "success" : "destructive"}>
-              {item.online ? "Online" : "Offline"}
-            </Badge>
-            <Show when={entry.systemdState}>
-              {(state) => (
-                <Badge variant={systemdStateVariant(state())} class="font-mono text-[10px]">
-                  {state()}
-                </Badge>
-              )}
-            </Show>
-          </div>
+          <Badge variant={item.online ? "success" : "destructive"}>
+            {item.online ? "Online" : "Offline"}
+          </Badge>
         </TableCell>
 
-        <TableCell class="max-w-[340px] align-middle">
+        <TableCell class="max-w-[360px] align-middle">
           <div class="flex min-w-0 flex-col gap-1">
-            <div class="flex min-w-0 items-center gap-1.5">
-              <Badge variant={urlSourceBadgeVariant(entry.urlSource)} class="shrink-0 text-[10px]">
-                {serviceUrlSourceLabel(entry.urlSource)}
-              </Badge>
-              <Show
-                when={item.safeUrl}
-                fallback={
-                  <span class="truncate font-mono text-xs text-muted-foreground">
-                    Unsafe URL
-                  </span>
-                }
+            <Show
+              when={item.safeUrl}
+              fallback={
+                <span class="truncate font-mono text-xs text-muted-foreground">
+                  Unsafe URL
+                </span>
+              }
+            >
+              <a
+                href={item.displayUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-primary hover:underline"
               >
-                <a
-                  href={item.displayUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-primary hover:underline"
-                >
-                  <span class="truncate">{item.displayUrl}</span>
-                  <IconExternalLink size={12} class="shrink-0" />
-                </a>
-              </Show>
-            </div>
+                <span class="truncate">{item.displayUrl}</span>
+                <IconExternalLink size={12} class="shrink-0" />
+              </a>
+            </Show>
             <Show when={item.ipUrl && item.ipUrl !== item.displayUrl ? item.ipUrl : undefined}>
               {(ipUrl) => (
                 <div class="flex min-w-0 items-center gap-1.5">
@@ -574,48 +510,33 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
         </TableCell>
 
         <TableCell class="whitespace-nowrap align-middle">
-          <div class="flex flex-col gap-0.5">
-            <Show
-              when={entry.systemdUnit}
-              fallback={<span class="font-mono text-xs text-muted-foreground">-</span>}
-            >
-              {(unit) => (
-                <div class="flex items-center gap-1.5 font-mono text-xs text-foreground">
-                  <span class="truncate">{unit()}</span>
-                  <Show when={entry.systemdSubState && entry.systemdSubState !== entry.systemdState}>
-                    <span class="text-[10px] text-muted-foreground">
-                      ({entry.systemdSubState})
-                    </span>
-                  </Show>
-                </div>
-              )}
-            </Show>
-            <span class="font-mono text-[11px] text-muted-foreground tabular-nums">
-              {item.localMeta}
-            </span>
-          </div>
+          <span class="font-mono text-xs text-muted-foreground tabular-nums">
+            {item.localMeta}
+          </span>
         </TableCell>
 
-        <TableCell class="whitespace-nowrap text-right align-middle">
-          <Show when={entry.systemdUnit}>
-            <Button
-              variant="outline"
-              size="sm"
-              loading={isRestarting()}
-              disabled={isRestarting() || Boolean(disabledReason())}
-              title={disabledReason() ?? `Restart ${entry.systemdUnit}`}
-              aria-label={`Restart ${entry.name}`}
-              onClick={() => {
-                void handleRestart(entry);
-              }}
-            >
-              <Show when={!isRestarting()}>
-                <IconRefresh size={13} />
-              </Show>
-              <span>{isRestarting() ? "Restarting..." : "Restart"}</span>
-            </Button>
-          </Show>
-        </TableCell>
+        <Show when={showActionColumn}>
+          <TableCell class="whitespace-nowrap text-right align-middle">
+            <Show when={entry.restartable}>
+              <Button
+                variant="outline"
+                size="sm"
+                loading={isRestarting()}
+                disabled={isRestarting() || Boolean(disabledReason())}
+                title={disabledReason() ?? `Restart ${entry.name}`}
+                aria-label={`Restart ${entry.name}`}
+                onClick={() => {
+                  void handleRestart(entry);
+                }}
+              >
+                <Show when={!isRestarting()}>
+                  <IconRefresh size={13} />
+                </Show>
+                <span>{isRestarting() ? "Restarting..." : "Restart"}</span>
+              </Button>
+            </Show>
+          </TableCell>
+        </Show>
       </TableRow>
     );
   };
@@ -623,38 +544,43 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
   const renderServiceCollection = (
     items: readonly PreparedService[],
     muted = false,
-  ): JSX.Element => (
-    <>
-      <div
-        class={
-          muted
-            ? "hidden overflow-hidden rounded-xl border border-dashed border-border/60 bg-card/60 lg:block"
-            : "hidden overflow-hidden rounded-xl border border-border/60 bg-card lg:block"
-        }
-      >
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Service</TableHead>
-              <TableHead>Status</TableHead>
-              <TableHead>Endpoints</TableHead>
-              <TableHead>Unit / Local</TableHead>
-              <TableHead class="text-right">Action</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            <For each={items}>{(item) => renderRow(item, muted)}</For>
-          </TableBody>
-        </Table>
-      </div>
+  ): JSX.Element => {
+    const showActionColumn = items.some((item) => item.entry.restartable);
+    return (
+      <>
+        <div
+          class={
+            muted
+              ? "hidden overflow-hidden rounded-xl border border-dashed border-border/60 bg-card/60 lg:block"
+              : "hidden overflow-hidden rounded-xl border border-border/60 bg-card lg:block"
+          }
+        >
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Service</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Endpoints</TableHead>
+                <TableHead>Local</TableHead>
+                <Show when={showActionColumn}>
+                  <TableHead class="text-right">Action</TableHead>
+                </Show>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <For each={items}>{(item) => renderRow(item, muted, showActionColumn)}</For>
+            </TableBody>
+          </Table>
+        </div>
 
-      <div class="lg:hidden">
-        <Grid columns={{ base: 1, md: 2 }} gap="md">
-          <For each={items}>{(item) => renderCard(item, muted)}</For>
-        </Grid>
-      </div>
-    </>
-  );
+        <div class="lg:hidden">
+          <Grid columns={{ base: 1, md: 2 }} gap="md">
+            <For each={items}>{(item) => renderCard(item, muted)}</For>
+          </Grid>
+        </div>
+      </>
+    );
+  };
 
   return (
     <VStack gap="xl" class="mx-auto w-full max-w-7xl px-4 py-6 md:px-6">
@@ -703,23 +629,15 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
           deltaTone={counts().onlineCount > 0 ? "positive" : "neutral"}
           subtitle={
             counts().httpsCount > 0
-              ? `${counts().httpsCount} via HTTPS (Public / Tailscale Serve)`
-              : "Server-verified local probes"
+              ? `${counts().httpsCount} via HTTPS`
+              : "Live endpoint probes"
           }
         />
         <MetricCard
-          label={counts().failedUnitsCount > 0 ? "Offline / Failed" : "Offline Hosted"}
+          label="Offline"
           value={counts().offlineHostedCount}
-          tone={
-            counts().offlineHostedCount > 0 || counts().failedUnitsCount > 0
-              ? "warning"
-              : "normal"
-          }
-          subtitle={
-            counts().failedUnitsCount > 0
-              ? `${counts().failedUnitsCount} failed systemd unit(s)`
-              : `${counts().activeUnitsCount} active systemd units`
-          }
+          tone={counts().offlineHostedCount > 0 ? "warning" : "normal"}
+          subtitle={`${counts().hostedTotal - counts().offlineHostedCount} of ${counts().hostedTotal} hosted online`}
         />
       </Grid>
 
@@ -732,7 +650,7 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
           <Input
             type="search"
             aria-label="Filter services"
-            placeholder="Filter by name, unit, port, or URL..."
+            placeholder="Filter by name, port, or URL..."
             class="pl-8"
             value={searchQuery()}
             onInput={(e) => setSearchQuery(e.currentTarget.value)}
