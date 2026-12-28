@@ -694,39 +694,71 @@ function matchKnownDemoServiceInText(text: string): string | null {
   return null;
 }
 
+const GENERIC_POST_SERVICE_WORDS = new Set([
+  "log",
+  "logs",
+  "attack",
+  "attacks",
+  "status",
+  "state",
+  "failed",
+  "error",
+  "errors",
+  "issue",
+  "issues",
+  "alert",
+  "alerts",
+  "port",
+  "ports",
+  "list",
+  "unit",
+  "units",
+  "health",
+  "the",
+  "a",
+  "an",
+  "for",
+  "of",
+  "on",
+  "in",
+  "to",
+  "with",
+  "and",
+  "or",
+]);
+
 function chooseDemoToolCall(userPrompt: string, availableTools: readonly string[]): ToolCall | null {
   const pick = (name: string, args: Record<string, unknown> = {}): ToolCall | null =>
     availableTools.includes(name)
       ? { id: `demo-call-${crypto.randomUUID().slice(0, 8)}`, name, arguments: JSON.stringify(args) }
       : null;
 
-  const explicitControlStopWords = new Set([
-    "the",
-    "a",
-    "an",
-    "this",
-    "that",
-    "my",
-    "any",
-    "all",
-  ]);
-  const explicitControl =
-    userPrompt.match(
-      /\b(start|stop|restart)\s+(?:the\s+)?service\s+([a-z0-9][a-z0-9-]{0,63})\b/i,
-    ) ??
-    userPrompt.match(
-      /\b(start|stop|restart)\s+(?:the\s+)?([a-z0-9][a-z0-9-]{0,63})\s+service\b/i,
-    );
-  if (
-    explicitControl &&
-    !explicitControlStopWords.has(explicitControl[2]!.toLowerCase())
-  ) {
-    const action = explicitControl[1]!.toLowerCase();
-    const rawTarget = explicitControl[2]!.toLowerCase();
-    const resolved = resolveDemoServiceTarget(rawTarget) ?? rawTarget;
-    return pick("control_service", { id: resolved, action });
+  // 1a. Explicit "start|stop|restart [the] service <id>" (service precedes <id>)
+  const explicitServiceAfterControl = userPrompt.match(
+    /\b(start|stop|restart)\s+(?:the\s+)?service\s+([a-z0-9][a-z0-9-]{0,63})\b/i,
+  );
+  if (explicitServiceAfterControl) {
+    const action = explicitServiceAfterControl[1]!.toLowerCase();
+    const rawTarget = explicitServiceAfterControl[2]!.toLowerCase();
+    if (!GENERIC_POST_SERVICE_WORDS.has(rawTarget)) {
+      const resolved = resolveDemoServiceTarget(rawTarget) ?? rawTarget;
+      return pick("control_service", { id: resolved, action });
+    }
   }
 
+  // 1b. "<action> [the] <word> service" ONLY when <word> resolves to a known demo service
+  const wordBeforeServiceControl = userPrompt.match(
+    /\b(start|stop|restart)\s+(?:the\s+)?([a-z0-9][a-z0-9-]{0,63})\s+service\b/i,
+  );
+  if (wordBeforeServiceControl) {
+    const action = wordBeforeServiceControl[1]!.toLowerCase();
+    const resolved = resolveDemoServiceTarget(wordBeforeServiceControl[2]!);
+    if (resolved) {
+      return pick("control_service", { id: resolved, action });
+    }
+  }
+
+  // 1c. "<action> [the] <known demo service id or name>"
   const actionMatch = userPrompt.match(/\b(start|stop|restart)\s+(?:the\s+)?(.+)/i);
   if (actionMatch) {
     const action = actionMatch[1]!.toLowerCase();
@@ -744,42 +776,37 @@ function chooseDemoToolCall(userPrompt: string, availableTools: readonly string[
     }
   }
 
-  const explicitServiceLogs =
-    userPrompt.match(
-      /\blogs?\s+(?:for|of)\s+(?:the\s+)?service\s+([a-z0-9][a-z0-9-]{0,63})\b/i,
-    ) ??
-    userPrompt.match(
-      /\blogs?\s+(?:for|of)\s+(?:the\s+)?([a-z0-9][a-z0-9-]{0,63})\s+service\b/i,
-    ) ??
-    userPrompt.match(/\b([a-z0-9][a-z0-9-]{0,63})\s+service\s+logs?\b/i);
-  const explicitLogVerbStopWords = new Set([
-    "show",
-    "get",
-    "check",
-    "read",
-    "view",
-    "list",
-    "the",
-    "a",
-    "an",
-    "all",
-    "my",
-  ]);
-  if (
-    explicitServiceLogs?.[1] &&
-    !explicitLogVerbStopWords.has(explicitServiceLogs[1].toLowerCase())
-  ) {
-    const rawId = explicitServiceLogs[1].toLowerCase();
-    const resolved = resolveDemoServiceTarget(rawId) ?? rawId;
-    return pick("get_service_logs", { id: resolved, lines: 20 });
+  // 2a. Explicit "logs for|of [the] service <id>" (service precedes <id>)
+  const explicitServiceAfterLogs = userPrompt.match(
+    /\blogs?\s+(?:for|of)\s+(?:the\s+)?service\s+([a-z0-9][a-z0-9-]{0,63})\b/i,
+  );
+  if (explicitServiceAfterLogs?.[1]) {
+    const rawId = explicitServiceAfterLogs[1].toLowerCase();
+    if (!GENERIC_POST_SERVICE_WORDS.has(rawId)) {
+      const resolved = resolveDemoServiceTarget(rawId) ?? rawId;
+      return pick("get_service_logs", { id: resolved, lines: 20 });
+    }
   }
 
+  // 2b. "<word> service logs" or "logs for|of [the] <word> service" ONLY when <word> resolves to a known demo service
+  const wordBeforeServiceLogs =
+    userPrompt.match(
+      /\blogs?\s+(?:for|of)\s+(?:the\s+)?([a-z0-9][a-z0-9-]{0,63})\s+service\b/i,
+    ) ?? userPrompt.match(/\b([a-z0-9][a-z0-9-]{0,63})\s+service\s+logs?\b/i);
+  if (wordBeforeServiceLogs?.[1]) {
+    const resolved = resolveDemoServiceTarget(wordBeforeServiceLogs[1]);
+    if (resolved) {
+      return pick("get_service_logs", { id: resolved, lines: 20 });
+    }
+  }
+
+  // 2c. Known demo service mentioned alongside "log(s)" or "journalctl" (or explicit "journalctl")
   if (/\b(logs?|journalctl)\b/i.test(userPrompt)) {
     const knownDemoId = matchKnownDemoServiceInText(userPrompt);
     if (knownDemoId) {
       return pick("get_service_logs", { id: knownDemoId, lines: 20 });
     }
-    if (/\b(service\s+logs?|journalctl)\b/i.test(userPrompt)) {
+    if (/\bjournalctl\b/i.test(userPrompt)) {
       return pick("get_service_logs", { id: "comfyui", lines: 20 });
     }
   }
@@ -822,7 +849,7 @@ function chooseDemoToolCall(userPrompt: string, availableTools: readonly string[
     return pick("list_services", status === "all" ? {} : { status });
   }
 
-  if (/\b(process|processes|pid|timer|timers|service|workload)\b/i.test(userPrompt)) {
+  if (/\b(process|processes|pid|timer|timers|workload)\b/i.test(userPrompt)) {
     return pick("list_processes");
   }
   if (/\b(port|ports|socket|sockets|exposure|exposed|listener|listeners|ufw|firewall)\b/i.test(userPrompt)) {
@@ -842,6 +869,9 @@ function chooseDemoToolCall(userPrompt: string, availableTools: readonly string[
   }
   if (/\b(finding|findings|warn|warning|warnings|breach|alert|alerts|issue|issues|problem)\b/i.test(userPrompt)) {
     return pick("list_findings");
+  }
+  if (/\bservice\b/i.test(userPrompt)) {
+    return pick("list_services");
   }
   return pick("get_security_overview");
 }

@@ -939,6 +939,143 @@ describe("chat-tools/services-tools", () => {
     expect(joined).toContain("Normal line on /dev/nvme0n1 disk-0 ready");
   });
 
+  test("R2-F1 regression: scrubs prefixed/camelCase/env keys, quotes containing opposite quotes/escapes, and JSON array cookies", async () => {
+    const rawLogs = [
+      '2026-12-28T22:11:06+0000 flux svc[1]: DB_PASSWORD=dbPassEnv1 JWT_SECRET=jwtSecEnv2 AUTH_TOKEN=authTokEnv3 OPENAI_API_KEY=oaiKeyEnv4',
+      '2026-12-28T22:11:05+0000 flux svc[1]: {"db_password":"jsonDbPass5","password":"don\'t-leak-me","client_secret":"say \\"quoted\\" sec6"}',
+      "2026-12-28T22:11:04+0000 flux svc[1]: single='ok' DB_PASSWORD='has \"double\" quotes7' myApiKey=camelKey8 mySecret=camelSec9",
+      "2026-12-28T22:11:03+0000 flux svc[1]: GET /cb?oauth_token=oauthTok10&state=safe_state",
+      '2026-12-28T22:11:02+0000 flux svc[1]: {"Set-Cookie":["sid=secret123; HttpOnly","csrf=abc999"],"Cookie":["c1=cookieSecret11"],"status":200}',
+      '2026-12-28T22:11:01+0000 flux svc[1]: {"token_count":42,"password_hash_rounds":12}',
+    ].join("\n");
+
+    const [, , getServiceLogs] = createServicesTools({
+      getServiceConfigs: () => FIXTURE_CONFIGS,
+      runJournalctl: async () => ({
+        ok: true,
+        stdout: `${rawLogs}\n`,
+      }),
+    });
+
+    const res = await getServiceLogs.execute({ id: "art-attack" }, "operator");
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error("expected ok");
+    const joined = res.lines.join("\n");
+
+    for (const leaked of [
+      "dbPassEnv1",
+      "jwtSecEnv2",
+      "authTokEnv3",
+      "oaiKeyEnv4",
+      "jsonDbPass5",
+      "don't-leak-me",
+      "sec6",
+      "quotes7",
+      "camelKey8",
+      "camelSec9",
+      "oauthTok10",
+      "secret123",
+      "abc999",
+      "cookieSecret11",
+    ]) {
+      expect(joined).not.toContain(leaked);
+    }
+
+    expect(joined).toContain('{"Set-Cookie":["[redacted]"],"Cookie":["[redacted]"],"status":200}');
+    expect(joined).toContain("&state=safe_state");
+    expect(joined).toContain('"token_count":42');
+    expect(joined).toContain('"password_hash_rounds":12');
+  });
+
+  test("R2-F2 regression: chronological PEM scrubbing handles complete, trailing unclosed, leading truncated, and combined blocks, plus 16 KiB front-drop", async () => {
+    // 1. Newer unclosed PEM block following an older complete PEM block:
+    //    zero key bytes leak and earliest + intervening safe logs survive!
+    const combinedReverseLogs = [
+      "2026-12-28T22:20:06+0000 flux svc[1]: NEWER_UNCLOSED_KEY_BODY_LINE_2",
+      "2026-12-28T22:20:06+0000 flux svc[1]: NEWER_UNCLOSED_KEY_BODY_LINE_1",
+      "2026-12-28T22:20:06+0000 flux svc[1]: -----BEGIN PRIVATE KEY-----",
+      "2026-12-28T22:20:05+0000 flux svc[1]: intervening safe log message",
+      "2026-12-28T22:20:04+0000 flux svc[1]: -----END PRIVATE KEY-----",
+      "2026-12-28T22:20:04+0000 flux svc[1]: OLDER_COMPLETE_KEY_BODY",
+      "2026-12-28T22:20:04+0000 flux svc[1]: -----BEGIN PRIVATE KEY-----",
+      "2026-12-28T22:20:03+0000 flux svc[1]: earliest safe log message",
+    ].join("\n");
+
+    const [, , getCombinedLogs] = createServicesTools({
+      getServiceConfigs: () => FIXTURE_CONFIGS,
+      runJournalctl: async () => ({
+        ok: true,
+        stdout: `${combinedReverseLogs}\n`,
+      }),
+    });
+
+    const combinedRes = await getCombinedLogs.execute({ id: "art-attack" }, "operator");
+    expect(combinedRes.ok).toBe(true);
+    if (!combinedRes.ok) throw new Error("expected ok");
+    const combinedJoined = combinedRes.lines.join("\n");
+    expect(combinedJoined).not.toContain("OLDER_COMPLETE_KEY_BODY");
+    expect(combinedJoined).not.toContain("NEWER_UNCLOSED_KEY_BODY_LINE_1");
+    expect(combinedJoined).not.toContain("NEWER_UNCLOSED_KEY_BODY_LINE_2");
+    expect(combinedJoined).toContain("earliest safe log message");
+    expect(combinedJoined).toContain("intervening safe log message");
+    expect(combinedJoined).toContain("[redacted-private-key]");
+    expect(combinedRes.lines[0]).toContain("earliest safe log message");
+
+    // 2. Leading truncated PEM block (oldest BEGIN dropped before window, ending with END):
+    //    leading key body is scrubbed while newer safe logs survive!
+    const leadingTruncatedReverseLogs = [
+      "2026-12-28T22:21:05+0000 flux svc[1]: newest safe log after leading key",
+      "2026-12-28T22:21:04+0000 flux svc[1]: -----END RSA PRIVATE KEY-----",
+      "2026-12-28T22:21:04+0000 flux svc[1]: TRUNCATED_LEADING_KEY_BODY_SECRET",
+    ].join("\n");
+
+    const [, , getLeadingLogs] = createServicesTools({
+      getServiceConfigs: () => FIXTURE_CONFIGS,
+      runJournalctl: async () => ({
+        ok: true,
+        stdout: `${leadingTruncatedReverseLogs}\n`,
+      }),
+    });
+
+    const leadingRes = await getLeadingLogs.execute({ id: "art-attack" }, "operator");
+    expect(leadingRes.ok).toBe(true);
+    if (!leadingRes.ok) throw new Error("expected ok");
+    const leadingJoined = leadingRes.lines.join("\n");
+    expect(leadingJoined).not.toContain("TRUNCATED_LEADING_KEY_BODY_SECRET");
+    expect(leadingJoined).toContain("[redacted-private-key]");
+    expect(leadingJoined).toContain("newest safe log after leading key");
+
+    // 3. Multi-line short-iso entry stays intact when reversing, and 16 KiB front-drop keeps newest lines intact
+    const paddedReverse: string[] = [
+      "2026-12-28T22:30:59+0000 flux svc[1]: BRAND_NEW_LINE_KEPT",
+      "2026-12-28T22:30:58+0000 flux svc[1]: -----BEGIN EC PRIVATE KEY-----\nMULTILINE_INLINE_SECRET_BODY\n-----END EC PRIVATE KEY-----",
+    ];
+    for (let i = 200; i >= 1; i -= 1) {
+      paddedReverse.push(
+        `2026-12-28T22:25:${String(i % 60).padStart(2, "0")}+0000 flux svc[1]: old-${String(i).padStart(3, "0")} ${"p".repeat(120)}`,
+      );
+    }
+
+    const [, , getFrontDropLogs] = createServicesTools({
+      getServiceConfigs: () => FIXTURE_CONFIGS,
+      runJournalctl: async () => ({
+        ok: true,
+        stdout: `${paddedReverse.join("\n")}\n`,
+      }),
+    });
+
+    const frontDropRes = await getFrontDropLogs.execute({ id: "art-attack" }, "operator");
+    expect(frontDropRes.ok).toBe(true);
+    if (!frontDropRes.ok) throw new Error("expected ok");
+    expect(frontDropRes.truncated).toBe(true);
+    expect(Buffer.byteLength(frontDropRes.lines.join("\n"), "utf8")).toBeLessThanOrEqual(16 * 1024);
+    expect(frontDropRes.lines[frontDropRes.lines.length - 1]).toContain("BRAND_NEW_LINE_KEPT");
+    expect(frontDropRes.lines.join("\n")).not.toContain("MULTILINE_INLINE_SECRET_BODY");
+    expect(frontDropRes.lines.join("\n")).toContain("[redacted-private-key]");
+    // Oldest entries (old-001) were dropped from the front
+    expect(frontDropRes.lines.join("\n")).not.toContain("old-001");
+  });
+
   test("control_service prevents concurrent duplicate actions on the same service ID", async () => {
     let started!: () => void;
     let release!: () => void;
@@ -1354,6 +1491,45 @@ describe("Security Auditor agent registration, guardrails, and /api/chat integra
       const explicitSvcRestartSse = await sendChatPrompt(app, authHeaders, "Restart service ollama");
       expect(explicitSvcRestartSse).toContain("control_service");
       expect(explicitSvcRestartSse).toContain("ollama.service");
+
+      // R2-F3 regressions: arbitrary words before "service" must NOT hijack into get_service_logs or control_service
+      const recentSvcLogsSse = await sendChatPrompt(app, authHeaders, "Show recent service logs");
+      expect(recentSvcLogsSse).toContain("list_recent_events");
+      expect(recentSvcLogsSse).not.toContain("get_service_logs");
+
+      const recentComfyLogsSse = await sendChatPrompt(
+        app,
+        authHeaders,
+        "Show recent service logs for comfyui",
+      );
+      expect(recentComfyLogsSse).toContain("get_service_logs");
+      expect(recentComfyLogsSse).toContain("comfyui.service");
+
+      const tailComfyLogsSse = await sendChatPrompt(
+        app,
+        authHeaders,
+        "Tail service logs for comfyui",
+      );
+      expect(tailComfyLogsSse).toContain("get_service_logs");
+      expect(tailComfyLogsSse).toContain("comfyui.service");
+
+      const systemdSvcLogsSse = await sendChatPrompt(app, authHeaders, "Show systemd service logs");
+      expect(systemdSvcLogsSse).toContain("list_recent_events");
+      expect(systemdSvcLogsSse).not.toContain("get_service_logs");
+
+      const stopSshSvcAttacksSse = await sendChatPrompt(
+        app,
+        authHeaders,
+        "How do I stop SSH service attacks?",
+      );
+      expect(stopSshSvcAttacksSse).not.toContain("control_service");
+      expect(
+        stopSshSvcAttacksSse.includes("list_recent_events") ||
+          stopSshSvcAttacksSse.includes("list_containment"),
+      ).toBe(true);
+
+      const stopFailedSvcSse = await sendChatPrompt(app, authHeaders, "Stop failed service");
+      expect(stopFailedSvcSse).not.toContain("control_service");
     } finally {
       await runtime.stop();
     }

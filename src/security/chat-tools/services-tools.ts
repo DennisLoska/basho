@@ -23,7 +23,7 @@ import {
 } from "../../services/systemd";
 import { redactSecrets } from "../config";
 import { DEMO_TAILSCALE_HOST, getDemoServices } from "../demo";
-import { isPlainObject, runBoundedCommand, truncateUtf8 } from "./exec";
+import { isPlainObject, runBoundedCommand } from "./exec";
 
 const JOURNAL_TIMEOUT_MS = 3_000;
 const MAX_JOURNAL_OUTPUT_BYTES = 16 * 1024;
@@ -64,37 +64,47 @@ function isServiceAction(value: unknown): value is ServiceLifecycleAction {
   return value === "start" || value === "stop" || value === "restart";
 }
 
-const SENSITIVE_PARAM_KEYS =
-  "(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key)";
+const SENSITIVE_KEY_SUFFIX =
+  "(?:password|passwd|secret(?:[_-]?key)?|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key)";
 
-const PEM_PRIVATE_KEY_CLOSED_FORWARD_PATTERN =
+const ISO_ENTRY_START_PATTERN = /^\d{4}-\d{2}-\d{2}T/;
+
+const PEM_PRIVATE_KEY_CLOSED_PATTERN =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
-const PEM_PRIVATE_KEY_CLOSED_REVERSE_PATTERN =
-  /-----END [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g;
-
-const PEM_PRIVATE_KEY_OPEN_FORWARD_PATTERN =
+const PEM_PRIVATE_KEY_TRAILING_PATTERN =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
 
-const PEM_PRIVATE_KEY_OPEN_REVERSE_PATTERN =
-  /-----END [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
+const PEM_PRIVATE_KEY_LEADING_PATTERN =
+  /^[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/;
 
 const CREDENTIALED_URI_PATTERN =
   /\b([a-zA-Z][a-zA-Z0-9+.-]{1,20}:\/\/)([^\s/@"'<>]*):([^\s/@"'<>]+)@/g;
 
-const QUOTED_COOKIE_PATTERN =
-  /(["'](?:set-)?cookie["']\s*:\s*)(["'])([^"'\r\n]*)\2/gi;
+const JSON_ARRAY_COOKIE_PATTERN =
+  /(["'](?:set-)?cookie["']\s*:\s*)\[\s*(?:"(?:\\.|[^"\r\n])*"|'(?:\\.|[^'\r\n])*')(?:\s*,\s*(?:"(?:\\.|[^"\r\n])*"|'(?:\\.|[^'\r\n])*'))*\s*\]/gi;
+
+const DOUBLE_QUOTED_COOKIE_PATTERN =
+  /(["'](?:set-)?cookie["']\s*:\s*)"(?!\[redacted\]")(?:\\.|[^"\r\n])+"/gi;
+
+const SINGLE_QUOTED_COOKIE_PATTERN =
+  /(["'](?:set-)?cookie["']\s*:\s*)'(?!\[redacted\]')(?:\\.|[^'\r\n])+'/gi;
 
 const HEADER_COOKIE_PATTERN =
   /\b((?:set-)?cookie\s*[:=]\s*)(?!\[redacted\])([^\r\n]+)/gi;
 
-const QUOTED_SENSITIVE_PARAM_PATTERN = new RegExp(
-  `(["']?\\b${SENSITIVE_PARAM_KEYS}["']?\\s*[:=]\\s*)(["'])(?!\\[redacted\\])([^"'\\r\\n]+)\\2`,
+const DOUBLE_QUOTED_SENSITIVE_PARAM_PATTERN = new RegExp(
+  `((?:^|[^A-Za-z0-9_-])["']?[A-Za-z0-9_-]*${SENSITIVE_KEY_SUFFIX}["']?\\s*[:=]\\s*)"(?!\\[redacted\\]")(?:\\\\.|[^"\\r\\n])+"`,
+  "gi",
+);
+
+const SINGLE_QUOTED_SENSITIVE_PARAM_PATTERN = new RegExp(
+  `((?:^|[^A-Za-z0-9_-])["']?[A-Za-z0-9_-]*${SENSITIVE_KEY_SUFFIX}["']?\\s*[:=]\\s*)'(?!\\[redacted\\]')(?:\\\\.|[^'\\r\\n])+'`,
   "gi",
 );
 
 const UNQUOTED_SENSITIVE_PARAM_PATTERN = new RegExp(
-  `(\\b${SENSITIVE_PARAM_KEYS}\\s*[:=]\\s*)(?!\\[redacted\\])([^\\s&"'\\r\\n,;}]+)`,
+  `((?:^|[^A-Za-z0-9_-])["']?[A-Za-z0-9_-]*${SENSITIVE_KEY_SUFFIX}["']?\\s*[:=]\\s*)(?!\\[redacted\\])([^\\s&"'\\r\\n,;}]+)`,
   "gi",
 );
 
@@ -104,14 +114,20 @@ const COMMON_SECRET_PREFIX_PATTERN =
 function scrubLogSecrets(text: string): string {
   if (!text) return text;
   let result = text;
-  result = result.replace(PEM_PRIVATE_KEY_CLOSED_FORWARD_PATTERN, "[redacted]");
-  result = result.replace(PEM_PRIVATE_KEY_CLOSED_REVERSE_PATTERN, "[redacted]");
-  result = result.replace(PEM_PRIVATE_KEY_OPEN_FORWARD_PATTERN, "[redacted]");
-  result = result.replace(PEM_PRIVATE_KEY_OPEN_REVERSE_PATTERN, "[redacted]");
+  // Strictly forward chronological PEM scrubbing (input is already in chronological order):
+  // 1. Complete BEGIN...END blocks
+  // 2. Unclosed trailing block cut off at newest end
+  // 3. Unclosed leading block whose BEGIN was truncated at oldest end
+  result = result.replace(PEM_PRIVATE_KEY_CLOSED_PATTERN, "[redacted-private-key]");
+  result = result.replace(PEM_PRIVATE_KEY_TRAILING_PATTERN, "[redacted-private-key]");
+  result = result.replace(PEM_PRIVATE_KEY_LEADING_PATTERN, "[redacted-private-key]");
   result = result.replace(CREDENTIALED_URI_PATTERN, "$1[redacted]@");
-  result = result.replace(QUOTED_COOKIE_PATTERN, "$1$2[redacted]$2");
+  result = result.replace(JSON_ARRAY_COOKIE_PATTERN, '$1["[redacted]"]');
+  result = result.replace(DOUBLE_QUOTED_COOKIE_PATTERN, '$1"[redacted]"');
+  result = result.replace(SINGLE_QUOTED_COOKIE_PATTERN, "$1'[redacted]'");
   result = result.replace(HEADER_COOKIE_PATTERN, "$1[redacted]");
-  result = result.replace(QUOTED_SENSITIVE_PARAM_PATTERN, "$1$2[redacted]$2");
+  result = result.replace(DOUBLE_QUOTED_SENSITIVE_PARAM_PATTERN, '$1"[redacted]"');
+  result = result.replace(SINGLE_QUOTED_SENSITIVE_PARAM_PATTERN, "$1'[redacted]'");
   result = result.replace(UNQUOTED_SENSITIVE_PARAM_PATTERN, "$1[redacted]");
   result = result.replace(COMMON_SECRET_PREFIX_PATTERN, "[redacted]");
   return result;
@@ -127,6 +143,64 @@ function dropIncompleteTrailingLine(text: string): string {
   if (!text || text.endsWith("\n")) return text;
   const lastNewline = text.lastIndexOf("\n");
   return lastNewline === -1 ? "" : text.slice(0, lastNewline + 1);
+}
+
+function reverseJournalOutputToChronological(raw: string): string {
+  const rawLines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0);
+  if (rawLines.length <= 1) {
+    return rawLines.join("\n");
+  }
+
+  const hasIsoEntries = rawLines.some((line) => ISO_ENTRY_START_PATTERN.test(line));
+  if (!hasIsoEntries) {
+    return [...rawLines].reverse().join("\n");
+  }
+
+  // Group multi-line short-iso entries so continuation lines stay in forward order
+  // inside each entry while reversing the sequence of entries to chronological order.
+  const entries: string[][] = [];
+  let current: string[] | null = null;
+  for (const line of rawLines) {
+    if (ISO_ENTRY_START_PATTERN.test(line)) {
+      if (current) entries.push(current);
+      current = [line];
+    } else if (current) {
+      current.push(line);
+    } else {
+      entries.push([line]);
+    }
+  }
+  if (current) entries.push(current);
+
+  entries.reverse();
+  return entries.flatMap((entry) => entry).join("\n");
+}
+
+function capChronologicalLinesByBytes(
+  lines: readonly string[],
+  maxBytes: number,
+): { lines: string[]; truncated: boolean } {
+  const keptReversed: string[] = [];
+  let totalBytes = 0;
+  let truncated = false;
+
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    const separatorBytes = keptReversed.length > 0 ? 1 : 0;
+    if (totalBytes + separatorBytes + lineBytes > maxBytes) {
+      truncated = true;
+      break;
+    }
+    keptReversed.push(line);
+    totalBytes += separatorBytes + lineBytes;
+  }
+
+  keptReversed.reverse();
+  return { lines: keptReversed, truncated };
 }
 
 export function getDemoServiceLogs(
@@ -668,17 +742,14 @@ export function createServicesTools(deps: ServicesToolsDeps = {}) {
       const completeRaw = outcome.truncated
         ? dropIncompleteTrailingLine(outcome.stdout)
         : outcome.stdout;
-      const sanitized = sanitizeText(completeRaw, deps.redactError);
-      const bounded = truncateUtf8(sanitized, MAX_JOURNAL_OUTPUT_BYTES);
-      const truncated = Boolean(outcome.truncated || bounded.truncated);
-      const finalText = bounded.truncated
-        ? dropIncompleteTrailingLine(bounded.text)
-        : bounded.text;
-      const lines = finalText
+      const chronologicalRaw = reverseJournalOutputToChronological(completeRaw);
+      const sanitized = sanitizeText(chronologicalRaw, deps.redactError);
+      const allLines = sanitized
         .split(/\r?\n/)
         .map((line) => line.trimEnd())
-        .filter((line) => line.length > 0)
-        .reverse();
+        .filter((line) => line.length > 0);
+      const capped = capChronologicalLinesByBytes(allLines, MAX_JOURNAL_OUTPUT_BYTES);
+      const truncated = Boolean(outcome.truncated || capped.truncated);
 
       return {
         ok: true,
@@ -686,10 +757,10 @@ export function createServicesTools(deps: ServicesToolsDeps = {}) {
         name: configEntry.name,
         unit,
         requestedLines,
-        lineCount: lines.length,
+        lineCount: capped.lines.length,
         truncated,
         demo: false,
-        lines,
+        lines: capped.lines,
       };
     },
   });
