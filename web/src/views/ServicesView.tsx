@@ -28,6 +28,12 @@ import {
   PageHeader,
   Select,
   Skeleton,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
   toast,
   VStack,
 } from "@pelen/kit/ui";
@@ -463,6 +469,193 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
     );
   };
 
+  const renderRow = (item: PreparedService, muted = false): JSX.Element => {
+    const entry = item.entry;
+    const isRestarting = () => Boolean(item.id && restartingIds().has(item.id));
+    const feedback = () => (item.id ? feedbackById()[item.id] : undefined);
+    const disabledReason = () => restartDisabledReason(entry);
+
+    return (
+      <TableRow class={muted ? "opacity-80 transition-opacity hover:opacity-100" : undefined}>
+        <TableCell class="max-w-[280px] align-middle">
+          <div class="flex min-w-0 flex-col gap-0.5">
+            <div class="flex min-w-0 items-center gap-2">
+              <Show when={entry.icon}>
+                <span class="shrink-0 text-base leading-none" aria-hidden="true">
+                  {entry.icon}
+                </span>
+              </Show>
+              <span class="truncate font-medium text-foreground">{entry.name}</span>
+              <Show when={entry.category === "dev"}>
+                <Badge variant="outline" class="shrink-0 text-[10px] uppercase">
+                  Dev
+                </Badge>
+              </Show>
+            </div>
+            <span class="truncate text-xs text-muted-foreground" title={entry.description}>
+              {entry.description}
+            </span>
+            <Show when={feedback()}>
+              {(fb) => (
+                <p
+                  class={
+                    fb().tone === "success"
+                      ? "mt-1 rounded-md bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-600 dark:text-emerald-400"
+                      : "mt-1 rounded-md bg-destructive/10 px-2 py-0.5 text-xs text-destructive"
+                  }
+                  role="status"
+                >
+                  {fb().message}
+                </p>
+              )}
+            </Show>
+          </div>
+        </TableCell>
+
+        <TableCell class="whitespace-nowrap align-middle">
+          <div class="flex items-center gap-1.5">
+            <Badge variant={item.online ? "success" : "destructive"}>
+              {item.online ? "Online" : "Offline"}
+            </Badge>
+            <Show when={entry.systemdState}>
+              {(state) => (
+                <Badge variant={systemdStateVariant(state())} class="font-mono text-[10px]">
+                  {state()}
+                </Badge>
+              )}
+            </Show>
+          </div>
+        </TableCell>
+
+        <TableCell class="max-w-[340px] align-middle">
+          <div class="flex min-w-0 flex-col gap-1">
+            <div class="flex min-w-0 items-center gap-1.5">
+              <Badge variant={urlSourceBadgeVariant(entry.urlSource)} class="shrink-0 text-[10px]">
+                {serviceUrlSourceLabel(entry.urlSource)}
+              </Badge>
+              <Show
+                when={item.safeUrl}
+                fallback={
+                  <span class="truncate font-mono text-xs text-muted-foreground">
+                    Unsafe URL
+                  </span>
+                }
+              >
+                <a
+                  href={item.displayUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-primary hover:underline"
+                >
+                  <span class="truncate">{item.displayUrl}</span>
+                  <IconExternalLink size={12} class="shrink-0" />
+                </a>
+              </Show>
+            </div>
+            <Show when={item.ipUrl && item.ipUrl !== item.displayUrl ? item.ipUrl : undefined}>
+              {(ipUrl) => (
+                <div class="flex min-w-0 items-center gap-1.5">
+                  <Badge variant="outline" class="shrink-0 px-1.5 py-0 text-[10px]">
+                    IP
+                  </Badge>
+                  <a
+                    href={ipUrl()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-muted-foreground hover:text-primary hover:underline"
+                  >
+                    <span class="truncate">{ipUrl()}</span>
+                    <IconExternalLink size={11} class="shrink-0" />
+                  </a>
+                </div>
+              )}
+            </Show>
+          </div>
+        </TableCell>
+
+        <TableCell class="whitespace-nowrap align-middle">
+          <div class="flex flex-col gap-0.5">
+            <Show
+              when={entry.systemdUnit}
+              fallback={<span class="font-mono text-xs text-muted-foreground">-</span>}
+            >
+              {(unit) => (
+                <div class="flex items-center gap-1.5 font-mono text-xs text-foreground">
+                  <span class="truncate">{unit()}</span>
+                  <Show when={entry.systemdSubState && entry.systemdSubState !== entry.systemdState}>
+                    <span class="text-[10px] text-muted-foreground">
+                      ({entry.systemdSubState})
+                    </span>
+                  </Show>
+                </div>
+              )}
+            </Show>
+            <span class="font-mono text-[11px] text-muted-foreground tabular-nums">
+              {item.localMeta}
+            </span>
+          </div>
+        </TableCell>
+
+        <TableCell class="whitespace-nowrap text-right align-middle">
+          <Show when={entry.systemdUnit}>
+            <Button
+              variant="outline"
+              size="sm"
+              loading={isRestarting()}
+              disabled={isRestarting() || Boolean(disabledReason())}
+              title={disabledReason() ?? `Restart ${entry.systemdUnit}`}
+              aria-label={`Restart ${entry.name}`}
+              onClick={() => {
+                void handleRestart(entry);
+              }}
+            >
+              <Show when={!isRestarting()}>
+                <IconRefresh size={13} />
+              </Show>
+              <span>{isRestarting() ? "Restarting..." : "Restart"}</span>
+            </Button>
+          </Show>
+        </TableCell>
+      </TableRow>
+    );
+  };
+
+  const renderServiceCollection = (
+    items: readonly PreparedService[],
+    muted = false,
+  ): JSX.Element => (
+    <>
+      <div
+        class={
+          muted
+            ? "hidden overflow-hidden rounded-xl border border-dashed border-border/60 bg-card/60 lg:block"
+            : "hidden overflow-hidden rounded-xl border border-border/60 bg-card lg:block"
+        }
+      >
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Service</TableHead>
+              <TableHead>Status</TableHead>
+              <TableHead>Endpoints</TableHead>
+              <TableHead>Unit / Local</TableHead>
+              <TableHead class="text-right">Action</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            <For each={items}>{(item) => renderRow(item, muted)}</For>
+          </TableBody>
+        </Table>
+      </div>
+
+      <div class="lg:hidden">
+        <Grid columns={{ base: 1, md: 2 }} gap="md">
+          <For each={items}>{(item) => renderCard(item, muted)}</For>
+        </Grid>
+      </div>
+    </>
+  );
+
   return (
     <VStack gap="xl" class="mx-auto w-full max-w-7xl px-4 py-6 md:px-6">
       <PageHeader
@@ -562,14 +755,26 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
       <Show
         when={!loading()}
         fallback={
-          <Grid columns={{ base: 1, md: 2, xl: 3 }} gap="md" aria-busy="true">
-            <Skeleton class="h-48 rounded-xl" />
-            <Skeleton class="h-48 rounded-xl" />
-            <Skeleton class="h-48 rounded-xl" />
-            <Skeleton class="h-48 rounded-xl" />
-            <Skeleton class="h-48 rounded-xl" />
-            <Skeleton class="h-48 rounded-xl" />
-          </Grid>
+          <>
+            <div
+              class="hidden flex-col gap-3 rounded-xl border border-border/60 bg-card p-4 lg:flex"
+              aria-busy="true"
+            >
+              <Skeleton class="h-10 rounded-md" />
+              <Skeleton class="h-12 rounded-md" />
+              <Skeleton class="h-12 rounded-md" />
+              <Skeleton class="h-12 rounded-md" />
+              <Skeleton class="h-12 rounded-md" />
+            </div>
+            <div class="lg:hidden" aria-busy="true">
+              <Grid columns={{ base: 1, md: 2 }} gap="md">
+                <Skeleton class="h-48 rounded-xl" />
+                <Skeleton class="h-48 rounded-xl" />
+                <Skeleton class="h-48 rounded-xl" />
+                <Skeleton class="h-48 rounded-xl" />
+              </Grid>
+            </div>
+          </>
         }
       >
         <Show
@@ -612,9 +817,7 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
           }
         >
           <Show when={filteredPrimary().length > 0}>
-            <Grid columns={{ base: 1, md: 2, xl: 3 }} gap="md">
-              <For each={filteredPrimary()}>{(item) => renderCard(item, false)}</For>
-            </Grid>
+            {renderServiceCollection(filteredPrimary(), false)}
           </Show>
 
           <Show when={filteredStopped().length > 0}>
@@ -638,9 +841,7 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
                 </span>
               </CollapsibleTrigger>
               <CollapsibleContent class="pt-4">
-                <Grid columns={{ base: 1, md: 2, xl: 3 }} gap="md">
-                  <For each={filteredStopped()}>{(item) => renderCard(item, true)}</For>
-                </Grid>
+                {renderServiceCollection(filteredStopped(), true)}
               </CollapsibleContent>
             </Collapsible>
           </Show>

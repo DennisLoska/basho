@@ -242,7 +242,7 @@ describe("web/src/lib/security-api restartService", () => {
 });
 
 describe("web/src/views/ServicesView structure and hygiene", () => {
-  test("uses server-probed card grid with systemd Restart controls and removes browser no-cors probing", () => {
+  test("uses desktop table + mobile card layout with systemd Restart controls and removes browser no-cors probing", () => {
     const viewSource = readFileSync(
       join(process.cwd(), "web/src/views/ServicesView.tsx"),
       "utf8",
@@ -250,7 +250,11 @@ describe("web/src/views/ServicesView structure and hygiene", () => {
     expect(viewSource).toContain("<PageHeader");
     expect(viewSource).toContain("px-4 py-6 md:px-6");
     expect(viewSource).toContain("restartService");
+    expect(viewSource).toContain("<Table>");
+    expect(viewSource).toContain("<TableRow");
     expect(viewSource).toContain("<Card");
+    expect(viewSource).toContain("lg:block");
+    expect(viewSource).toContain("lg:hidden");
     expect(viewSource).toContain("Restart");
     expect(viewSource).not.toContain('mode: "no-cors"');
     expect(viewSource).not.toContain("Localhost port discovery");
