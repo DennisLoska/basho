@@ -225,12 +225,13 @@ export function createServicesResolver(
           ? unitInfo?.subState
           : undefined;
 
-        const online = probeOk || systemdState === "active";
+        const online = probeOk;
         const restartable = Boolean(
           config.systemdUnit &&
             isValidUserServiceUnit(config.systemdUnit) &&
             !isSelfProtectedUnit(config.systemdUnit) &&
-            unitInfo?.loadState !== "not-found",
+            unitInfo &&
+            unitInfo.loadState !== "not-found",
         );
 
         return {

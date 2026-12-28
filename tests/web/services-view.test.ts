@@ -242,7 +242,7 @@ describe("web/src/lib/security-api restartService", () => {
 });
 
 describe("web/src/views/ServicesView structure and hygiene", () => {
-  test("uses desktop table + mobile card layout with systemd Restart controls and removes browser no-cors probing", () => {
+  test("uses agnostic desktop table + mobile card layout with Online/Offline status and no systemd/Tailscale UI coupling", () => {
     const viewSource = readFileSync(
       join(process.cwd(), "web/src/views/ServicesView.tsx"),
       "utf8",
@@ -256,6 +256,9 @@ describe("web/src/views/ServicesView structure and hygiene", () => {
     expect(viewSource).toContain("lg:block");
     expect(viewSource).toContain("lg:hidden");
     expect(viewSource).toContain("Restart");
+    expect(viewSource).not.toContain("systemdState");
+    expect(viewSource).not.toContain("serviceUrlSourceLabel");
+    expect(viewSource).not.toContain("Tailscale");
     expect(viewSource).not.toContain('mode: "no-cors"');
     expect(viewSource).not.toContain("Localhost port discovery");
     expect(viewSource).not.toContain("\u2014");

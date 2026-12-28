@@ -975,4 +975,99 @@ describe("services/resolver local probing, title matching, and status aggregatio
     const parsed = parseTailscaleServeJson(serveJson, "node-a.example.ts.net");
     expect(parsed.byTargetPort.size).toBe(0);
   });
+
+  test("resolver derives online strictly from HTTP probe and disables restartable when systemd is unavailable", async () => {
+    const configs: ServiceConfigEntry[] = [
+      {
+        id: "web-app",
+        name: "Web App",
+        description: "Generic web app",
+        category: "service",
+        optional: false,
+        port: 3000,
+        systemdUnit: "web-app.service",
+      },
+      {
+        id: "api",
+        name: "API",
+        description: "Generic API",
+        category: "service",
+        optional: false,
+        port: 3001,
+        systemdUnit: "api.service",
+      },
+    ];
+
+    // 1. Even if systemd says active, a failed HTTP probe means offline
+    const withSystemd = createServicesResolver({
+      getConfigs: () => configs,
+      inspectTailscale: async () => ({
+        available: false,
+        magicDnsHost: null,
+        tailscaleIpv4: null,
+        byTargetPort: new Map(),
+      }),
+      inspectSystemdUnits: async () =>
+        new Map([
+          [
+            "web-app.service",
+            {
+              unit: "web-app.service",
+              loadState: "loaded",
+              activeState: "active",
+              subState: "running",
+            },
+          ],
+          [
+            "api.service",
+            {
+              unit: "api.service",
+              loadState: "loaded",
+              activeState: "inactive",
+              subState: "dead",
+            },
+          ],
+        ]),
+      probeUrl: async (url) => url.includes(":3001"),
+    });
+
+    const res1 = await withSystemd.resolve({ forceRefresh: true });
+    expect(res1.services[0]).toMatchObject({
+      id: "web-app",
+      online: false,
+      probeOk: false,
+      restartable: true,
+    });
+    expect(res1.services[1]).toMatchObject({
+      id: "api",
+      online: true,
+      probeOk: true,
+      restartable: true,
+    });
+
+    // 2. When systemd is unavailable (empty map), restartable is false
+    const withoutSystemd = createServicesResolver({
+      getConfigs: () => configs,
+      inspectTailscale: async () => ({
+        available: false,
+        magicDnsHost: null,
+        tailscaleIpv4: null,
+        byTargetPort: new Map(),
+      }),
+      inspectSystemdUnits: async () => new Map(),
+      probeUrl: async () => true,
+    });
+
+    const res2 = await withoutSystemd.resolve({ forceRefresh: true });
+    expect(res2.services[0]).toMatchObject({
+      id: "web-app",
+      online: true,
+      restartable: false,
+    });
+    expect(res2.services[1]).toMatchObject({
+      id: "api",
+      online: true,
+      restartable: false,
+    });
+  });
 });
