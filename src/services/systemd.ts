@@ -24,6 +24,8 @@ export interface SystemdUnitInfo {
   transient?: boolean;
 }
 
+export type ServiceLifecycleAction = "start" | "stop" | "restart";
+
 export type RestartUnitFailureCode =
   | "invalid_unit"
   | "forbidden_unit"
@@ -55,6 +57,7 @@ export interface SystemdControllerOptions {
 
 export interface SystemdController {
   inspectUnits(units: readonly string[]): Promise<Map<string, SystemdUnitInfo>>;
+  controlUnit(unit: string, action: ServiceLifecycleAction): Promise<RestartUnitResult>;
   restartUnit(unit: string): Promise<RestartUnitResult>;
 }
 
@@ -248,7 +251,10 @@ export function createSystemdController(
       return parseSystemdShowOutput(outcome.stdout);
     },
 
-    async restartUnit(unit: string): Promise<RestartUnitResult> {
+    async controlUnit(
+      unit: string,
+      action: ServiceLifecycleAction,
+    ): Promise<RestartUnitResult> {
       const trimmed = typeof unit === "string" ? unit.trim() : "";
       if (!isValidUserServiceUnit(trimmed)) {
         return {
@@ -261,12 +267,12 @@ export function createSystemdController(
         return {
           ok: false,
           code: "forbidden_unit",
-          error: "Restarting Basho itself is not permitted.",
+          error: "Controlling Basho itself is not permitted.",
         };
       }
 
       const outcome = await spawn(
-        ["--user", "restart", "--", trimmed],
+        ["--user", action, "--", trimmed],
         restartTimeoutMs,
       );
 
@@ -281,7 +287,7 @@ export function createSystemdController(
         return {
           ok: false,
           code: "timeout",
-          error: `Timed out restarting ${trimmed}.`,
+          error: `Timed out running ${action} on ${trimmed}.`,
         };
       }
       if (!outcome.ok) {
@@ -293,12 +299,16 @@ export function createSystemdController(
           ok: false,
           code: "failed",
           error: firstLine
-            ? `Failed to restart ${trimmed}: ${firstLine.slice(0, 180)}`
-            : `Failed to restart ${trimmed} (exit ${outcome.exitCode ?? "unknown"}).`,
+            ? `Failed to ${action} ${trimmed}: ${firstLine.slice(0, 180)}`
+            : `Failed to ${action} ${trimmed} (exit ${outcome.exitCode ?? "unknown"}).`,
         };
       }
 
       return { ok: true, unit: trimmed };
+    },
+
+    async restartUnit(unit: string): Promise<RestartUnitResult> {
+      return this.controlUnit(unit, "restart");
     },
   };
 }

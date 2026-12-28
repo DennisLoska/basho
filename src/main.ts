@@ -20,7 +20,7 @@ import {
   type ServiceEntry,
 } from "./services/registry";
 import type { ServicesResolver } from "./services/resolver";
-import type { RestartUnitResult } from "./services/systemd";
+import type { RestartUnitResult, ServiceLifecycleAction } from "./services/systemd";
 
 export interface CreateAppOptions {
   runtime: SecurityRuntime;
@@ -34,6 +34,10 @@ export interface CreateAppOptions {
   getServiceConfigs?: () => ServiceConfigEntry[];
   servicesResolver?: ServicesResolver;
   restartSystemdUnit?: (unit: string) => Promise<RestartUnitResult>;
+  controlSystemdUnit?: (
+    unit: string,
+    action: ServiceLifecycleAction,
+  ) => Promise<RestartUnitResult>;
   systemProbe?: SystemProbe;
 }
 
@@ -115,6 +119,7 @@ export function createApp(options: CreateAppOptions): BashoApp {
       getServiceConfigs: options.getServiceConfigs,
       servicesResolver: options.servicesResolver,
       restartSystemdUnit: options.restartSystemdUnit,
+      controlSystemdUnit: options.controlSystemdUnit,
     }),
   );
 

@@ -95,10 +95,13 @@ export interface ServicesResponseDto {
 
 export type ServicesResponse = ServicesResponseDto;
 
+export type ServiceLifecycleAction = "start" | "stop" | "restart";
+
 export interface ServiceRestartResponseDto {
   ok: boolean;
   id?: string;
   unit?: string;
+  action?: ServiceLifecycleAction;
   message?: string;
   error?: string;
   demo?: boolean;

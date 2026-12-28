@@ -10,7 +10,7 @@ import {
   systemdStateVariant,
 } from "../../web/src/lib/format";
 import { createAuthorizedPelenFetch } from "../../web/src/lib/pelen-fetch";
-import { restartService } from "../../web/src/lib/security-api";
+import { controlService, restartService } from "../../web/src/lib/security-api";
 import type { ServiceEntryDto } from "../../web/src/lib/types";
 
 describe("web/src/lib/format service helpers", () => {
@@ -194,6 +194,15 @@ describe("web/src/lib/security-api restartService", () => {
     expect(result.ok).toBe(true);
     expect(result.status).toBe(200);
     expect(result.data?.unit).toBe("art-attack-ui.service");
+
+    const startRes = await controlService("art-attack", "start", stubFetch);
+    const stopRes = await controlService("art-attack", "stop", stubFetch);
+    expect(startRes.ok).toBe(true);
+    expect(stopRes.ok).toBe(true);
+    expect(calls.slice(1)).toEqual([
+      { url: "/api/services/art-attack/start", method: "POST" },
+      { url: "/api/services/art-attack/stop", method: "POST" },
+    ]);
   });
 
   test("retries once with refreshed CSRF token when authorizedFetch receives a stale 403", async () => {
@@ -249,12 +258,14 @@ describe("web/src/views/ServicesView structure and hygiene", () => {
     );
     expect(viewSource).toContain("<PageHeader");
     expect(viewSource).toContain("px-4 py-6 md:px-6");
-    expect(viewSource).toContain("restartService");
+    expect(viewSource).toContain("controlService");
     expect(viewSource).toContain("<Table>");
     expect(viewSource).toContain("<TableRow");
     expect(viewSource).toContain("<Card");
     expect(viewSource).toContain("lg:block");
     expect(viewSource).toContain("lg:hidden");
+    expect(viewSource).toContain("Start");
+    expect(viewSource).toContain("Stop");
     expect(viewSource).toContain("Restart");
     expect(viewSource).not.toContain("systemdState");
     expect(viewSource).not.toContain("serviceUrlSourceLabel");
