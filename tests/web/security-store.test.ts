@@ -2500,16 +2500,21 @@ describe("web/src/stores/security hardening", () => {
     expect(recordedToasts.some((t) => t.title === "Action rejected")).toBe(true);
   });
 
-  test("SettingsView, App, and ChatView wire unified @pelen/kit voice settings and composer controls", async () => {
+  test("SettingsView, App, and ChatView wire unified @pelen/kit chat and voice settings and composer controls", async () => {
     const [settingsSrc, appSrc, chatSrc] = await Promise.all([
       Bun.file("web/src/views/SettingsView.tsx").text(),
       Bun.file("web/src/App.tsx").text(),
       Bun.file("web/src/views/ChatView.tsx").text(),
     ]);
 
+    expect(settingsSrc).toContain("ChatSettingsPanel");
+    expect(settingsSrc).toContain("<ChatSettingsPanel");
+    expect(settingsSrc).toContain('value="chat"');
     expect(settingsSrc).toContain("voiceController");
-    expect(settingsSrc).toContain("sections={{ voice: true }}");
+    expect(settingsSrc).not.toContain("sections={{ voice: true }}");
 
+    expect(appSrc).toContain("ChatSettingsProvider");
+    expect(appSrc).toContain("<ChatSettingsProvider");
     expect(appSrc).toContain("createVoiceController");
     expect(appSrc).toContain("createProviderTranscriber");
     expect(appSrc).toContain("createBashoLocalVoiceEngine");

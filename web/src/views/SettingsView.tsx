@@ -12,9 +12,11 @@ import {
   CardFooter,
   CardHeader,
   CardTitle,
+  ChatSettingsPanel,
   Field,
   HStack,
   IconClock,
+  IconMessage,
   IconRefresh,
   IconShield,
   IconSliders,
@@ -34,7 +36,7 @@ import type { SecurityStore } from "../stores/security";
 
 const MAX_PROMPT_CHARS = 8_000;
 
-export type SettingsTabId = "ai" | "security" | "prompt";
+export type SettingsTabId = "ai" | "chat" | "security" | "prompt";
 
 export interface SettingsViewProps {
   security: SecurityStore;
@@ -125,7 +127,7 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
     <VStack gap="xl" class="mx-auto w-full max-w-5xl px-4 py-6 md:px-6">
       <PageHeader
         title="Settings"
-        description="Configure AI models, voice speech-to-text, security scan scheduling, containment policy, alert channels, and the audit system prompt."
+        description="Configure AI models, chat and voice speech-to-text preferences, security scan scheduling, containment policy, alert channels, and the audit system prompt."
       />
 
       <Show when={props.security.session()?.authenticated && !canMutate()}>
@@ -147,6 +149,10 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
           <TabsTrigger value="ai" class="justify-center gap-2 px-3">
             <IconSliders size={14} />
             <span>AI Model &amp; Providers</span>
+          </TabsTrigger>
+          <TabsTrigger value="chat" class="justify-center gap-2 px-3">
+            <IconMessage size={14} />
+            <span>Chat &amp; Voice</span>
           </TabsTrigger>
           <TabsTrigger value="security" class="justify-center gap-2 px-3">
             <IconClock size={14} />
@@ -172,8 +178,6 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
           <AiSettingsPanel
             apiBase="/api"
             fetch={props.authorizedFetch}
-            {...(props.voice ? { voiceController: props.voice } : {})}
-            sections={{ voice: true }}
             onSaveOverride={(override) => {
               toast({
                 title: "Default AI model updated",
@@ -188,6 +192,15 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
                 variant: "success",
               });
             }}
+          />
+        </TabsContent>
+
+        <TabsContent value="chat">
+          <ChatSettingsPanel
+            apiBase="/api"
+            fetch={props.authorizedFetch}
+            sections={{ attachments: false }}
+            {...(props.voice ? { voiceController: props.voice } : {})}
           />
         </TabsContent>
 
