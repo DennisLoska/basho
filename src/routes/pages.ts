@@ -44,6 +44,7 @@ export interface PagesRouterOptions {
     action: ServiceLifecycleAction,
   ) => Promise<RestartUnitResult>;
   processController?: ProcessServiceController;
+  inFlightActions?: Set<string>;
 }
 
 const FALLBACK_SPA_HTML = `<!doctype html>
@@ -136,7 +137,7 @@ export function createPagesRouter(options: PagesRouterOptions = {}): Hono {
       getConfigs,
     });
   const resolvePeer = options.peer ?? (() => undefined);
-  const inFlightActions = new Set<string>();
+  const inFlightActions = options.inFlightActions ?? new Set<string>();
 
   app.get("/api/services", async (c) => {
     c.header("Cache-Control", "no-store");

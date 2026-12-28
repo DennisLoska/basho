@@ -2,7 +2,10 @@ import { Hono } from "hono";
 import { PelenError, RoutesExhaustedError } from "@pelen/kit/ai";
 import { createChatEngine } from "@pelen/kit/chat/server";
 import { aiSettingsFeature, chatFeature, createPelenServer } from "@pelen/kit/server";
-import { createSecurityAuditorAgent } from "../security/auditor-chat";
+import {
+  createSecurityAuditorAgent,
+  type SecurityAuditorAgentDeps,
+} from "../security/auditor-chat";
 import type { SecurityAuth } from "../security/auth";
 import { redactSecrets } from "../security/config";
 import { resolveEffectiveAuditRouting, type SecurityRuntime } from "../security/runtime";
@@ -11,6 +14,7 @@ export interface PelenRouterOptions {
   runtime: SecurityRuntime;
   auth: SecurityAuth;
   peer: (request: Request) => string | null | undefined;
+  deps?: SecurityAuditorAgentDeps;
 }
 
 function formatPelenErrorContext(err: PelenError): string {
@@ -110,13 +114,16 @@ export function createBashoPelenRouter(options: PelenRouterOptions): Hono {
   const safeErrorMessage = (err: unknown): string =>
     formatPelenErrorForLog(err, pelenCtx.redactError);
 
-  const agent = createSecurityAuditorAgent(runtime);
+  const agent = createSecurityAuditorAgent(runtime, {
+    ...options.deps,
+    redactError: options.deps?.redactError ?? pelenCtx.redactError,
+  });
   const ladderService = pelenCtx.aiSettingsService.ladder;
   const chatEngine = createChatEngine<string>({
     router: pelenCtx.router,
     store: pelenCtx.chatSessionStore,
     agent,
-    maxToolSteps: 6,
+    maxToolSteps: 12,
     resolveRouting: ladderService
       ? (ctx) =>
           resolveEffectiveAuditRouting({

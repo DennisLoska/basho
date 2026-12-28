@@ -15,13 +15,28 @@ import {
   type SecurityRuntime,
 } from "./security/runtime";
 import {
+  getAllServiceConfigs,
   loadServices,
   type ServiceConfigEntry,
   type ServiceEntry,
 } from "./services/registry";
-import type { ProcessServiceController } from "./services/process-manager";
-import type { ServicesResolver } from "./services/resolver";
-import type { RestartUnitResult, ServiceLifecycleAction } from "./services/systemd";
+import {
+  createProcessServiceController,
+  type ProcessServiceController,
+} from "./services/process-manager";
+import {
+  createServicesResolver,
+  type ServicesResolver,
+} from "./services/resolver";
+import {
+  createSystemdController,
+  type RestartUnitResult,
+  type ServiceLifecycleAction,
+} from "./services/systemd";
+import {
+  createTailscaleInspector,
+  type TailscaleInspector,
+} from "./services/tailscale";
 
 export interface CreateAppOptions {
   runtime: SecurityRuntime;
@@ -34,6 +49,7 @@ export interface CreateAppOptions {
   getServices?: (opts?: { forceRefresh?: boolean }) => Promise<ServiceEntry[]> | ServiceEntry[];
   getServiceConfigs?: () => ServiceConfigEntry[];
   servicesResolver?: ServicesResolver;
+  tailscaleInspector?: TailscaleInspector;
   restartSystemdUnit?: (unit: string) => Promise<RestartUnitResult>;
   controlSystemdUnit?: (
     unit: string,
@@ -88,6 +104,40 @@ export function createApp(options: CreateAppOptions): BashoApp {
   const systemProbe =
     options.systemProbe ??
     (options.demo ? createDemoSystemProbe() : createBashoSystemProbe());
+  const getServiceConfigs = options.getServiceConfigs ?? getAllServiceConfigs;
+  const tailscaleInspector =
+    options.tailscaleInspector ?? createTailscaleInspector();
+  const systemdController =
+    options.controlSystemdUnit || options.restartSystemdUnit
+      ? null
+      : createSystemdController();
+  const controlSystemdUnit =
+    options.controlSystemdUnit ??
+    ((unit: string, action: ServiceLifecycleAction) => {
+      if (action === "restart" && options.restartSystemdUnit) {
+        return options.restartSystemdUnit(unit);
+      }
+      const ctrl = systemdController ?? createSystemdController();
+      return ctrl.controlUnit(unit, action);
+    });
+  const processController =
+    options.processController ?? createProcessServiceController();
+  const servicesResolver: ServicesResolver =
+    options.servicesResolver ??
+    (() => {
+      const base = createServicesResolver({
+        getConfigs: getServiceConfigs,
+        inspectTailscale: (opts) => tailscaleInspector.inspect(opts),
+      });
+      return {
+        resolve: (opts?: { forceRefresh?: boolean }) => base.resolve(opts),
+        invalidate: () => {
+          base.invalidate();
+          tailscaleInspector.invalidate();
+        },
+      };
+    })();
+  const inFlightServiceActions = new Set<string>();
   const app = new Hono();
 
   app.use("/assets/*", serveStatic({ root: clientDistDir }));
@@ -107,6 +157,17 @@ export function createApp(options: CreateAppOptions): BashoApp {
       runtime: options.runtime,
       auth: options.auth,
       peer: resolvePeer,
+      deps: {
+        demo: options.demo,
+        systemProbe,
+        getServices: options.getServices,
+        getServiceConfigs,
+        servicesResolver,
+        controlSystemdUnit,
+        processController,
+        inFlightServiceActions,
+        tailscaleInspector,
+      },
     }),
   );
 
@@ -118,11 +179,11 @@ export function createApp(options: CreateAppOptions): BashoApp {
       auth: options.auth,
       peer: resolvePeer,
       getServices: options.getServices,
-      getServiceConfigs: options.getServiceConfigs,
-      servicesResolver: options.servicesResolver,
-      restartSystemdUnit: options.restartSystemdUnit,
-      controlSystemdUnit: options.controlSystemdUnit,
-      processController: options.processController,
+      getServiceConfigs,
+      servicesResolver,
+      controlSystemdUnit,
+      processController,
+      inFlightActions: inFlightServiceActions,
     }),
   );
 
