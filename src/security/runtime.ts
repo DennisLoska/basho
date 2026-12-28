@@ -1311,21 +1311,44 @@ export async function resolveEffectiveAuditRouting(params: {
   const routing = params.aiSettingsService.ladder
     ? await params.aiSettingsService.ladder.resolveRouting(principal)
     : {};
+
+  const [savedLadderResult, disabledResult] = await Promise.allSettled([
+    params.ladderStore.read(principal),
+    params.disabledModelStore.list(principal),
+  ]);
+  const disabledLoaded = disabledResult.status === "fulfilled";
+  const disabledKeys = new Set(
+    disabledLoaded
+      ? disabledResult.value.map((entry) => `${entry.provider}\0${entry.model}`)
+      : [],
+  );
+
+  let configuredProviderIds: ReadonlySet<string> | undefined;
+  if (routing.override !== undefined && typeof params.router.status === "function") {
+    try {
+      const status = await params.router.status();
+      configuredProviderIds = new Set(
+        status.providers
+          .filter((entry) => entry.configured)
+          .map((entry) => String(entry.provider)),
+      );
+    } catch {
+      // Status check failure falls back to modelSettings.allows().
+    }
+  }
+
   const validOverride =
     routing.override !== undefined &&
-    (params.router.modelSettings?.allows(routing.override) ?? true)
+    (params.router.modelSettings?.allows(routing.override) ?? true) &&
+    !disabledKeys.has(`${routing.override.provider}\0${routing.override.model}`) &&
+    (configuredProviderIds === undefined || configuredProviderIds.has(routing.override.provider))
       ? routing.override
       : undefined;
 
   let validLadder: readonly AiModelOverride[] | undefined;
   try {
-    const [savedLadder, disabled] = await Promise.all([
-      params.ladderStore.read(principal),
-      params.disabledModelStore.list(principal),
-    ]);
-    const routes = savedLadder.routes;
-    if (routes && routes.length > 0) {
-      const disabledKeys = new Set(disabled.map((entry) => `${entry.provider}\0${entry.model}`));
+    const routes = savedLadderResult.status === "fulfilled" ? savedLadderResult.value.routes : null;
+    if (disabledLoaded && routes && routes.length > 0) {
       const hasDisabled = routes.some((r) => disabledKeys.has(`${r.provider}\0${r.model}`));
       if (!hasDisabled) {
         params.router.ladderSettings?.validateLadder(routes);

@@ -1,14 +1,60 @@
 import { Hono } from "hono";
+import { PelenError, RoutesExhaustedError } from "@pelen/kit/ai";
 import { createChatEngine } from "@pelen/kit/chat/server";
 import { aiSettingsFeature, chatFeature, createPelenServer } from "@pelen/kit/server";
 import { createSecurityAuditorAgent } from "../security/auditor-chat";
 import type { SecurityAuth } from "../security/auth";
+import { redactSecrets } from "../security/config";
 import { resolveEffectiveAuditRouting, type SecurityRuntime } from "../security/runtime";
 
 export interface PelenRouterOptions {
   runtime: SecurityRuntime;
   auth: SecurityAuth;
   peer: (request: Request) => string | null | undefined;
+}
+
+function formatPelenErrorContext(err: PelenError): string {
+  const parts: string[] = [`code=${err.code}`];
+  if (err instanceof RoutesExhaustedError && err.attempts.length > 0) {
+    const attempts = err.attempts
+      .map((attempt) => {
+        const routeLabel = `${attempt.route.provider}/${attempt.route.model}`;
+        return attempt.outcome === "failed"
+          ? `${routeLabel}:failed(${attempt.code})`
+          : `${routeLabel}:skipped(${attempt.reason})`;
+      })
+      .join(", ");
+    parts.push(`attempts=${attempts}`);
+  } else {
+    if (err.route !== undefined) {
+      parts.push(`provider=${err.route.provider}`, `route=${err.route.provider}/${err.route.model}`);
+    }
+    if (err.status !== undefined) {
+      parts.push(`status=${err.status}`);
+    }
+    if (err.retryAfterMs !== undefined) {
+      parts.push(`retryAfterMs=${err.retryAfterMs}`);
+    }
+  }
+  return parts.join(" ");
+}
+
+export function formatPelenErrorForLog(
+  err: unknown,
+  redactError?: (message: string) => string,
+): string {
+  let raw: string;
+  if (err instanceof PelenError) {
+    raw = `${err.message} [${formatPelenErrorContext(err)}]`;
+  } else if (err instanceof Error) {
+    const causeSuffix =
+      err.cause instanceof PelenError ? ` [cause: ${formatPelenErrorContext(err.cause)}]` : "";
+    raw = `${err.message}${causeSuffix}`;
+  } else {
+    raw = String(err);
+  }
+  const redacted = redactError ? redactError(raw) : raw;
+  return redactSecrets(redacted, {});
 }
 
 const UNAVAILABLE_BODY = JSON.stringify({
@@ -61,10 +107,8 @@ export function createBashoPelenRouter(options: PelenRouterOptions): Hono {
     return app;
   }
 
-  const safeErrorMessage = (err: unknown): string => {
-    const raw = err instanceof Error ? err.message : String(err);
-    return pelenCtx.redactError ? pelenCtx.redactError(raw) : raw;
-  };
+  const safeErrorMessage = (err: unknown): string =>
+    formatPelenErrorForLog(err, pelenCtx.redactError);
 
   const agent = createSecurityAuditorAgent(runtime);
   const ladderService = pelenCtx.aiSettingsService.ladder;
@@ -85,6 +129,17 @@ export function createBashoPelenRouter(options: PelenRouterOptions): Hono {
       : async (ctx) => {
           const override = await pelenCtx.getOverride(ctx);
           if (override && (pelenCtx.router.modelSettings?.allows(override) ?? true)) {
+            if (typeof pelenCtx.router.status === "function") {
+              try {
+                const status = await pelenCtx.router.status();
+                const configured = status.providers.some(
+                  (entry) => String(entry.provider) === override.provider && entry.configured,
+                );
+                if (!configured) return {};
+              } catch {
+                // Status check failure falls back to modelSettings.allows().
+              }
+            }
             return { override };
           }
           return {};

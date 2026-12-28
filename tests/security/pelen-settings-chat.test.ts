@@ -1,8 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { CHAT_PROTOCOL_HEADER, CHAT_PROTOCOL_VERSION } from "@pelen/kit/chat";
 import { createAiSettingsService } from "@pelen/kit/chat/server";
-import { memoryCooldownStore } from "@pelen/kit/ai";
+import { memoryCooldownStore, PelenError, RoutesExhaustedError } from "@pelen/kit/ai";
 import { createApp, createServeOptions } from "../../src/main";
+import { formatPelenErrorForLog } from "../../src/routes/pelen";
 import {
   AiAnalyst,
   DEFAULT_AUDIT_SYSTEM_PROMPT,
@@ -12,7 +13,7 @@ import {
 import { createSecurityAiRouter } from "../../src/security/ai-provider";
 import { createSecurityAuditorAgent } from "../../src/security/auditor-chat";
 import { createSecurityAuth } from "../../src/security/auth";
-import { loadSecurityConfig } from "../../src/security/config";
+import { loadSecurityConfig, redactSecrets } from "../../src/security/config";
 import { createDemoSecurityRuntime } from "../../src/security/demo";
 import {
   createBashoAiSettingsStores,
@@ -1453,6 +1454,470 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       ]);
     } finally {
       store.close();
+    }
+  });
+});
+
+function openaiSseResponse(text: string, model = "gpt-6-luna"): Response {
+  const payload = [
+    `data: ${JSON.stringify({
+      id: "chatcmpl-sse-test",
+      object: "chat.completion.chunk",
+      created: 0,
+      model,
+      choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+    })}\n\n`,
+    `data: ${JSON.stringify({
+      id: "chatcmpl-sse-test",
+      object: "chat.completion.chunk",
+      created: 0,
+      model,
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 6, total_tokens: 16 },
+    })}\n\n`,
+    "data: [DONE]\n\n",
+  ].join("");
+  return new Response(payload, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+  });
+}
+
+function anthropicSseResponse(text: string, model = "claude-haiku-5-5"): Response {
+  const payload = [
+    `event: message_start\ndata: ${JSON.stringify({
+      type: "message_start",
+      message: {
+        id: "msg_sse_test",
+        type: "message",
+        role: "assistant",
+        model,
+        content: [],
+        usage: { input_tokens: 10, output_tokens: 0 },
+      },
+    })}\n\n`,
+    `event: content_block_start\ndata: ${JSON.stringify({
+      type: "content_block_start",
+      index: 0,
+      content_block: { type: "text", text: "" },
+    })}\n\n`,
+    `event: content_block_delta\ndata: ${JSON.stringify({
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "text_delta", text },
+    })}\n\n`,
+    `event: content_block_stop\ndata: ${JSON.stringify({
+      type: "content_block_stop",
+      index: 0,
+    })}\n\n`,
+    `event: message_delta\ndata: ${JSON.stringify({
+      type: "message_delta",
+      delta: { stop_reason: "end_turn" },
+      usage: { output_tokens: 6 },
+    })}\n\n`,
+    `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+  ].join("");
+  return new Response(payload, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+  });
+}
+
+function buildLivePelenChatApp(fetcher: HttpFetcher) {
+  const store = new SecurityStore(":memory:");
+  const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
+  const bundle = createSecurityAiRouter(settings, TEST_SECRETS, {
+    fetcher,
+    cooldowns: memoryCooldownStore(),
+  });
+  const aiStores = createBashoAiSettingsStores<string>(store);
+  const chatSessionStore = createBashoChatSessionStore<string>(store, {
+    secrets: TEST_SECRETS,
+  });
+  const aiSettingsService = createAiSettingsService<string>({
+    router: bundle.router,
+    getOverride: aiStores.getOverride,
+    setOverride: aiStores.setOverride,
+    ladderStore: aiStores.ladderStore,
+    disabledModelStore: aiStores.disabledModelStore,
+    quickPicks: bundle.quickPicks,
+    ...(bundle.defaultRoute ? { defaults: bundle.defaultRoute } : {}),
+  });
+  const baseRuntime = createDemoSecurityRuntime();
+  const runtime = {
+    ...baseRuntime,
+    pelen: {
+      router: bundle.router,
+      aiSettingsService,
+      getOverride: aiStores.getOverride,
+      setOverride: aiStores.setOverride,
+      ladderStore: aiStores.ladderStore,
+      disabledModelStore: aiStores.disabledModelStore,
+      quickPicks: bundle.quickPicks,
+      ...(bundle.defaultRoute ? { defaultRoute: bundle.defaultRoute } : {}),
+      chatSessionStore,
+      redactError: (message: string) => redactSecrets(message, TEST_SECRETS),
+    },
+    async stop() {
+      await baseRuntime.stop();
+      store.close();
+    },
+  };
+  const auth = createSecurityAuth({});
+  const app = createApp({
+    runtime,
+    auth,
+    demo: true,
+    peer: () => "127.0.0.1",
+  });
+  return { app, runtime, aiSettingsService, aiStores };
+}
+
+describe("Auth error fallback and redacted diagnostics in /api/chat and routing", () => {
+  test("POST /api/chat falls back from 401 opencode-go to openai SSE stream on default ladder", async () => {
+    const hitHosts: string[] = [];
+    const { app, runtime } = buildLivePelenChatApp(async (url) => {
+      const host = new URL(url).hostname;
+      hitHosts.push(host);
+      if (host === "opencode.ai") {
+        return Response.json(
+          { error: { message: `Invalid key ${TEST_SECRETS.aiKey}` } },
+          { status: 401 },
+        );
+      }
+      return openaiSseResponse("Host posture verified via OpenAI fallback.");
+    });
+
+    try {
+      const { cookie, csrfToken } = await fetchSessionAndCsrf(app);
+      const res = await app.request(`${ORIGIN}/api/chat`, {
+        method: "POST",
+        headers: {
+          Cookie: cookie,
+          Origin: ORIGIN,
+          "X-CSRF-Token": csrfToken,
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          [CHAT_PROTOCOL_HEADER]: String(CHAT_PROTOCOL_VERSION),
+        },
+        body: JSON.stringify({
+          message: { content: "Summarize current host posture." },
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("text/event-stream");
+      const sse = await res.text();
+      expect(sse).toContain('"type":"session"');
+      expect(sse).toContain("Host posture verified via OpenAI fallback.");
+      expect(sse).toContain('"type":"done"');
+      expect(sse).toContain('"provider":"openai"');
+      expect(sse).not.toContain(TEST_SECRETS.aiKey);
+      expect(hitHosts).toEqual(["opencode.ai", "api.openai.com"]);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  test("POST /api/chat falls back from 403 opencode-go to anthropic on saved subset ladder", async () => {
+    const hitHosts: string[] = [];
+    const { app, runtime, aiSettingsService } = buildLivePelenChatApp(async (url) => {
+      const host = new URL(url).hostname;
+      hitHosts.push(host);
+      if (host === "opencode.ai") {
+        return Response.json(
+          { error: { message: "Forbidden API key" } },
+          { status: 403 },
+        );
+      }
+      return anthropicSseResponse("Host posture verified via Anthropic subset ladder.");
+    });
+
+    try {
+      const snap = await aiSettingsService.get("operator");
+      await aiSettingsService.ladder!.save("operator", {
+        expectedRevision: snap.ladderSettings!.revision,
+        routes: [
+          { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+          { provider: "anthropic", model: "claude-haiku-5-5" },
+        ],
+      });
+      hitHosts.length = 0;
+
+      const { cookie, csrfToken } = await fetchSessionAndCsrf(app);
+      const res = await app.request(`${ORIGIN}/api/chat`, {
+        method: "POST",
+        headers: {
+          Cookie: cookie,
+          Origin: ORIGIN,
+          "X-CSRF-Token": csrfToken,
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          [CHAT_PROTOCOL_HEADER]: String(CHAT_PROTOCOL_VERSION),
+        },
+        body: JSON.stringify({
+          message: { content: "Check host posture." },
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const sse = await res.text();
+      expect(sse).toContain("Host posture verified via Anthropic subset ladder.");
+      expect(sse).toContain('"type":"done"');
+      expect(sse).toContain('"provider":"anthropic"');
+      expect(hitHosts).toEqual(["opencode.ai", "api.anthropic.com"]);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  test("POST /api/chat logs redacted provider/route diagnostics and emits safe error when all providers fail auth", async () => {
+    const hitHosts: string[] = [];
+    const { app, runtime } = buildLivePelenChatApp(async (url) => {
+      const host = new URL(url).hostname;
+      hitHosts.push(host);
+      return Response.json(
+        {
+          error: {
+            message: `Denied for ${TEST_SECRETS.aiKey} ${TEST_SECRETS.openaiApiKey} ${TEST_SECRETS.anthropicApiKey}`,
+          },
+        },
+        { status: host === "api.anthropic.com" ? 403 : 401 },
+      );
+    });
+
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { cookie, csrfToken } = await fetchSessionAndCsrf(app);
+      const res = await app.request(`${ORIGIN}/api/chat`, {
+        method: "POST",
+        headers: {
+          Cookie: cookie,
+          Origin: ORIGIN,
+          "X-CSRF-Token": csrfToken,
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          [CHAT_PROTOCOL_HEADER]: String(CHAT_PROTOCOL_VERSION),
+        },
+        body: JSON.stringify({
+          message: { content: "Check host posture." },
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const sse = await res.text();
+      expect(sse).toContain('"type":"error"');
+      expect(sse).toContain('"code":"unavailable"');
+      expect(hitHosts).toEqual(["opencode.ai", "api.openai.com", "api.anthropic.com"]);
+
+      for (const secret of Object.values(TEST_SECRETS)) {
+        expect(sse).not.toContain(secret);
+      }
+
+      const chatLogs = warnSpy.mock.calls
+        .filter((call) => call[0] === "[pelen:chat]")
+        .map((call) => String(call[1] ?? ""));
+      expect(chatLogs.length).toBeGreaterThanOrEqual(1);
+      const logged = chatLogs.join("\n");
+      expect(logged).toContain("code=routes_exhausted");
+      expect(logged).toContain("opencode-go/deepseek-v4.1-flash:failed(auth)");
+      expect(logged).toContain("openai/gpt-6-luna:failed(auth)");
+      expect(logged).toContain("anthropic/claude-haiku-5-5:failed(auth)");
+      for (const secret of Object.values(TEST_SECRETS)) {
+        expect(logged).not.toContain(secret);
+      }
+    } finally {
+      warnSpy.mockRestore();
+      await runtime.stop();
+    }
+  });
+
+  test("resolveEffectiveAuditRouting drops stale overrides when a cloud provider API key is removed or model is disabled", async () => {
+    const { resolveEffectiveAuditRouting } = await import("../../src/security/runtime");
+    const store = new SecurityStore(":memory:");
+    try {
+      const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
+      const aiStores = createBashoAiSettingsStores<string>(store);
+      aiStores.setOverride("operator", { provider: "opencode-go", model: "deepseek-v4.1-flash" });
+
+      // Restart without OPENCODE_API_KEY (only openai and anthropic configured).
+      const noGoBundle = createSecurityAiRouter(
+        settings,
+        {
+          openaiApiKey: TEST_SECRETS.openaiApiKey,
+          anthropicApiKey: TEST_SECRETS.anthropicApiKey,
+        },
+        { cooldowns: memoryCooldownStore() },
+      );
+      const noGoService = createAiSettingsService<string>({
+        router: noGoBundle.router,
+        getOverride: aiStores.getOverride,
+        setOverride: aiStores.setOverride,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+      });
+
+      const resolvedUnconfigured = await resolveEffectiveAuditRouting({
+        router: noGoBundle.router,
+        aiSettingsService: noGoService,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+      });
+      expect(resolvedUnconfigured.override).toBeUndefined();
+
+      // When provider is configured again but model is disabled, override is also dropped.
+      const fullBundle = createSecurityAiRouter(settings, TEST_SECRETS, {
+        cooldowns: memoryCooldownStore(),
+      });
+      const fullService = createAiSettingsService<string>({
+        router: fullBundle.router,
+        getOverride: aiStores.getOverride,
+        setOverride: aiStores.setOverride,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+      });
+      await aiStores.disabledModelStore.setDisabled(
+        "operator",
+        { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+        true,
+      );
+      const resolvedDisabled = await resolveEffectiveAuditRouting({
+        router: fullBundle.router,
+        aiSettingsService: fullService,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+      });
+      expect(resolvedDisabled.override).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
+
+  test("formatPelenErrorForLog formats PelenError, RoutesExhaustedError, and wrapped causes while redacting secrets", () => {
+    const redact = (msg: string) => redactSecrets(msg, TEST_SECRETS);
+
+    const authErr = new PelenError("auth", {
+      route: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      status: 401,
+    });
+    expect(formatPelenErrorForLog(authErr, redact)).toBe(
+      "Provider authentication failed [code=auth provider=opencode-go route=opencode-go/deepseek-v4.1-flash status=401]",
+    );
+
+    const rateErr = new PelenError("rate_limited", {
+      route: { provider: "openai", model: "gpt-6-luna" },
+      status: 429,
+      retryAfterMs: 30_000,
+    });
+    expect(formatPelenErrorForLog(rateErr, redact)).toBe(
+      "Provider rate limit exceeded [code=rate_limited provider=openai route=openai/gpt-6-luna status=429 retryAfterMs=30000]",
+    );
+
+    const exhaustedErr = new RoutesExhaustedError([
+      {
+        route: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+        outcome: "failed",
+        code: "auth",
+      },
+      {
+        route: { provider: "openai", model: "gpt-6-luna" },
+        outcome: "skipped",
+        reason: "cooldown",
+      },
+    ]);
+    expect(formatPelenErrorForLog(exhaustedErr, redact)).toBe(
+      "All routes were exhausted [code=routes_exhausted attempts=opencode-go/deepseek-v4.1-flash:failed(auth), openai/gpt-6-luna:skipped(cooldown)]",
+    );
+
+    const wrapped = new Error(
+      `Upstream failed with ${TEST_SECRETS.aiKey} Bearer leaked-bearer-token x-api-key: leaked-anthropic-key`,
+      { cause: authErr },
+    );
+    const formattedWrapped = formatPelenErrorForLog(wrapped, redact);
+    expect(formattedWrapped).toContain(
+      "[cause: code=auth provider=opencode-go route=opencode-go/deepseek-v4.1-flash status=401]",
+    );
+    expect(formattedWrapped).not.toContain(TEST_SECRETS.aiKey);
+    expect(formattedWrapped).not.toContain("leaked-bearer-token");
+    expect(formattedWrapped).not.toContain("leaked-anthropic-key");
+  });
+
+  test("POST /api/chat recovers to configured ladder when persisted override provider key is removed", async () => {
+    const store = new SecurityStore(":memory:");
+    const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
+    const aiStores = createBashoAiSettingsStores<string>(store);
+    aiStores.setOverride("operator", { provider: "opencode-go", model: "deepseek-v4.1-flash" });
+
+    const hitHosts: string[] = [];
+    const noGoSecrets = {
+      openaiApiKey: TEST_SECRETS.openaiApiKey,
+      anthropicApiKey: TEST_SECRETS.anthropicApiKey,
+    };
+    const bundle = createSecurityAiRouter(settings, noGoSecrets, {
+      cooldowns: memoryCooldownStore(),
+      fetcher: async (url) => {
+        hitHosts.push(new URL(url).hostname);
+        return openaiSseResponse("Recovered after OPENCODE_API_KEY removal.");
+      },
+    });
+    const chatSessionStore = createBashoChatSessionStore<string>(store, {
+      secrets: noGoSecrets,
+    });
+    const aiSettingsService = createAiSettingsService<string>({
+      router: bundle.router,
+      getOverride: aiStores.getOverride,
+      setOverride: aiStores.setOverride,
+      ladderStore: aiStores.ladderStore,
+      disabledModelStore: aiStores.disabledModelStore,
+      quickPicks: bundle.quickPicks,
+    });
+    const baseRuntime = createDemoSecurityRuntime();
+    const runtime = {
+      ...baseRuntime,
+      pelen: {
+        router: bundle.router,
+        aiSettingsService,
+        getOverride: aiStores.getOverride,
+        setOverride: aiStores.setOverride,
+        ladderStore: aiStores.ladderStore,
+        disabledModelStore: aiStores.disabledModelStore,
+        quickPicks: bundle.quickPicks,
+        chatSessionStore,
+        redactError: (message: string) => redactSecrets(message, noGoSecrets),
+      },
+      async stop() {
+        await baseRuntime.stop();
+        store.close();
+      },
+    };
+    const app = createApp({
+      runtime,
+      auth: createSecurityAuth({}),
+      demo: true,
+      peer: () => "127.0.0.1",
+    });
+
+    try {
+      const { cookie, csrfToken } = await fetchSessionAndCsrf(app);
+      const res = await app.request(`${ORIGIN}/api/chat`, {
+        method: "POST",
+        headers: {
+          Cookie: cookie,
+          Origin: ORIGIN,
+          "X-CSRF-Token": csrfToken,
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          [CHAT_PROTOCOL_HEADER]: String(CHAT_PROTOCOL_VERSION),
+        },
+        body: JSON.stringify({ message: { content: "Status check." } }),
+      });
+      expect(res.status).toBe(200);
+      const sse = await res.text();
+      expect(sse).toContain("Recovered after OPENCODE_API_KEY removal.");
+      expect(sse).toContain('"provider":"openai"');
+      expect(hitHosts).toEqual(["api.openai.com"]);
+    } finally {
+      await runtime.stop();
     }
   });
 });
