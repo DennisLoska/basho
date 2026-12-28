@@ -7,11 +7,19 @@ import { DEFAULT_AUDIT_SYSTEM_PROMPT } from "./ai-analyst";
 import { createDemoAiRouter } from "./auditor-chat";
 import { loadSecurityConfig } from "./config";
 import {
+  canonicalizeIp,
+  clampContainmentLeaseSeconds,
+  DeadMansSwitch,
+  describeRollback,
+} from "./lockdown";
+import {
   createBashoAiSettingsStores,
   createBashoChatSessionStore,
 } from "./pelen-stores";
 import {
   validateAndMergeOverrides,
+  type ProposeContainmentInput,
+  type ProposeContainmentResult,
   type SecurityRuntime,
   type SecurityUpdate,
   type SecurityView,
@@ -685,6 +693,7 @@ function seedDemoContainmentAndAlerts(
 
 export function createDemoSecurityRuntime(): SecurityRuntime {
   const store = new SecurityStore(":memory:");
+  const guard = new DeadMansSwitch();
   let now = DEMO_START_MS;
   let scanSeq = 1;
   let stopped = false;
@@ -889,6 +898,100 @@ export function createDemoSecurityRuntime(): SecurityRuntime {
         ? null
         : now + currentSettings.scanIntervalMinutes * MINUTE_MS;
       emit({ kind: "settings" });
+    },
+
+    async proposeContainment(
+      input: ProposeContainmentInput,
+    ): Promise<ProposeContainmentResult> {
+      const mode = currentSettings.mode;
+      if (stopped) {
+        return {
+          ok: false,
+          error: "Demo SecurityRuntime has been stopped.",
+          helperReady: false,
+          mode,
+        };
+      }
+
+      const target =
+        input.target.kind === "deny_peer_ip"
+          ? {
+              kind: "deny_peer_ip" as const,
+              ip: canonicalizeIp(input.target.ip) ?? input.target.ip,
+            }
+          : input.target;
+
+      if (target.kind === "deny_peer_ip") {
+        if (!guard.allows(target)) {
+          return {
+            ok: false,
+            error:
+              "Refused by DeadMansSwitch: target IP is malformed or in a protected range (loopback 127.0.0.0/8 or ::1, Tailscale 100.64.0.0/10 or fd7a:115c:a1e0::/48, unspecified, multicast, or broadcast).",
+            helperReady: true,
+            mode,
+          };
+        }
+      } else if (target.kind === "pause_workload") {
+        if (
+          !guard.allows(target, {
+            workloads: currentSettings.workloads,
+            currentProcess: null,
+            currentUid: 1000,
+          })
+        ) {
+          return {
+            ok: false,
+            error: `Refused by DeadMansSwitch: workload "${target.workloadId}" is not enrolled or cannot be verified in demo mode.`,
+            helperReady: true,
+            mode,
+          };
+        }
+      } else if (target.kind === "isolate_lan_ingress") {
+        if (!guard.allows(target, { lanPolicyReady: true })) {
+          return {
+            ok: false,
+            error: "Refused by DeadMansSwitch: LAN isolation policy is not ready.",
+            helperReady: true,
+            mode,
+          };
+        }
+      }
+
+      if (mode === "monitor") {
+        return {
+          ok: false,
+          error:
+            'Security mode is currently "monitor" (observe-only), so containment proposals are disabled. Switch mode to "approve" or "auto-lockdown" first if you want to create containment proposals.',
+          helperReady: true,
+          mode,
+        };
+      }
+
+      now += 1_000;
+      const leaseSeconds = clampContainmentLeaseSeconds(
+        input.leaseSeconds,
+        currentSettings.lockdown.leaseSeconds,
+      );
+      const proposal: LockdownProposal = {
+        id: `demo-proposal-${crypto.randomUUID().slice(0, 8)}`,
+        scanId: store.latestScan()?.id ?? "demo-operator-chat",
+        revision: 1,
+        status: "pending",
+        target,
+        evidenceIds: ["operator:chat"],
+        createdAt: now,
+        expiresAt: now + currentSettings.lockdown.proposalMinutes * MINUTE_MS,
+        leaseSeconds,
+        rollbackDescription: describeRollback(target, leaseSeconds),
+      };
+      store.insertProposal(proposal);
+      emit({ kind: "containment" });
+      return {
+        ok: true,
+        proposal,
+        helperReady: true,
+        mode,
+      };
     },
 
     async approve(id: string, revision: number): Promise<boolean> {

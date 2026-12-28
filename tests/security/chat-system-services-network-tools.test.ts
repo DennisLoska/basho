@@ -1362,7 +1362,7 @@ describe("chat-tools/network-tools", () => {
 });
 
 describe("Security Auditor agent registration, guardrails, and /api/chat integration", () => {
-  test("createSecurityAuditorAgent works without deps, registers all 14 tools, sets maxToolSteps=12, and enforces toolAllowlistGuardrail", async () => {
+  test("createSecurityAuditorAgent works without deps, registers all 31 tools, sets maxToolSteps=12, and enforces toolAllowlistGuardrail", async () => {
     const runtime = createDemoSecurityRuntime();
     try {
       const agent = createSecurityAuditorAgent(runtime);
@@ -1382,6 +1382,23 @@ describe("Security Auditor agent registration, guardrails, and /api/chat integra
         "control_service",
         "get_service_logs",
         "get_tailscale_network",
+        "run_security_scan",
+        "dismiss_alert",
+        "send_test_alert",
+        "create_containment_proposal",
+        "approve_containment_proposal",
+        "reject_containment_proposal",
+        "rollback_containment_action",
+        "get_security_settings",
+        "update_security_settings",
+        "get_audit_prompt",
+        "update_audit_prompt",
+        "reset_audit_prompt",
+        "get_ai_settings",
+        "set_ai_model_override",
+        "update_ai_ladder",
+        "set_model_disabled",
+        "set_voice_override",
       ]);
       expect(agent.maxToolSteps).toBe(12);
 

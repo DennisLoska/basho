@@ -122,6 +122,23 @@ export interface ConsiderResult {
   alerts: SecurityAlert[];
 }
 
+export interface ProposeOperatorInput {
+  scanId: string;
+  target: ContainmentTarget;
+  reason: string;
+  leaseSeconds?: number;
+  helperReady?: boolean;
+}
+
+export interface LockdownProposeResult {
+  ok: boolean;
+  proposal?: LockdownProposal;
+  action?: LockdownAction;
+  error?: string;
+  helperReady: boolean;
+  mode: LockdownMode;
+}
+
 export interface LockdownEngineOptions {
   store: SecurityStoreContract;
   clock?: Clock;
@@ -652,7 +669,24 @@ function normalizeTarget(target: ContainmentTarget): ContainmentTarget {
   return target;
 }
 
-function describeRollback(
+export function clampContainmentLeaseSeconds(
+  requested: number | undefined,
+  defaultLeaseSeconds: number,
+): number {
+  const base =
+    typeof requested === "number" && Number.isFinite(requested)
+      ? Math.round(requested)
+      : Math.round(defaultLeaseSeconds);
+  if (!Number.isFinite(base) || base < MIN_LEASE_SECONDS) {
+    return MIN_LEASE_SECONDS;
+  }
+  if (base > MAX_LEASE_SECONDS) {
+    return MAX_LEASE_SECONDS;
+  }
+  return base;
+}
+
+export function describeRollback(
   target: ContainmentTarget,
   leaseSeconds: number,
 ): string {
@@ -966,6 +1000,154 @@ export class LockdownEngine {
     }
 
     return { proposals, actions, alerts };
+  }
+
+  async propose(
+    input: ProposeOperatorInput,
+    settings: SecuritySettings,
+  ): Promise<LockdownProposeResult> {
+    const mode = this.resolveLiveMode(settings);
+    const hostHelperReady = input.helperReady ?? settings.lockdown.helperEnabled;
+    const target = normalizeTarget(input.target);
+    const helperDisabledMsg =
+      "Privileged lockdown helper is not enabled or ready on this host (lockdown.helperEnabled is false or /usr/local/libexec/basho-lockdown-helper is unavailable). To enable firewall containment, install scripts/basho-lockdown-helper.sh at /usr/local/libexec/basho-lockdown-helper (root-owned), add a scoped sudoers.d rule, and set lockdown.helperEnabled: true in config/security.json.";
+
+    let currentProcess: ProcessIdentity | null = null;
+    if (target.kind === "deny_peer_ip") {
+      if (!this.guard.allows(target)) {
+        return {
+          ok: false,
+          error:
+            "Refused by DeadMansSwitch: target IP is malformed or in a protected range (loopback 127.0.0.0/8 or ::1, Tailscale 100.64.0.0/10 or fd7a:115c:a1e0::/48, unspecified, multicast, or broadcast).",
+          helperReady: hostHelperReady,
+          mode,
+        };
+      }
+    } else if (target.kind === "pause_workload") {
+      try {
+        currentProcess = await this.resolveProcess(target.pid);
+      } catch {
+        currentProcess = null;
+      }
+      const safe = this.guard.allows(target, {
+        workloads: settings.workloads,
+        currentProcess,
+        currentUid: this.currentUid,
+      });
+      if (!safe) {
+        const enrolled = settings.workloads.find((w) => w.id === target.workloadId);
+        return {
+          ok: false,
+          error: !enrolled
+            ? `Refused by DeadMansSwitch: workload "${target.workloadId}" is not enrolled in config/security.json.`
+            : "Refused by DeadMansSwitch: workload process is critical (such as basho.service, sshd, or tailscaled), not running under the current user systemd manager, or PID/start-time identity could not be verified.",
+          helperReady: hostHelperReady,
+          mode,
+        };
+      }
+    }
+
+    if (mode === "monitor") {
+      return {
+        ok: false,
+        error:
+          'Security mode is currently "monitor" (observe-only), so containment proposals are disabled. Switch mode to "approve" or "auto-lockdown" first if you want to create containment proposals.',
+        helperReady: hostHelperReady,
+        mode,
+      };
+    }
+
+    if (
+      target.kind !== "pause_workload" &&
+      (!settings.lockdown.helperEnabled || !hostHelperReady)
+    ) {
+      return {
+        ok: false,
+        error: helperDisabledMsg,
+        helperReady: false,
+        mode,
+      };
+    }
+
+    const preflight = await this.safePreflight(target, settings);
+
+    if (target.kind === "isolate_lan_ingress") {
+      const safeLan = this.guard.allows(target, {
+        workloads: settings.workloads,
+        lanPolicyReady: preflight.lanPolicyReady,
+      });
+      if (!preflight.rollbackReady || !safeLan) {
+        return {
+          ok: false,
+          error:
+            preflight.reason ??
+            "Refused by DeadMansSwitch: LAN isolation policy or lockdown helper rollback readiness could not be verified.",
+          helperReady: preflight.rollbackReady,
+          mode,
+        };
+      }
+    } else if (target.kind === "deny_peer_ip") {
+      if (!preflight.rollbackReady) {
+        return {
+          ok: false,
+          error: preflight.reason
+            ? `Lockdown helper preflight failed (${preflight.reason}). ${helperDisabledMsg}`
+            : helperDisabledMsg,
+          helperReady: false,
+          mode,
+        };
+      }
+    } else if (!preflight.rollbackReady) {
+      return {
+        ok: false,
+        error:
+          preflight.reason ??
+          "User systemd freeze/timer rollback readiness could not be verified for this workload.",
+        helperReady: hostHelperReady,
+        mode,
+      };
+    }
+
+    const liveMode = this.resolveLiveMode(settings);
+    if (liveMode === "monitor") {
+      return {
+        ok: false,
+        error:
+          'Security mode switched to "monitor" (observe-only), so the containment proposal was not queued.',
+        helperReady: target.kind === "pause_workload" ? hostHelperReady : true,
+        mode: liveMode,
+      };
+    }
+
+    const now = this.clock.now();
+    const leaseSeconds = clampContainmentLeaseSeconds(
+      input.leaseSeconds,
+      settings.lockdown.leaseSeconds,
+    );
+    const proposal: LockdownProposal = {
+      id: crypto.randomUUID(),
+      scanId: input.scanId,
+      revision: 1,
+      status: "pending",
+      target,
+      evidenceIds: ["operator:chat"],
+      createdAt: now,
+      expiresAt: now + settings.lockdown.proposalMinutes * 60_000,
+      leaseSeconds,
+      rollbackDescription: describeRollback(target, leaseSeconds),
+    };
+
+    this.store.insertProposal(proposal);
+    if (target.kind === "pause_workload" && currentProcess) {
+      this.observedWorkloads.set(proposal.id, { ...currentProcess });
+    }
+
+    return {
+      ok: true,
+      proposal,
+      helperReady: target.kind === "pause_workload" ? hostHelperReady : true,
+      mode: liveMode,
+    };
   }
 
   async approve(
