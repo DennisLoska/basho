@@ -3,7 +3,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  createProcessServiceController,
+  type ManagedProcessHandle,
+} from "../../src/services/process-manager";
+import {
   isSelfProtectedUnit,
+  isValidCommandArgv,
+  isValidServiceCwd,
   isValidServiceId,
   isValidUserServiceUnit,
   loadServicesFromPath,
@@ -1069,5 +1075,110 @@ describe("services/resolver local probing, title matching, and status aggregatio
       online: true,
       restartable: false,
     });
+  });
+
+  test("parseServiceConfigs and ProcessServiceController support direct commands (bun, node, python, rust) without systemd", async () => {
+    expect(isValidCommandArgv(["bun", "run", "dev"])).toBe(true);
+    expect(isValidCommandArgv(["python3", "-m", "http.server", "8080"])).toBe(true);
+    expect(isValidCommandArgv(["./target/release/my-server"])).toBe(true);
+    expect(isValidCommandArgv([])).toBe(false);
+    expect(isValidCommandArgv(["   "])).toBe(false);
+    expect(isValidCommandArgv(["node", "bad\0arg"])).toBe(false);
+    expect(isValidServiceCwd("~/work/my-app")).toBe(true);
+    expect(isValidServiceCwd("bad\npath")).toBe(false);
+
+    const parsed = parseServiceConfigs([
+      {
+        id: "py-docs",
+        name: "Python Docs",
+        description: "Local Python HTTP server",
+        port: 8000,
+        command: ["python3", "-m", "http.server", "8000"],
+        cwd: "~/docs",
+      },
+      {
+        id: "rust-api",
+        name: "Rust API",
+        description: "Compiled Rust HTTP binary",
+        port: 8080,
+        command: ["./target/release/api"],
+        stopCommand: ["pkill", "-f", "api"],
+      },
+      {
+        id: "invalid-cmd",
+        name: "Invalid",
+        description: "Should be skipped",
+        port: 9000,
+        command: [],
+      },
+    ]);
+    expect(parsed.map((c) => c.id)).toEqual(["py-docs", "rust-api"]);
+    expect(parsed[0]?.command).toEqual(["python3", "-m", "http.server", "8000"]);
+    expect(parsed[0]?.cwd).toBe("~/docs");
+    expect(parsed[1]?.stopCommand).toEqual(["pkill", "-f", "api"]);
+
+    // Resolver marks command-backed services as controllable even without systemd
+    const resolver = createServicesResolver({
+      getConfigs: () => parsed,
+      inspectTailscale: async () => ({
+        available: false,
+        magicDnsHost: null,
+        tailscaleIpv4: null,
+        byTargetPort: new Map(),
+      }),
+      inspectSystemdUnits: async () => new Map(),
+      probeUrl: async () => false,
+    });
+    const resolved = await resolver.resolve({ forceRefresh: true });
+    expect(resolved.services[0]?.restartable).toBe(true);
+    expect(resolved.services[1]?.restartable).toBe(true);
+
+    // ProcessServiceController start -> stop -> restart lifecycle
+    const spawned: Array<{ command: readonly string[]; cwd?: string }> = [];
+    const killed: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    const exitResolvers = new Map<number, (code: number) => void>();
+    let nextPid = 4100;
+
+    const controller = createProcessServiceController({
+      startupGraceMs: 10,
+      stopTimeoutMs: 50,
+      pathExists: () => true,
+      spawnProcess: (command, opts): ManagedProcessHandle => {
+        const pid = nextPid++;
+        spawned.push({ command, cwd: opts.cwd });
+        let resolveExit!: (code: number) => void;
+        const exited = new Promise<number>((res) => {
+          resolveExit = res;
+        });
+        exitResolvers.set(pid, resolveExit);
+        return {
+          pid,
+          exited,
+          kill: () => resolveExit(0),
+        };
+      },
+      killProcessGroup: (pid, signal) => {
+        killed.push({ pid, signal });
+        exitResolvers.get(pid)?.(0);
+      },
+    });
+
+    const spec = parsed[0]!;
+    const stopBeforeStart = await controller.control(spec, "stop");
+    expect(stopBeforeStart.ok).toBe(false);
+
+    const startRes = await controller.control(spec, "start");
+    expect(startRes).toEqual({ ok: true, id: "py-docs", pid: 4100 });
+    expect(controller.isRunning("py-docs")).toBe(true);
+
+    const restartRes = await controller.control(spec, "restart");
+    expect(restartRes).toEqual({ ok: true, id: "py-docs", pid: 4101 });
+    expect(killed).toContainEqual({ pid: 4100, signal: "SIGTERM" });
+    expect(controller.isRunning("py-docs")).toBe(true);
+
+    const stopRes = await controller.control(spec, "stop");
+    expect(stopRes).toEqual({ ok: true, id: "py-docs" });
+    expect(controller.isRunning("py-docs")).toBe(false);
+    expect(spawned).toHaveLength(2);
   });
 });

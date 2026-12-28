@@ -226,13 +226,15 @@ export function createServicesResolver(
           : undefined;
 
         const online = probeOk;
-        const restartable = Boolean(
+        const hasLoadedSystemd = Boolean(
           config.systemdUnit &&
             isValidUserServiceUnit(config.systemdUnit) &&
             !isSelfProtectedUnit(config.systemdUnit) &&
             unitInfo &&
             unitInfo.loadState !== "not-found",
         );
+        const hasCommand = Boolean(config.command && config.command.length > 0);
+        const restartable = hasLoadedSystemd || hasCommand;
 
         return {
           id: config.id,

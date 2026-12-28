@@ -19,6 +19,7 @@ import {
   type ServiceConfigEntry,
   type ServiceEntry,
 } from "./services/registry";
+import type { ProcessServiceController } from "./services/process-manager";
 import type { ServicesResolver } from "./services/resolver";
 import type { RestartUnitResult, ServiceLifecycleAction } from "./services/systemd";
 
@@ -38,6 +39,7 @@ export interface CreateAppOptions {
     unit: string,
     action: ServiceLifecycleAction,
   ) => Promise<RestartUnitResult>;
+  processController?: ProcessServiceController;
   systemProbe?: SystemProbe;
 }
 
@@ -120,6 +122,7 @@ export function createApp(options: CreateAppOptions): BashoApp {
       servicesResolver: options.servicesResolver,
       restartSystemdUnit: options.restartSystemdUnit,
       controlSystemdUnit: options.controlSystemdUnit,
+      processController: options.processController,
     }),
   );
 

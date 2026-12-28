@@ -521,4 +521,118 @@ describe("POST /api/services/:id/restart security, allowlist, and demo behavior"
       await runtime.stop();
     }
   });
+
+  test("POST /api/services/:id/{start,stop,restart} supports direct command services and systemd-unavailable fallback", async () => {
+    const procCalls: Array<{ id: string; command?: string[]; action: string }> = [];
+    let invalidateCalls = 0;
+    const runtime = createDemoSecurityRuntime();
+    const auth = createSecurityAuth();
+
+    const configs: ServiceConfigEntry[] = [
+      {
+        id: "node-api",
+        name: "Node API",
+        description: "Direct Node HTTP server",
+        category: "dev",
+        optional: true,
+        port: 3050,
+        command: ["node", "server.js"],
+        cwd: "~/work/node-api",
+      },
+      {
+        id: "hybrid-app",
+        name: "Hybrid App",
+        description: "Has both systemdUnit and direct command fallback",
+        category: "service",
+        optional: false,
+        port: 3060,
+        systemdUnit: "hybrid-app.service",
+        command: ["bun", "run", "start"],
+      },
+    ];
+
+    const app = createApp({
+      runtime,
+      auth,
+      peer: () => LOOPBACK_PEER,
+      demo: false,
+      getServiceConfigs: () => configs,
+      servicesResolver: {
+        async resolve() {
+          return {
+            services: [],
+            tailscale: { available: false, magicDnsHost: null },
+          };
+        },
+        invalidate() {
+          invalidateCalls += 1;
+        },
+      },
+      controlSystemdUnit: async () => ({
+        ok: false,
+        code: "unavailable",
+        error: "systemctl is unavailable on this host.",
+      }),
+      processController: {
+        isRunning: () => false,
+        async control(spec, action) {
+          procCalls.push({ id: spec.id, command: spec.command, action });
+          return { ok: true, id: spec.id, pid: 9999 };
+        },
+        async stopAll() {},
+      },
+    });
+
+    try {
+      const { cookie, csrf } = await fetchCsrfSession(app);
+
+      const startNode = await app.request(`${LOCAL_ORIGIN}/api/services/node-api/start`, {
+        method: "POST",
+        headers: {
+          origin: LOCAL_ORIGIN,
+          cookie,
+          "x-csrf-token": csrf,
+          accept: "application/json",
+        },
+      });
+      expect(startNode.status).toBe(200);
+      expect(await startNode.json()).toMatchObject({
+        ok: true,
+        id: "node-api",
+        action: "start",
+      });
+
+      const stopNode = await app.request(`${LOCAL_ORIGIN}/api/services/node-api/stop`, {
+        method: "POST",
+        headers: {
+          origin: LOCAL_ORIGIN,
+          cookie,
+          "x-csrf-token": csrf,
+          accept: "application/json",
+        },
+      });
+      expect(stopNode.status).toBe(200);
+
+      // hybrid-app falls back to direct command when systemd is unavailable
+      const startHybrid = await app.request(`${LOCAL_ORIGIN}/api/services/hybrid-app/start`, {
+        method: "POST",
+        headers: {
+          origin: LOCAL_ORIGIN,
+          cookie,
+          "x-csrf-token": csrf,
+          accept: "application/json",
+        },
+      });
+      expect(startHybrid.status).toBe(200);
+
+      expect(procCalls).toEqual([
+        { id: "node-api", command: ["node", "server.js"], action: "start" },
+        { id: "node-api", command: ["node", "server.js"], action: "stop" },
+        { id: "hybrid-app", command: ["bun", "run", "start"], action: "start" },
+      ]);
+      expect(invalidateCalls).toBe(3);
+    } finally {
+      await runtime.stop();
+    }
+  });
 });
