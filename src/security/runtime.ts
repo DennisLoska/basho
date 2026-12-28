@@ -33,6 +33,8 @@ import {
   DeadMansSwitch,
   LockdownEngine,
   type ConsiderResult,
+  type LockdownProposeResult,
+  type ProposeOperatorInput,
 } from "./lockdown";
 import { NotificationDispatcher } from "./notifications";
 import {
@@ -48,6 +50,7 @@ import {
   type AlertChannel,
   type Clock,
   type CommandRunner,
+  type ContainmentTarget,
   type Corroboration,
   type CriterionId,
   type ExposureEntry,
@@ -132,6 +135,14 @@ export interface SecurityView {
   helperReady: boolean;
 }
 
+export interface ProposeContainmentInput {
+  target: ContainmentTarget;
+  reason: string;
+  leaseSeconds?: number;
+}
+
+export type ProposeContainmentResult = LockdownProposeResult;
+
 export interface SecurityRuntime {
   start(): void;
   stop(): Promise<void>;
@@ -139,6 +150,7 @@ export interface SecurityRuntime {
   subscribe(listener: (update: SecurityUpdate) => void): () => void;
   requestScan(trigger: SecurityScan["trigger"]): Promise<SecurityScan>;
   updateSettings(overrides: RuntimeOverrides): void;
+  proposeContainment?(input: ProposeContainmentInput): Promise<ProposeContainmentResult>;
   approve(id: string, revision: number): Promise<boolean>;
   reject(id: string, revision: number): boolean;
   unlock(id: string): Promise<boolean>;
@@ -186,6 +198,10 @@ export interface RuntimeLockdown {
     corroboration: readonly Corroboration[],
     settings: SecuritySettings,
   ): Promise<ConsiderResult>;
+  propose?(
+    input: ProposeOperatorInput,
+    settings: SecuritySettings,
+  ): Promise<LockdownProposeResult>;
   approve(id: string, revision: number, settings: SecuritySettings): Promise<boolean>;
   reject(id: string, revision: number): boolean;
   unlock(actionId: string): Promise<boolean>;
@@ -1197,6 +1213,68 @@ export function createSecurityRuntime(options: SecurityRuntimeOptions): Security
       }
 
       emit({ kind: "settings" });
+    },
+
+    proposeContainment(input: ProposeContainmentInput): Promise<ProposeContainmentResult> {
+      const mode = currentSettings.mode;
+      const helperReady = resolveHelperReady();
+      if (stopped) {
+        return Promise.resolve({
+          ok: false,
+          error: "SecurityRuntime has been stopped.",
+          helperReady: false,
+          mode,
+        });
+      }
+      if (typeof lockdown.propose !== "function") {
+        return Promise.resolve({
+          ok: false,
+          error: "Containment proposal creation is not supported by this lockdown engine.",
+          helperReady,
+          mode,
+        });
+      }
+      return trackTask(
+        (async () => {
+          const before = containmentStateSignature();
+          const scanId = store.latestScan()?.id ?? "operator-chat";
+          try {
+            const result = await lockdown.propose!(
+              {
+                scanId,
+                target: input.target,
+                reason: input.reason,
+                ...(input.leaseSeconds !== undefined
+                  ? { leaseSeconds: input.leaseSeconds }
+                  : {}),
+                helperReady,
+              },
+              cloneSettings(currentSettings),
+            );
+            if (
+              !stopped &&
+              !storeClosed &&
+              (result.ok || containmentStateSignature() !== before)
+            ) {
+              emit({ kind: "containment" });
+            }
+            return result;
+          } catch (error) {
+            if (!stopped && !storeClosed && containmentStateSignature() !== before) {
+              emit({ kind: "containment" });
+            }
+            if (stopped || storeClosed) {
+              return {
+                ok: false,
+                error: "SecurityRuntime has been stopped.",
+                helperReady: false,
+                mode: currentSettings.mode,
+              };
+            }
+            throw error;
+          }
+        })(),
+      );
     },
 
     approve(id: string, revision: number): Promise<boolean> {
