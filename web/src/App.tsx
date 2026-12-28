@@ -9,6 +9,7 @@ import {
   Button,
   ChatLauncher,
   ChatPanel,
+  ChatSettingsProvider,
   ChatSidebar,
   createPelenChat,
   createSystemTelemetry,
@@ -492,7 +493,9 @@ function AppContent(): JSX.Element {
 export function App(): JSX.Element {
   return (
     <PelenApiProvider apiBase="/api">
-      <AppContent />
+      <ChatSettingsProvider storageKey="basho-chat-settings">
+        <AppContent />
+      </ChatSettingsProvider>
     </PelenApiProvider>
   );
 }
