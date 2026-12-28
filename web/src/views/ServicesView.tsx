@@ -314,7 +314,7 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
         when={item.online}
         fallback={
           <Button
-            variant="outline"
+            variant="ghost"
             size="sm"
             loading={busyAction() === "start"}
             disabled={isBusy() || Boolean(actionDisabledReason(entry, "start"))}
@@ -331,9 +331,9 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
           </Button>
         }
       >
-        <div class="inline-flex items-center justify-end gap-1.5">
+        <div class="inline-flex items-center justify-end gap-1">
           <Button
-            variant="outline"
+            variant="ghost"
             size="sm"
             loading={busyAction() === "restart"}
             disabled={isBusy() || Boolean(actionDisabledReason(entry, "restart"))}
@@ -349,7 +349,7 @@ export function ServicesView(props: ServicesViewProps = {}): JSX.Element {
             <span>{busyAction() === "restart" ? "Restarting..." : "Restart"}</span>
           </Button>
           <Button
-            variant="outline"
+            variant="ghost"
             size="sm"
             loading={busyAction() === "stop"}
             disabled={isBusy() || Boolean(actionDisabledReason(entry, "stop"))}
