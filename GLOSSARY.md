@@ -145,8 +145,8 @@ A lightweight typed invalidation notification (`{ kind: "scan" | "events" | "ale
 _Avoid_: Full state push, raw SSE message, websocket frame
 
 **AuditorChat**:
-The interactive, read-only conversational assistant (`src/security/auditor-chat.ts`, `/api/chat`, `/chat`, and the floating `ChatSidebar`) built on `@pelen/kit` that answers operator questions about findings, posture checks, listening exposure, processes, recent events, containment proposals, and `InvestigationTrail` steps using allowlisted read-only tools and secret-redacted SQLite session persistence. Distinct from `AiAnalyst`, which runs autonomous scan-time structured investigations.
-_Avoid_: Containment bot, autonomous chat agent
+The interactive, guardrailed Host Operations & Security Assistant (presented in the UI as Basho Assistant across `src/security/auditor-chat.ts`, `/api/chat`, `/chat`, and the floating `ChatSidebar`) built on `@pelen/kit` with secret-redacted SQLite session persistence. Using allowlisted tools, it supports OS and system performance telemetry, service inspection and allowlisted lifecycle control, Tailscale and network status, security scans, findings, alerts, and `InvestigationTrail` queries, `DeadMansSwitch`-enforced firewall and containment actions, and security, AI, and `AuditSystemPrompt` settings adjustments while remaining distinct from `AiAnalyst` (which runs autonomous scan-time structured investigations).
+_Avoid_: Unbounded shell bot, autonomous scan analyst
 
 **AuditSystemPrompt**:
 The operator-editable system prompt (`aiSystemPrompt`, bounded to `MAX_AI_SYSTEM_PROMPT_CHARS` and persisted in `SecurityStore`) governing `AiAnalyst` scan-time investigations via `/api/security/prompt` and `/settings`, falling back to `DEFAULT_AUDIT_SYSTEM_PROMPT` when unset or reset while keeping code-level tool allowlists, evidence verification, and `DeadMansSwitch` guardrails non-bypassable.

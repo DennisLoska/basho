@@ -130,7 +130,7 @@ function AppContent(): JSX.Element {
     }),
     onError: (err) => {
       toast({
-        title: "Auditor chat error",
+        title: "Basho chat error",
         description: err.message,
         variant: "destructive",
       });
@@ -446,7 +446,7 @@ function AppContent(): JSX.Element {
         hidden={hideChatDrawer()}
         open={chatOpen()}
         onOpen={() => setChatOpen(true)}
-        label="Open Security Auditor"
+        label="Open Basho Assistant"
         storageKey="basho-chat-launcher-pos"
       />
       <ChatSidebar
@@ -455,7 +455,7 @@ function AppContent(): JSX.Element {
         maxWidth={chatSidebarMaxWidth()}
         onWidthChange={setChatSidebarWidth}
         onClose={() => setChatOpen(false)}
-        title="Security Auditor"
+        title="Basho Assistant"
         expandHref="/chat"
         link={AppLink}
         onNewChat={handleNewChat}
@@ -470,10 +470,10 @@ function AppContent(): JSX.Element {
             <div class="grid max-w-xs justify-items-center gap-2">
               <IconShield size={24} class="text-primary" />
               <p class="text-sm font-semibold text-foreground">
-                Ask the Security Auditor
+                Ask Basho Assistant
               </p>
               <p class="text-xs text-muted-foreground">
-                Ask about findings, warnings, exposed ports, processes, or containment proposals.
+                Ask about system performance, services, Tailscale &amp; network, security &amp; firewall containment, or settings and prompt adjustments.
               </p>
             </div>
           }
@@ -481,7 +481,7 @@ function AppContent(): JSX.Element {
             value: composerDraft(),
             onInput: setComposerDraft,
             voice: voice.composerVoice(),
-            placeholder: "Ask about findings, processes, warnings...",
+            placeholder: "Ask about system performance, services, Tailscale, security, firewall, or settings...",
           }}
         />
       </ChatSidebar>
