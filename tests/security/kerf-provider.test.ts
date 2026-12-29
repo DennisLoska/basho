@@ -3,8 +3,9 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileCooldownStore, memoryCooldownStore } from "kerf";
-import type { CooldownStore } from "kerf";
+import { memoryCooldownStore } from "@pelen/kit/ai";
+import { fileCooldownStore } from "@pelen/kit/ai/fs";
+import type { CooldownStore } from "@pelen/kit/ai";
 import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_LMSTUDIO_MODEL,
@@ -2437,7 +2438,7 @@ test("isolates persistent cooldowns between query-routed compatible endpoints wi
 });
 
 const CROSS_PROCESS_CHILD_SOURCE = `
-import { fileCooldownStore } from "kerf";
+import { fileCooldownStore } from "@pelen/kit/ai/fs";
 import { loadSecurityConfig } from "./src/security/config";
 import { createAiProviderClient } from "./src/security/ai-analyst";
 

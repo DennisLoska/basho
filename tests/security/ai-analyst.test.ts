@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { memoryCooldownStore } from "kerf";
+import { memoryCooldownStore } from "@pelen/kit/ai";
 import {
   AiAnalyst,
   AiProviderError,
