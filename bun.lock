@@ -6,7 +6,7 @@
       "name": "basho",
       "dependencies": {
         "@kobalte/core": "^0.13.0",
-        "@pelen/kit": "^0.11.2",
+        "@pelen/kit": "^0.12.0",
         "class-variance-authority": "^0.7.1",
         "clsx": "^2.1.1",
         "hono": "^4.12.9",
@@ -91,7 +91,7 @@
 
     "@oxc-project/types": ["@oxc-project/types@0.164.0", "", {}, "sha512-1JjEcP70HexWwqyVcprAljkmeuPuX455ayiUrqnbXEt3NeN/N0+qxCkln3Gywccyd625TfmrqY3nwoLyKO6r6g=="],
 
-    "@pelen/kit": ["@pelen/kit@0.11.2", "", { "dependencies": { "openai": "^7.69.0" }, "peerDependencies": { "@kobalte/core": "^0.13.0", "@trpc/client": "^11.0.0", "@trpc/server": "^11.0.0", "class-variance-authority": "^0.7.1", "clsx": "^2.1.1", "onnxruntime-web": "^1.20.0", "solid-js": "^1.9.0", "tailwind-merge": "^3.0.0", "zod": "^4.0.0" }, "optionalPeers": ["@kobalte/core", "@trpc/client", "@trpc/server", "class-variance-authority", "clsx", "onnxruntime-web", "solid-js", "tailwind-merge", "zod"], "bin": { "pelen": "dist/cli/index.js" } }, "sha512-hMwhqcQ1Ms5HCxqDcX00UixWsitgr8oXy1q+dLfU2NLB+iMb2WRc9IxzYAwwEvd+tWF2+/CXzIk82Y5OXH8BSw=="],
+    "@pelen/kit": ["@pelen/kit@0.12.0", "", { "dependencies": { "openai": "^7.69.0" }, "peerDependencies": { "@kobalte/core": "^0.13.0", "@trpc/client": "^11.0.0", "@trpc/server": "^11.0.0", "class-variance-authority": "^0.7.1", "clsx": "^2.1.1", "onnxruntime-web": "^1.20.0", "solid-js": "^1.9.0", "tailwind-merge": "^3.0.0", "zod": "^4.0.0" }, "optionalPeers": ["@kobalte/core", "@trpc/client", "@trpc/server", "class-variance-authority", "clsx", "onnxruntime-web", "solid-js", "tailwind-merge", "zod"], "bin": { "pelen": "dist/cli/index.js" } }, "sha512-lPpPqBjOuZkdSDtfjUDLD2lm660YyG6WRBXJLw3cRU9lzMrGPs0NNTAQLzooyR9EHoOFxLyqdvDy0bQfw3sGHA=="],
 
     "@protobufjs/aspromise": ["@protobufjs/aspromise@1.1.2", "", {}, "sha512-j+gKExEuLmKwvz3OgROXtrJ2UG2x8Ch2YZUxahh+s1F2HZ+wAceUNLkvy6zKCPVRkU++ZWQrdxsUeQXmcg4uoQ=="],
 

@@ -2951,7 +2951,8 @@ test("discovers live models from LM Studio /v1/models endpoint", async () => {
   const discovery = await bundle.router.modelSettings!.listProviderModels("lmstudio", {
     refresh: true,
   });
-  expect(requests.map((entry) => entry.url)).toEqual([
+  expect(requests.map((entry) => entry.url).sort()).toEqual([
+    "http://127.0.0.1:1234/api/v1/models",
     "http://127.0.0.1:1234/v1/models",
   ]);
   expect(discovery.models.map((model) => model.id)).toEqual([

@@ -178,6 +178,7 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
           <AiSettingsPanel
             apiBase="/api"
             fetch={props.authorizedFetch}
+            capabilities={["chat"]}
             onSaveOverride={(override) => {
               toast({
                 title: "Default AI model updated",
