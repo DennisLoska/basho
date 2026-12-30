@@ -2254,6 +2254,10 @@ describe("web/src/stores/security hardening", () => {
     expect(forkedExists).toBe(false);
     expect(settingsSource).toContain("AiSettingsPanel");
     expect(settingsSource).toContain("<AiSettingsPanel");
+    expect(settingsSource).toContain('capabilities={["chat"]}');
+    expect(settingsSource).not.toContain('"embedding"');
+    expect(settingsSource).not.toContain('"image"');
+    expect(settingsSource).not.toContain('"transcription"');
     expect(settingsSource).not.toContain("AiSettingsSection");
 
     for (const relPath of [
