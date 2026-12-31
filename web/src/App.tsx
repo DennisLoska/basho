@@ -15,6 +15,7 @@ import {
   createSystemTelemetry,
   createVoiceController,
   EmptyState,
+  FloatingVadButton,
   IconCpu,
   IconMessage,
   IconMonitor,
@@ -465,6 +466,7 @@ function AppContent(): JSX.Element {
         </Switch>
       </AppShell>
 
+      <FloatingVadButton controller={voice} />
       <ChatLauncher
         hidden={hideChatDrawer()}
         open={chatOpen()}

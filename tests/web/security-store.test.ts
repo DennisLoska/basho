@@ -2520,6 +2520,8 @@ describe("web/src/stores/security hardening", () => {
     expect(appSrc).toContain("ChatSettingsProvider");
     expect(appSrc).toContain("<ChatSettingsProvider");
     expect(appSrc).toContain("createVoiceController");
+    expect(appSrc).toContain("FloatingVadButton");
+    expect(appSrc).toContain("<FloatingVadButton controller={voice} />");
     expect(appSrc).toContain("createProviderTranscriber");
     expect(appSrc).toContain("createBashoLocalVoiceEngine");
     expect(appSrc).toContain("createVoiceTranscriptMerger");
