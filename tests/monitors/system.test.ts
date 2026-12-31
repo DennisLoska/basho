@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import type { SystemSnapshot } from "@pelen/kit/system";
 import {
@@ -7,6 +10,7 @@ import {
   matchPhysicalDisk,
   parseProcDiskstats,
   PerDiskIOTracker,
+  probeLinuxDrmGpus,
   readNativeGpus,
   resolveMapperDevice,
 } from "../../src/monitors/system";
@@ -1516,5 +1520,207 @@ describe("readNativeGpus", () => {
         fanPercent: 72,
       },
     ]);
+  });
+
+  test("appends Linux DRM GPUs missed by si.graphics() and enriches bus-matched non-NVIDIA GPUs", async () => {
+    const dualGpu = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            vendor: "NVIDIA Corporation",
+            model: "GB202 [GeForce RTX 5090]",
+            busAddress: "03:00.0",
+            vram: 32607,
+            memoryTotal: 32607,
+            memoryUsed: 2189,
+            utilizationGpu: undefined,
+          },
+        ],
+      }),
+      runNvidiaSmi: () =>
+        "NVIDIA GeForce RTX 5090, 12, 2189, 32607, 50, 22.0, 600.0, 0, 00000000:03:00.0\n",
+      readLinuxDrmGpus: () => [
+        {
+          busId: "0:f4:00.0",
+          gpu: {
+            index: 0,
+            name: "Strix Halo [Radeon 8060S Graphics]",
+            vendor: "amd",
+            utilizationPercent: 87,
+            vramUsedBytes: 28379156480,
+            vramTotalBytes: 113279762432,
+            temperatureC: 69,
+            powerWatts: 130,
+          },
+        },
+      ],
+    });
+
+    expect(dualGpu).toEqual([
+      {
+        index: 0,
+        name: "NVIDIA GeForce RTX 5090",
+        vendor: "nvidia",
+        utilizationPercent: 12,
+        vramUsedBytes: 2189 * 1024 * 1024,
+        vramTotalBytes: 32607 * 1024 * 1024,
+        temperatureC: 50,
+        powerWatts: 22,
+        powerLimitWatts: 600,
+        fanPercent: 0,
+      },
+      {
+        index: 1,
+        name: "Strix Halo [Radeon 8060S Graphics]",
+        vendor: "amd",
+        utilizationPercent: 87,
+        vramUsedBytes: 28379156480,
+        vramTotalBytes: 113279762432,
+        temperatureC: 69,
+        powerWatts: 130,
+      },
+    ]);
+
+    // When si.graphics() already reported an AMD GPU on the same PCI bus without live utilization,
+    // DRM enriches it in-place rather than duplicating it.
+    const enriched = await readNativeGpus({
+      readGraphics: async () => ({
+        controllers: [
+          {
+            vendor: "Advanced Micro Devices, Inc.",
+            model: "Radeon RX 7900 XTX",
+            busAddress: "0000:0a:00.0",
+            vram: 24576,
+            memoryTotal: 24576,
+            memoryUsed: 0,
+            utilizationGpu: undefined,
+          },
+        ],
+      }),
+      readLinuxDrmGpus: () => [
+        {
+          busId: "0:0a:00.0",
+          gpu: {
+            index: 0,
+            name: "AMD GPU (card0)",
+            vendor: "amd",
+            utilizationPercent: 64,
+            vramUsedBytes: 10 * GiB,
+            vramTotalBytes: 24 * GiB,
+            temperatureC: 62.5,
+            powerWatts: 245.2,
+          },
+        },
+      ],
+    });
+
+    expect(enriched).toEqual([
+      {
+        index: 0,
+        name: "Radeon RX 7900 XTX",
+        vendor: "amd",
+        utilizationPercent: 64,
+        vramUsedBytes: 10 * GiB,
+        vramTotalBytes: 24 * GiB,
+        temperatureC: 62.5,
+        powerWatts: 245.2,
+      },
+    ]);
+  });
+});
+
+describe("probeLinuxDrmGpus", () => {
+  test("reads AMD unified-memory APU and discrete AMD DRM sysfs while skipping NVIDIA DRM cards", () => {
+    const root = mkdtempSync(join(tmpdir(), "basho-drm-test-"));
+    try {
+      // card0: NVIDIA proprietary driver -> skipped by DRM probe
+      const card0Dev = join(root, "card0", "device");
+      mkdirSync(card0Dev, { recursive: true });
+      writeFileSync(
+        join(card0Dev, "uevent"),
+        "DRIVER=nvidia\nPCI_ID=10DE:2B85\nPCI_SLOT_NAME=0000:03:00.0\n",
+      );
+
+      // card1: AMD Strix Halo APU with UMA carveout + unified GTT pool
+      const card1Dev = join(root, "card1", "device");
+      mkdirSync(join(card1Dev, "uma"), { recursive: true });
+      mkdirSync(join(card1Dev, "hwmon", "hwmon1"), { recursive: true });
+      writeFileSync(
+        join(card1Dev, "uevent"),
+        "DRIVER=amdgpu\nPCI_ID=1002:1586\nPCI_SLOT_NAME=0000:f4:00.0\n",
+      );
+      writeFileSync(join(card1Dev, "vendor"), "0x1002\n");
+      writeFileSync(join(card1Dev, "gpu_busy_percent"), "87\n");
+      writeFileSync(join(card1Dev, "mem_info_vram_total"), "536870912\n");
+      writeFileSync(join(card1Dev, "mem_info_vram_used"), "524201984\n");
+      writeFileSync(join(card1Dev, "mem_info_gtt_total"), "112742891520\n");
+      writeFileSync(join(card1Dev, "mem_info_gtt_used"), "27854954496\n");
+      writeFileSync(join(card1Dev, "hwmon", "hwmon1", "temp1_input"), "69000\n");
+      writeFileSync(join(card1Dev, "hwmon", "hwmon1", "power1_average"), "130003000\n");
+
+      // card2: Discrete AMD GPU (no uma/ dir, large dedicated VRAM -> does not add GTT)
+      const card2Dev = join(root, "card2", "device");
+      mkdirSync(join(card2Dev, "hwmon", "hwmon2"), { recursive: true });
+      writeFileSync(
+        join(card2Dev, "uevent"),
+        "DRIVER=amdgpu\nPCI_ID=1002:744C\nPCI_SLOT_NAME=0000:0a:00.0\n",
+      );
+      writeFileSync(join(card2Dev, "vendor"), "0x1002\n");
+      writeFileSync(join(card2Dev, "gpu_busy_percent"), "42\n");
+      writeFileSync(join(card2Dev, "mem_info_vram_total"), String(24 * GiB));
+      writeFileSync(join(card2Dev, "mem_info_vram_used"), String(6 * GiB));
+      writeFileSync(join(card2Dev, "mem_info_gtt_total"), String(32 * GiB));
+      writeFileSync(join(card2Dev, "mem_info_gtt_used"), String(1 * GiB));
+      writeFileSync(join(card2Dev, "hwmon", "hwmon2", "temp1_input"), "58500\n");
+      writeFileSync(join(card2Dev, "hwmon", "hwmon2", "power1_input"), "185400000\n");
+      writeFileSync(join(card2Dev, "hwmon", "hwmon2", "power1_cap"), "355000000\n");
+      writeFileSync(join(card2Dev, "hwmon", "hwmon2", "pwm1"), "128\n");
+      writeFileSync(join(card2Dev, "hwmon", "hwmon2", "pwm1_max"), "255\n");
+
+      // Connector entry that should be ignored
+      mkdirSync(join(root, "card1-DP-1"), { recursive: true });
+
+      const pciNames: Record<string, string> = {
+        "0000:f4:00.0": "Strix Halo [Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics]",
+        "0000:0a:00.0": "Navi 31 [Radeon RX 7900 XTX]",
+      };
+      const rows = probeLinuxDrmGpus({
+        drmRoot: root,
+        resolvePciName: (slot) => pciNames[slot] ?? null,
+      });
+
+      expect(rows).toEqual([
+        {
+          busId: "0:f4:00.0",
+          gpu: {
+            index: 0,
+            name: "Strix Halo [Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics]",
+            vendor: "amd",
+            utilizationPercent: 87,
+            vramUsedBytes: 524201984 + 27854954496,
+            vramTotalBytes: 536870912 + 112742891520,
+            temperatureC: 69,
+            powerWatts: 130,
+          },
+        },
+        {
+          busId: "0:0a:00.0",
+          gpu: {
+            index: 1,
+            name: "Navi 31 [Radeon RX 7900 XTX]",
+            vendor: "amd",
+            utilizationPercent: 42,
+            vramUsedBytes: 6 * GiB,
+            vramTotalBytes: 24 * GiB,
+            temperatureC: 58.5,
+            powerWatts: 185.4,
+            powerLimitWatts: 355,
+            fanPercent: 50.2,
+          },
+        },
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

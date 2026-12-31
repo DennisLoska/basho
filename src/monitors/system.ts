@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import {
   hostname as osHostname,
   loadavg as osLoadavg,
@@ -699,9 +699,20 @@ export interface NativeGpuController {
   fanSpeed?: number | null;
 }
 
+export interface DrmGpuRow {
+  gpu: GpuTelemetry;
+  busId: string | null;
+}
+
+export interface ProbeLinuxDrmGpusOptions {
+  drmRoot?: string;
+  resolvePciName?: (pciSlot: string) => string | null;
+}
+
 export interface ReadNativeGpusDeps {
   readGraphics?: () => Promise<{ controllers: NativeGpuController[] }>;
   runNvidiaSmi?: () => string | null;
+  readLinuxDrmGpus?: () => DrmGpuRow[];
 }
 
 interface NvidiaSmiRow {
@@ -746,7 +757,7 @@ function normalizePciBusId(raw: string | undefined): string | null {
 const LEADING_GPU_BRAND_PREFIX =
   /^(?:(?:nvidia|corporation|corp|geforce|amd|ati|intel)(?:\s+|$))+/;
 
-const GENERIC_GPU_MODEL_PATTERN = /^(?:gpu(?:\s+\d+)?|device\s+[0-9a-f]+)$/;
+const GENERIC_GPU_MODEL_PATTERN = /^(?:gpu(?:\s+(?:card)?\d+)?|device\s+[0-9a-f]+)$/;
 
 export function canonicalGpuModel(raw: string | undefined): string {
   const normalized = (raw ?? "")
@@ -848,12 +859,190 @@ function probeNvidiaSmi(runNvidiaSmi?: () => string | null): NvidiaSmiRow[] {
   }
 }
 
-function mergeNvidiaSmiRows(
+const pciDeviceNameCache = new Map<string, string | null>();
+
+function readSysfsText(path: string): string | null {
+  try {
+    const raw = readFileSync(path, "utf8").trim();
+    return raw.length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function readSysfsNumber(path: string): number | null {
+  const raw = readSysfsText(path);
+  if (raw === null) return null;
+  const val = Number.parseFloat(raw);
+  return Number.isFinite(val) ? val : null;
+}
+
+function resolvePciDeviceName(pciSlot: string): string | null {
+  const cached = pciDeviceNameCache.get(pciSlot);
+  if (cached !== undefined) return cached;
+  try {
+    const proc = Bun.spawnSync(["lspci", "-s", pciSlot, "-vmm"]);
+    if (proc.exitCode !== 0) {
+      pciDeviceNameCache.set(pciSlot, null);
+      return null;
+    }
+    let device: string | null = null;
+    for (const line of proc.stdout.toString().split(/\r?\n/)) {
+      const idx = line.indexOf(":");
+      if (idx === -1) continue;
+      const key = line.slice(0, idx).trim();
+      const val = line.slice(idx + 1).trim();
+      if (key === "Device" && val.length > 0) {
+        device = val;
+        break;
+      }
+    }
+    pciDeviceNameCache.set(pciSlot, device);
+    return device;
+  } catch {
+    pciDeviceNameCache.set(pciSlot, null);
+    return null;
+  }
+}
+
+function inferDrmVendor(
+  vendorHex: string | null,
+  pciId: string | undefined,
+  driver: string,
+  name: string,
+): GpuVendor {
+  const hex = (vendorHex ?? "").toLowerCase().replace(/^0x/, "");
+  const pciVendor = (pciId ?? "").split(":")[0]?.toLowerCase() ?? "";
+  const id = hex || pciVendor;
+  if (id === "1002" || driver === "amdgpu" || driver === "radeon") return "amd";
+  if (id === "8086" || driver === "i915" || driver === "xe") return "intel";
+  if (id === "10de" || driver === "nvidia" || driver === "nouveau") return "nvidia";
+  return inferGpuVendor(name);
+}
+
+const TWO_GIB = 2 * 1024 * 1024 * 1024;
+
+export function probeLinuxDrmGpus(options: ProbeLinuxDrmGpusOptions = {}): DrmGpuRow[] {
+  const drmRoot = options.drmRoot ?? "/sys/class/drm";
+  const resolveName = options.resolvePciName ?? resolvePciDeviceName;
+
+  let entries: string[];
+  try {
+    entries = readdirSync(drmRoot);
+  } catch {
+    return [];
+  }
+
+  const cards = entries
+    .filter((entry) => /^card\d+$/.test(entry))
+    .sort((a, b) => Number.parseInt(a.slice(4), 10) - Number.parseInt(b.slice(4), 10));
+
+  const rows: DrmGpuRow[] = [];
+  for (const card of cards) {
+    const deviceDir = `${drmRoot}/${card}/device`;
+    const ueventRaw = readSysfsText(`${deviceDir}/uevent`);
+    if (!ueventRaw) continue;
+
+    const uevent = new Map<string, string>();
+    for (const line of ueventRaw.split(/\r?\n/)) {
+      const eq = line.indexOf("=");
+      if (eq === -1) continue;
+      uevent.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim());
+    }
+
+    const driver = (uevent.get("DRIVER") ?? "").toLowerCase();
+    // NVIDIA proprietary GPUs are queried via nvidia-smi / si.graphics().
+    if (driver === "nvidia") continue;
+
+    const gpuBusy = readSysfsNumber(`${deviceDir}/gpu_busy_percent`);
+    const vramTotal = Math.max(0, readSysfsNumber(`${deviceDir}/mem_info_vram_total`) ?? 0);
+    const vramUsed = Math.max(0, readSysfsNumber(`${deviceDir}/mem_info_vram_used`) ?? 0);
+    const gttTotal = Math.max(0, readSysfsNumber(`${deviceDir}/mem_info_gtt_total`) ?? 0);
+    const gttUsed = Math.max(0, readSysfsNumber(`${deviceDir}/mem_info_gtt_used`) ?? 0);
+
+    if (gpuBusy === null && vramTotal <= 0 && gttTotal <= 0) continue;
+
+    // Unified memory APUs (e.g. AMD Strix Halo) expose a small UMA carveout in vram_*
+    // and the main unified GPU pool in gtt_*. Combine them so VRAM reflects usable GPU memory.
+    const isUnifiedMemory =
+      gttTotal > 0 &&
+      (existsSync(`${deviceDir}/uma`) ||
+        (vramTotal > 0 && vramTotal <= TWO_GIB && gttTotal >= vramTotal * 4));
+
+    let vramTotalBytes: number;
+    let vramUsedBytes: number;
+    if (isUnifiedMemory) {
+      vramTotalBytes = Math.round(vramTotal + gttTotal);
+      vramUsedBytes = Math.min(vramTotalBytes, Math.round(vramUsed + gttUsed));
+    } else if (vramTotal > 0) {
+      vramTotalBytes = Math.round(vramTotal);
+      vramUsedBytes = Math.min(vramTotalBytes, Math.round(vramUsed));
+    } else {
+      vramTotalBytes = Math.round(gttTotal);
+      vramUsedBytes = Math.min(vramTotalBytes, Math.round(gttUsed));
+    }
+
+    const pciSlot = uevent.get("PCI_SLOT_NAME");
+    const busId = normalizePciBusId(pciSlot);
+    const vendorHex = readSysfsText(`${deviceDir}/vendor`);
+    const rawName =
+      readSysfsText(`${deviceDir}/product_name`) ??
+      readSysfsText(`${deviceDir}/marketing_name`) ??
+      (pciSlot ? resolveName(pciSlot) : null);
+    const vendor = inferDrmVendor(vendorHex, uevent.get("PCI_ID"), driver, rawName ?? "");
+    const name = rawName || `${vendor.toUpperCase()} GPU (${card})`;
+
+    const gpu: GpuTelemetry = {
+      index: rows.length,
+      name,
+      vendor,
+      utilizationPercent: Math.max(0, Math.min(100, round1(gpuBusy ?? 0))),
+      vramUsedBytes,
+      vramTotalBytes,
+    };
+
+    try {
+      const hwmonDir = `${deviceDir}/hwmon`;
+      const hwmons = readdirSync(hwmonDir)
+        .filter((d) => /^hwmon\d+$/.test(d))
+        .sort((a, b) => Number.parseInt(a.slice(5), 10) - Number.parseInt(b.slice(5), 10));
+      const hwmon = hwmons[0] ? `${hwmonDir}/${hwmons[0]}` : null;
+      if (hwmon) {
+        const tempMilliC = readSysfsNumber(`${hwmon}/temp1_input`);
+        if (tempMilliC !== null && tempMilliC > 0) {
+          gpu.temperatureC = round1(tempMilliC / 1000);
+        }
+        const powerMicroW =
+          readSysfsNumber(`${hwmon}/power1_average`) ?? readSysfsNumber(`${hwmon}/power1_input`);
+        if (powerMicroW !== null && powerMicroW >= 0) {
+          gpu.powerWatts = round1(powerMicroW / 1_000_000);
+        }
+        const powerCapMicroW = readSysfsNumber(`${hwmon}/power1_cap`);
+        if (powerCapMicroW !== null && powerCapMicroW > 0) {
+          gpu.powerLimitWatts = round1(powerCapMicroW / 1_000_000);
+        }
+        const pwm = readSysfsNumber(`${hwmon}/pwm1`);
+        const pwmMax = readSysfsNumber(`${hwmon}/pwm1_max`);
+        if (pwm !== null && pwmMax !== null && pwmMax > 0) {
+          gpu.fanPercent = Math.max(0, Math.min(100, round1((pwm / pwmMax) * 100)));
+        }
+      }
+    } catch {
+      // hwmon directory is optional on some DRM devices.
+    }
+
+    rows.push({ gpu, busId });
+  }
+
+  return rows;
+}
+
+function mergeNvidiaSmiRowsWithBus(
   controllers: NativeGpuController[],
   smiRows: NvidiaSmiRow[],
-): GpuTelemetry[] {
+): DrmGpuRow[] {
   if (controllers.length === 0) {
-    return smiRows.map((row, index) => ({ ...row.gpu, index }));
+    return smiRows.map((row, index) => ({ gpu: { ...row.gpu, index }, busId: row.busId }));
   }
 
   const nvidiaIndices: number[] = [];
@@ -941,17 +1130,18 @@ function mergeNvidiaSmiRows(
   }
 
   const emittedBusIds = new Set<string>();
-  const merged: GpuTelemetry[] = [];
+  const merged: DrmGpuRow[] = [];
   for (let i = 0; i < controllers.length; i += 1) {
     const ctrl = controllers[i]!;
     const ctrlBusId = normalizePciBusId(ctrl.busAddress);
     const matched = matchedRowByController.get(i);
     if (matched) {
-      merged.push({ ...matched.gpu, index: merged.length });
+      const busId = matched.busId ?? ctrlBusId;
+      merged.push({ gpu: { ...matched.gpu, index: merged.length }, busId });
       if (matched.busId !== null) emittedBusIds.add(matched.busId);
       if (ctrlBusId !== null) emittedBusIds.add(ctrlBusId);
     } else if (isUsableGraphicsController(ctrl)) {
-      merged.push(mapGraphicsController(ctrl, merged.length));
+      merged.push({ gpu: mapGraphicsController(ctrl, merged.length), busId: ctrlBusId });
       if (ctrlBusId !== null) emittedBusIds.add(ctrlBusId);
     }
   }
@@ -960,11 +1150,56 @@ function mergeNvidiaSmiRows(
     if (usedRowIndices.has(rIdx)) continue;
     const row = smiRows[rIdx]!;
     if (row.busId !== null && emittedBusIds.has(row.busId)) continue;
-    merged.push({ ...row.gpu, index: merged.length });
+    merged.push({ gpu: { ...row.gpu, index: merged.length }, busId: row.busId });
     if (row.busId !== null) emittedBusIds.add(row.busId);
   }
 
   return merged;
+}
+
+function mergeDrmRows(baseRows: DrmGpuRow[], drmRows: DrmGpuRow[]): GpuTelemetry[] {
+  if (drmRows.length === 0) {
+    return baseRows.map((row, index) => ({ ...row.gpu, index }));
+  }
+
+  const merged = baseRows.map((row) => ({ gpu: { ...row.gpu }, busId: row.busId }));
+  const indexByBusId = new Map<string, number>();
+  for (let i = 0; i < merged.length; i += 1) {
+    const busId = merged[i]!.busId;
+    if (busId !== null && !indexByBusId.has(busId)) {
+      indexByBusId.set(busId, i);
+    }
+  }
+
+  for (const drmRow of drmRows) {
+    if (drmRow.busId !== null && indexByBusId.has(drmRow.busId)) {
+      const existingIdx = indexByBusId.get(drmRow.busId)!;
+      const existing = merged[existingIdx]!;
+      if (existing.gpu.vendor !== "nvidia") {
+        const preferredName =
+          isGenericGpuName(drmRow.gpu.name) && !isGenericGpuName(existing.gpu.name)
+            ? existing.gpu.name
+            : drmRow.gpu.name;
+        merged[existingIdx] = {
+          busId: existing.busId,
+          gpu: {
+            ...existing.gpu,
+            ...drmRow.gpu,
+            name: preferredName,
+          },
+        };
+      }
+      continue;
+    }
+
+    const nextIndex = merged.length;
+    merged.push({ gpu: { ...drmRow.gpu, index: nextIndex }, busId: drmRow.busId });
+    if (drmRow.busId !== null) {
+      indexByBusId.set(drmRow.busId, nextIndex);
+    }
+  }
+
+  return merged.map((row, index) => ({ ...row.gpu, index }));
 }
 
 export async function readNativeGpus(deps: ReadNativeGpusDeps = {}): Promise<GpuTelemetry[]> {
@@ -983,18 +1218,33 @@ export async function readNativeGpus(deps: ReadNativeGpusDeps = {}): Promise<Gpu
     controllers.length === 0 ||
     rawControllers.some((ctrl) => isNvidiaController(ctrl) && !hasValidUtilization(ctrl));
 
+  let baseRows: DrmGpuRow[];
   if (needsNvidiaSmi) {
     const nvidiaRows = probeNvidiaSmi(deps.runNvidiaSmi);
     if (nvidiaRows.length > 0) {
-      return mergeNvidiaSmiRows(rawControllers, nvidiaRows);
+      baseRows = mergeNvidiaSmiRowsWithBus(rawControllers, nvidiaRows);
+    } else {
+      baseRows = controllers.map((ctrl, index) => ({
+        gpu: mapGraphicsController(ctrl, index),
+        busId: normalizePciBusId(ctrl.busAddress),
+      }));
     }
+  } else {
+    baseRows = controllers.map((ctrl, index) => ({
+      gpu: mapGraphicsController(ctrl, index),
+      busId: normalizePciBusId(ctrl.busAddress),
+    }));
   }
 
-  if (controllers.length > 0) {
-    return controllers.map(mapGraphicsController);
-  }
+  const drmRows = deps.readLinuxDrmGpus
+    ? deps.readLinuxDrmGpus()
+    : deps.readGraphics
+      ? []
+      : process.platform === "linux"
+        ? probeLinuxDrmGpus()
+        : [];
 
-  return [];
+  return mergeDrmRows(baseRows, drmRows);
 }
 
 export function createBashoSystemProbe(deps: BashoSystemProbeDeps = {}): SystemProbe {
