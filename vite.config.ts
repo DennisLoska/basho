@@ -28,6 +28,10 @@ export default defineConfig({
   optimizeDeps: {
     exclude: ["onnxruntime-web"],
   },
+  worker: {
+    format: "es",
+    plugins: () => [solid()],
+  },
   server: {
     host: "127.0.0.1",
     port: 5173,

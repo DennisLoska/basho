@@ -2532,6 +2532,25 @@ describe("web/src/stores/security hardening", () => {
     expect(chatSrc).toContain("props.voice.composerVoice()");
     expect(chatSrc).toContain("cancelActiveVoice()");
     expect(chatSrc).not.toContain('props.voice.state() !== "idle"');
+
+    const [engineSrc, modelsSrc, workerSrc, viteCfgSrc] = await Promise.all([
+      Bun.file("web/src/lib/local-voice-engine.ts").text(),
+      Bun.file("web/src/lib/local-voice-models.ts").text(),
+      Bun.file("web/src/lib/onnx-voice.worker.ts").text(),
+      Bun.file("vite.config.ts").text(),
+    ]);
+
+    expect(engineSrc).toContain("createWorkerOnnxRuntime");
+    expect(engineSrc).toContain("createLocalWebGpuEngine");
+    expect(engineSrc).toContain("./onnx-voice.worker.ts");
+    expect(modelsSrc).toContain("parakeet-tdt-0.6b-v2-fp16");
+    expect(modelsSrc).toContain("whisper-base-fp16");
+    expect(modelsSrc).toContain("whisper-tiny-fp16");
+    expect(workerSrc).toContain("attachOnnxWorkerHandler");
+    expect(workerSrc).toContain("onnxruntime-web");
+    expect(appSrc).toContain("refreshLocalRuntime");
+    expect(appSrc).toContain("resolvePreferredLocalVoiceModelId");
+    expect(viteCfgSrc).toContain('format: "es"');
   });
 
   test("ChatView, App, and SecurityView expose Basho Assistant identity and full-stack starter prompts", async () => {

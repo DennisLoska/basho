@@ -25,6 +25,13 @@ import {
   type ReconnectingTelemetryState,
 } from "../../web/src/lib/telemetry";
 import {
+  DEFAULT_LOCAL_STT_MODEL_WASM,
+  DEFAULT_LOCAL_STT_MODEL_WEBGPU,
+  hasSynchronousWebGpuCandidate,
+  resolvePreferredLocalVoiceModelId,
+} from "../../web/src/lib/local-voice-models";
+import { unwrapOnnxRuntimeModule } from "../../web/src/lib/onnx-runtime";
+import {
   appendTranscript,
   createProviderTranscriber,
   createVoiceTranscriptMerger,
@@ -1161,5 +1168,95 @@ describe("web/src/lib/voice", () => {
         filename: "audio.webm",
       },
     ]);
+  });
+});
+
+describe("web/src/lib/local-voice-models & onnx-runtime", () => {
+  test("resolvePreferredLocalVoiceModelId selects WebGPU FP16 variants when WebGPU is available and INT8 variants otherwise", () => {
+    expect(DEFAULT_LOCAL_STT_MODEL_WEBGPU).toBe("parakeet-tdt-0.6b-v2-fp16");
+    expect(DEFAULT_LOCAL_STT_MODEL_WASM).toBe("parakeet-tdt-0.6b-v2-int8");
+
+    expect(resolvePreferredLocalVoiceModelId("parakeet-tdt-0.6b-v2-int8", true)).toBe(
+      "parakeet-tdt-0.6b-v2-fp16",
+    );
+    expect(resolvePreferredLocalVoiceModelId("whisper-base-int8", true)).toBe(
+      "whisper-base-fp16",
+    );
+    expect(resolvePreferredLocalVoiceModelId("whisper-tiny-int8", true)).toBe(
+      "whisper-tiny-fp16",
+    );
+    expect(resolvePreferredLocalVoiceModelId("parakeet-tdt-0.6b-v2-fp16", true)).toBe(
+      "parakeet-tdt-0.6b-v2-fp16",
+    );
+    expect(resolvePreferredLocalVoiceModelId("whisper-base-fp16", true)).toBe(
+      "whisper-base-fp16",
+    );
+    expect(resolvePreferredLocalVoiceModelId("whisper-tiny-fp16", true)).toBe(
+      "whisper-tiny-fp16",
+    );
+
+    expect(resolvePreferredLocalVoiceModelId("parakeet-tdt-0.6b-v2-fp16", false)).toBe(
+      "parakeet-tdt-0.6b-v2-int8",
+    );
+    expect(resolvePreferredLocalVoiceModelId("whisper-base-fp16", false)).toBe(
+      "whisper-base-int8",
+    );
+    expect(resolvePreferredLocalVoiceModelId("whisper-tiny-fp16", false)).toBe(
+      "whisper-tiny-int8",
+    );
+    expect(resolvePreferredLocalVoiceModelId("parakeet-tdt-0.6b-v2-int8", false)).toBe(
+      "parakeet-tdt-0.6b-v2-int8",
+    );
+
+    expect(resolvePreferredLocalVoiceModelId("custom-local-model", true)).toBe(
+      "custom-local-model",
+    );
+    expect(resolvePreferredLocalVoiceModelId("custom-local-model", false)).toBe(
+      "custom-local-model",
+    );
+  });
+
+  test("hasSynchronousWebGpuCandidate checks secure context and navigator.gpu.requestAdapter", () => {
+    expect(
+      hasSynchronousWebGpuCandidate({
+        isSecureContext: true,
+        navigator: { gpu: { requestAdapter: async () => null } },
+      }),
+    ).toBe(true);
+
+    expect(
+      hasSynchronousWebGpuCandidate({
+        isSecureContext: false,
+        navigator: { gpu: { requestAdapter: async () => null } },
+      }),
+    ).toBe(false);
+
+    expect(
+      hasSynchronousWebGpuCandidate({
+        isSecureContext: true,
+        navigator: {},
+      }),
+    ).toBe(false);
+
+    expect(
+      hasSynchronousWebGpuCandidate({
+        isSecureContext: true,
+        navigator: undefined,
+      }),
+    ).toBe(false);
+  });
+
+  test("unwrapOnnxRuntimeModule unwraps direct and default-exported onnxruntime-web modules", () => {
+    const fakeOrt = {
+      Tensor: function FakeTensor() {},
+      InferenceSession: { create: async () => ({ run: async () => ({}) }) },
+    };
+    expect(unwrapOnnxRuntimeModule(fakeOrt)).toBe(fakeOrt as unknown as ReturnType<typeof unwrapOnnxRuntimeModule>);
+    expect(unwrapOnnxRuntimeModule({ default: fakeOrt })).toBe(
+      fakeOrt as unknown as ReturnType<typeof unwrapOnnxRuntimeModule>,
+    );
+    expect(() => unwrapOnnxRuntimeModule({})).toThrow(
+      "Loaded onnxruntime-web module is missing Tensor or InferenceSession.create.",
+    );
   });
 });
