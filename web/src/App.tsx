@@ -38,7 +38,10 @@ import {
   createReconnectingTelemetryClient,
   type ReconnectingTelemetryState,
 } from "./lib/telemetry";
-import { createBashoLocalVoiceEngine } from "./lib/local-voice-engine";
+import {
+  createBashoLocalVoiceEngine,
+  resolvePreferredLocalVoiceModelId,
+} from "./lib/local-voice-engine";
 import { createProviderTranscriber, createVoiceTranscriptMerger } from "./lib/voice";
 import type { SecurityDotState } from "./lib/types";
 import { createSecurityStore } from "./stores/security";
@@ -153,6 +156,26 @@ function AppContent(): JSX.Element {
       });
     },
   });
+
+  const initialLocalModelId = voice.localModelId();
+  let localModelProbeDisposed = false;
+  onCleanup(() => {
+    localModelProbeDisposed = true;
+  });
+  void voice
+    .refreshLocalRuntime()
+    .then((runtime) => {
+      if (localModelProbeDisposed) return;
+      if (voice.localModelId() !== initialLocalModelId) return;
+      const preferredModelId = resolvePreferredLocalVoiceModelId(
+        initialLocalModelId,
+        runtime.executionProvider === "webgpu",
+      );
+      if (preferredModelId !== initialLocalModelId) {
+        voice.setLocalModelId(preferredModelId);
+      }
+    })
+    .catch(() => {});
 
   const cancelVoice = (): void => {
     voiceTranscriptMerger.resetSession();
