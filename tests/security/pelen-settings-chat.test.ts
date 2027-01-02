@@ -951,6 +951,33 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
     }
   });
 
+  test("migrateModelOverrides keeps an override when the saved ladder is stale", async () => {
+    const store = new SecurityStore(":memory:");
+    try {
+      const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
+      const bundle = createSecurityAiRouter(settings, TEST_SECRETS, {
+        cooldowns: memoryCooldownStore(),
+        fetcher: async () => new Response("offline", { status: 503 }),
+      });
+      const service = createAiSettingsService<string>({
+        router: bundle.router,
+        store: createBashoAiSettingsStore<string>(store),
+      });
+      const override = { provider: "anthropic", model: "claude-haiku-5-5" };
+      store.writeSetting("ai_ladder", {
+        revision: "stale",
+        routes: [{ provider: "lmstudio", model: "qwen4-35b-a3b" }],
+      });
+      store.writeSetting("ai_model_override", override);
+
+      await migrateModelOverrides(store, service);
+
+      expect((await service.routes("operator", "chat"))?.[0]).toEqual(override);
+    } finally {
+      store.close();
+    }
+  });
+
   test("the saved transcription ladder drives POST /api/chat/transcribe, with CSRF on the write", async () => {
     const runtime = createDemoSecurityRuntime();
     const auth = createSecurityAuth({});

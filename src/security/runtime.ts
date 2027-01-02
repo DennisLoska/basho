@@ -1425,7 +1425,7 @@ export function createLiveSecurityRuntime(
     });
 
     void migrateModelOverrides(store, aiSettingsService).catch(() => {
-      // A failed migration leaves the overrides for the next start.
+      console.warn("[pelen:migration] failed, retrying on the next start");
     });
 
     let runtimeRef: SecurityRuntime | null = null;

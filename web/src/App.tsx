@@ -249,6 +249,21 @@ function AppContent(): JSX.Element {
 
   const showStatusStrip = () => availableShellWidth() >= STATUS_STRIP_MIN_SHELL_WIDTH_PX;
 
+  const signedIn = () => security.session()?.authenticated === true;
+
+  // Signed out there is no VAD control on screen, so nothing may keep the microphone open.
+  createEffect(
+    on(
+      signedIn,
+      (authenticated) => {
+        if (authenticated) return;
+        voice.stopVad();
+        cancelVoice();
+      },
+      { defer: true },
+    ),
+  );
+
   createEffect(() => {
     if (hideChatDrawer() && chatOpen()) {
       setChatOpen(false);
@@ -481,7 +496,8 @@ function AppContent(): JSX.Element {
       {/* On chat surfaces the composer has its own VAD toggle; the shortcut stays active. */}
       <FloatingVadButton
         controller={voice}
-        hidden={chatUiVisible() || security.session()?.authenticated !== true}
+        hidden={chatUiVisible() || !signedIn()}
+        {...(signedIn() ? {} : { shortcut: false as const })}
       />
       <ChatLauncher
         hidden={hideChatDrawer()}

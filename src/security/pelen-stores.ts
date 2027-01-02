@@ -213,15 +213,22 @@ export async function migrateModelOverrides(
       if (!ladder) continue;
       const routes = [
         cloneRoute(raw),
-        ...(ladder.saved ?? ladder.deployment)
+        // A stale saved ladder is not in use and would get the override rejected with it.
+        ...((ladder.invalid ? null : ladder.saved) ?? ladder.deployment)
           .filter((route) => route.provider !== raw.provider || route.model !== raw.model)
           .map(cloneRoute),
       ];
+      const label = `${capability} override ${raw.provider}/${raw.model}`;
       try {
         await service.saveLadder(principal, { capability, expectedRevision: ladder.revision, routes });
+        console.info(`[pelen:migration] ${label} is now the first ladder step`);
       } catch (error) {
         // Keep the override for the next start when the check itself could not run.
-        if (!(error instanceof AiSettingsError) || error.code === "unavailable") continue;
+        if (!(error instanceof AiSettingsError) || error.code === "unavailable") {
+          console.warn(`[pelen:migration] ${label} not migrated yet, retrying on the next start`);
+          continue;
+        }
+        console.warn(`[pelen:migration] ${label} dropped: ${error.code}`);
       }
     }
     store.deleteSetting(key);
