@@ -806,9 +806,8 @@ export function createSecurityAiRouter(
     fallback,
     // In kerf mode, restrict default server STT routing to OpenAI so a local LM Studio
     // chat LLM (registered as openai-compatible) is not treated as an active STT route.
-    // Gemini names its model because the kit's default Gemini STT model is gone (404).
     ...(settings.ai.provider === "kerf"
-      ? { transcription: { routes: ["openai", { provider: "gemini", model: DEFAULT_GEMINI_MODEL }] } }
+      ? { transcription: { routes: ["openai", "gemini"] } }
       : {}),
     policy: ROUTING_POLICY,
     cooldowns,

@@ -678,7 +678,7 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
     }
   });
 
-  test("R2 regressions: a ladder naming a removed provider falls back to the deployment ladder, and nested payload keys are redacted", async () => {
+  test("R2 regressions: a ladder naming a removed provider skips only that step, and nested payload keys are redacted", async () => {
     const store = new SecurityStore(":memory:");
     try {
       const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
@@ -693,27 +693,20 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
         routes: ladder,
       });
 
-      // Restart after OPENAI_API_KEY was removed: openai leaves the deployment ladder
-      const hitHosts: string[] = [];
+      // Restart after OPENAI_API_KEY was removed: openai leaves the deployment ladder, its step stays saved
       const noOpenAiSecrets = {
         aiKey: TEST_SECRETS.aiKey,
         anthropicApiKey: TEST_SECRETS.anthropicApiKey,
       };
       const noOpenAiBundle = createSecurityAiRouter(settings, noOpenAiSecrets, {
         cooldowns: memoryCooldownStore(),
-        fetcher: async (url) => {
-          hitHosts.push(new URL(url).hostname);
-          return openaiJsonResponse("ok");
-        },
       });
       const noOpenAiService = createAiSettingsService<string>({
         router: noOpenAiBundle.router,
         store: aiStore,
       });
       const routes = await noOpenAiService.routes("operator", "chat");
-      expect(routes).toBeUndefined();
-      await noOpenAiBundle.router.complete({ messages: [{ role: "user", content: "hi" }] });
-      expect(hitHosts).toEqual(["opencode.ai"]);
+      expect(routes).toEqual([ladder[1]!]);
 
       // Nested args/attachments secret redaction (even under keys like "name" or "id")
       const chatStore = createBashoChatSessionStore(store, {
