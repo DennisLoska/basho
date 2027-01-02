@@ -493,10 +493,10 @@ function AppContent(): JSX.Element {
         </Switch>
       </AppShell>
 
-      {/* On chat surfaces the composer has its own VAD toggle; the shortcut stays active. */}
       <FloatingVadButton
         controller={voice}
-        hidden={chatUiVisible() || !signedIn()}
+        // On /chat it would cover the history list; the composer there has its own VAD toggle.
+        hidden={!signedIn() || currentPath() === "/chat"}
         {...(signedIn() ? {} : { shortcut: false as const })}
       />
       <ChatLauncher
