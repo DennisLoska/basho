@@ -28,7 +28,7 @@ import {
 } from "../../src/security/lockdown";
 import { NotificationDispatcher } from "../../src/security/notifications";
 import {
-  createBashoAiSettingsStores,
+  createBashoAiSettingsStore,
   createBashoChatSessionStore,
 } from "../../src/security/pelen-stores";
 import {
@@ -801,103 +801,69 @@ describe("chat-tools/settings-tools", () => {
     }
   });
 
-  test("AI settings tools manage override, fallback ladder, disabled models, and voice override safely", async () => {
+  test("AI settings tools manage both fallback ladders and disabled models safely", async () => {
     const runtime = createDemoSecurityRuntime();
     try {
       const tools = createSettingsTools(runtime);
       const byName = new Map(tools.map((t) => [t.name, t]));
+      expect(byName.has("set_ai_model_override")).toBe(false);
+      expect(byName.has("set_voice_override")).toBe(false);
+
+      type LadderView = {
+        effective: { provider: string; model: string } | null;
+        savedLadder: Array<{ provider: string; model: string }> | null;
+        providers: Array<{ id: string; state: string }>;
+      };
 
       // 1. get_ai_settings
-      const initAi = (await byName.get("get_ai_settings")!.execute(
-        {},
-        "operator",
-      )) as unknown as {
+      const initAi = (await byName.get("get_ai_settings")!.execute({}, "operator")) as unknown as {
         ok: boolean;
-        effective: { provider: string; model: string } | null;
-        override: { provider: string; model: string } | null;
-        ladder: string[];
-        ladderRoutes: Array<{ provider: string; model: string }>;
+        chat: LadderView;
+        transcription: LadderView;
         providers: Array<{ id: string; state: string }>;
         disabledModels: Array<{ provider: string; model: string }>;
-        voiceOverride: { provider: string; model: string } | null;
-        quickPicks: Array<{ id: string }>;
       };
       expect(initAi.ok).toBe(true);
-      expect(initAi.effective).toEqual({
-        provider: "opencode-go",
-        model: "deepseek-v4.1-flash",
+      expect(initAi.chat.effective).toEqual({ provider: "opencode-go", model: "deepseek-v4.1-flash" });
+      expect(initAi.chat.savedLadder).toBeNull();
+      expect(initAi.transcription.effective).toEqual({
+        provider: "openai",
+        model: "gpt-4o-mini-transcribe",
       });
-      expect(initAi.override).toBeNull();
-      expect(initAi.ladder).toContain("opencode-go");
       expect(initAi.providers.length).toBeGreaterThanOrEqual(4);
       expect(initAi.disabledModels).toEqual([]);
-      expect(initAi.voiceOverride).toBeNull();
-      expect(initAi.quickPicks.length).toBeGreaterThan(0);
 
-      // 2. set_ai_model_override: valid set, invalid rejection, clear
-      const badOverride = (await byName.get("set_ai_model_override")!.execute(
+      // 2. update_ai_ladder: unknown providers and models are rejected
+      type SaveResult = LadderView & { ok: boolean; reset: boolean; capability: string; error?: string };
+      const update = async (input: Record<string, unknown>) =>
+        (await byName.get("update_ai_ladder")!.execute(input, "operator")) as unknown as SaveResult;
+      for (const route of [
         { provider: "nonexistent", model: "nope-1" },
-        "operator",
-      )) as { ok: boolean; error?: string };
-      expect(badOverride.ok).toBe(false);
-      expect(badOverride.error).toBeTruthy();
-
-      const badModelOverride = (await byName.get("set_ai_model_override")!.execute(
         { provider: "openai", model: "definitely-not-a-model" },
-        "operator",
-      )) as { ok: boolean; error?: string };
-      expect(badModelOverride.ok).toBe(false);
+      ]) {
+        const bad = await update({ routes: [route] });
+        expect(bad.ok).toBe(false);
+        expect(bad.error).toBeTruthy();
+      }
+      expect((await update({ capability: "image", reset: true })).ok).toBe(false);
 
-      const setOverride = (await byName.get("set_ai_model_override")!.execute(
+      // 3. update_ai_ladder: set + reset the chat ladder
+      const routes = [
+        { provider: "anthropic", model: "claude-sonnet-5-5" },
         { provider: "openai", model: "gpt-6.2-sol" },
-        "operator",
-      )) as {
-        ok: boolean;
-        override: { provider: string; model: string } | null;
-        effective: { provider: string; model: string } | null;
-      };
-      expect(setOverride.ok).toBe(true);
-      expect(setOverride.override).toEqual({ provider: "openai", model: "gpt-6.2-sol" });
-      expect(setOverride.effective).toEqual({ provider: "openai", model: "gpt-6.2-sol" });
-
-      const clearOverride = (await byName.get("set_ai_model_override")!.execute(
-        { clear: true },
-        "operator",
-      )) as { ok: boolean; override: null; cleared: boolean };
-      expect(clearOverride.ok).toBe(true);
-      expect(clearOverride.cleared).toBe(true);
-      expect(clearOverride.override).toBeNull();
-
-      // 3. update_ai_ladder: set + reset
-      const setLadder = (await byName.get("update_ai_ladder")!.execute(
-        {
-          routes: [
-            { provider: "anthropic", model: "claude-sonnet-5-5" },
-            { provider: "openai", model: "gpt-6.2-sol" },
-          ],
-        },
-        "operator",
-      )) as {
-        ok: boolean;
-        reset: boolean;
-        ladder: string[];
-        ladderRoutes: Array<{ provider: string; model: string }>;
-      };
+      ];
+      const setLadder = await update({ routes });
       expect(setLadder.ok).toBe(true);
       expect(setLadder.reset).toBe(false);
-      expect(setLadder.ladder).toEqual(["anthropic", "openai"]);
-      expect(setLadder.ladderRoutes.map((r) => `${r.provider}/${r.model}`)).toEqual([
-        "anthropic/claude-sonnet-5-5",
-        "openai/gpt-6.2-sol",
-      ]);
+      expect(setLadder.capability).toBe("chat");
+      expect(setLadder.savedLadder).toEqual(routes);
+      expect(setLadder.effective).toEqual(routes[0]!);
 
-      const resetLadder = (await byName.get("update_ai_ladder")!.execute(
-        { reset: true },
-        "operator",
-      )) as { ok: boolean; reset: boolean; ladder: string[] };
+      const resetLadder = await update({ reset: true });
       expect(resetLadder.ok).toBe(true);
       expect(resetLadder.reset).toBe(true);
-      expect(resetLadder.ladder[0]).toBe("opencode-go");
+      expect(resetLadder.savedLadder).toBeNull();
+      expect(resetLadder.effective?.provider).toBe("opencode-go");
 
       // 4. set_model_disabled: disable an unused model, reject disabling in-use model, then re-enable it
       const disableInUse = (await byName.get("set_model_disabled")!.execute(
@@ -922,12 +888,11 @@ describe("chat-tools/settings-tools", () => {
         model: "gpt-6.2-sol",
       });
 
-      // Disabled model cannot be set as override
-      const overrideDisabled = (await byName.get("set_ai_model_override")!.execute(
-        { provider: "openai", model: "gpt-6.2-sol" },
-        "operator",
-      )) as unknown as { ok: boolean; error?: string };
-      expect(overrideDisabled.ok).toBe(false);
+      // A disabled model cannot be saved as a ladder step
+      const ladderDisabled = await update({
+        routes: [{ provider: "openai", model: "gpt-6.2-sol" }],
+      });
+      expect(ladderDisabled.ok).toBe(false);
 
       const enableRes = (await byName.get("set_model_disabled")!.execute(
         { provider: "openai", model: "gpt-6.2-sol", disabled: false },
@@ -941,49 +906,29 @@ describe("chat-tools/settings-tools", () => {
       expect(enableRes.disabled).toBe(false);
       expect(enableRes.disabledModels).toEqual([]);
 
-      // 5. set_voice_override: valid STT provider, invalid STT provider, browser/local mode, clear
-      const badVoice = (await byName.get("set_voice_override")!.execute(
-        { mode: "provider", provider: "anthropic", model: "claude-sonnet-5-5" },
-        "operator",
-      )) as unknown as { ok: boolean; error?: string };
+      // 5. The speech-to-text ladder is a capability of update_ai_ladder
+      const badVoice = await update({
+        capability: "transcription",
+        routes: [{ provider: "anthropic", model: "claude-sonnet-5-5" }],
+      });
       expect(badVoice.ok).toBe(false);
       expect(badVoice.error).toBeTruthy();
 
-      const setVoice = (await byName.get("set_voice_override")!.execute(
-        { mode: "provider", provider: "openai", model: "gpt-4o-transcribe" },
-        "operator",
-      )) as unknown as {
-        ok: boolean;
-        voiceOverride: { provider: string; model: string } | null;
-      };
+      const voiceRoutes = [{ provider: "openai", model: "gpt-4o-transcribe" }];
+      const setVoice = await update({ capability: "transcription", routes: voiceRoutes });
       expect(setVoice.ok).toBe(true);
-      expect(setVoice.voiceOverride).toEqual({
-        provider: "openai",
-        model: "gpt-4o-transcribe",
-      });
+      expect(setVoice.capability).toBe("transcription");
+      expect(setVoice.savedLadder).toEqual(voiceRoutes);
 
-      const browserModeRes = (await byName.get("set_voice_override")!.execute(
-        { mode: "browser" },
-        "operator",
-      )) as unknown as { ok: boolean; mode: string; voiceOverride: null; cleared: boolean };
-      expect(browserModeRes.ok).toBe(true);
-      expect(browserModeRes.mode).toBe("browser");
-      expect(browserModeRes.cleared).toBe(true);
-      expect(browserModeRes.voiceOverride).toBeNull();
-
-      const clearVoice = (await byName.get("set_voice_override")!.execute(
-        { clear: true },
-        "operator",
-      )) as unknown as { ok: boolean; cleared: boolean; voiceOverride: null };
+      const clearVoice = await update({ capability: "transcription", reset: true });
       expect(clearVoice.ok).toBe(true);
-      expect(clearVoice.cleared).toBe(true);
-      expect(clearVoice.voiceOverride).toBeNull();
+      expect(clearVoice.savedLadder).toBeNull();
     } finally {
       await runtime.stop();
     }
   });
 
-  test("get_ai_settings never leaks API keys and set_ai_model_override rejects unconfigured providers", async () => {
+  test("get_ai_settings never leaks API keys and update_ai_ladder rejects unusable providers", async () => {
     const store = new SecurityStore(":memory:");
     const baseDemo = createDemoSecurityRuntime();
     try {
@@ -994,18 +939,13 @@ describe("chat-tools/settings-tools", () => {
       };
       const bundle = createSecurityAiRouter(settings, secrets, {
         cooldowns: memoryCooldownStore(),
+        fetcher: async () => new Response("offline", { status: 503 }),
       });
-      const aiStores = createBashoAiSettingsStores<string>(store);
+      const aiStore = createBashoAiSettingsStore<string>(store);
       const chatSessionStore = createBashoChatSessionStore<string>(store, { secrets });
       const aiSettingsService = createAiSettingsService<string>({
         router: bundle.router,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        getVoiceOverride: aiStores.getVoiceOverride,
-        setVoiceOverride: aiStores.setVoiceOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-        quickPicks: bundle.quickPicks,
+        store: aiStore,
       });
 
       const runtime: SecurityRuntime = {
@@ -1013,13 +953,7 @@ describe("chat-tools/settings-tools", () => {
         pelen: {
           router: bundle.router,
           aiSettingsService,
-          getOverride: aiStores.getOverride,
-          setOverride: aiStores.setOverride,
-          getVoiceOverride: aiStores.getVoiceOverride,
-          setVoiceOverride: aiStores.setVoiceOverride,
-          ladderStore: aiStores.ladderStore,
-          disabledModelStore: aiStores.disabledModelStore,
-          quickPicks: bundle.quickPicks,
+          aiSettingsStore: aiStore,
           chatSessionStore,
         },
       };
@@ -1032,24 +966,22 @@ describe("chat-tools/settings-tools", () => {
       expect(serialized).not.toContain(secrets.aiKey);
       expect(serialized).not.toContain(secrets.anthropicApiKey);
 
-      // openai has no API key configured -> set_ai_model_override must refuse
-      const unconfigured = (await byName.get("set_ai_model_override")!.execute(
-        { provider: "openai", model: "gpt-6.2-sol" },
+      // openai has no API key configured -> it is not on the deployment ladder
+      const unconfigured = (await byName.get("update_ai_ladder")!.execute(
+        { routes: [{ provider: "openai", model: "gpt-6.2-sol" }] },
         "operator",
       )) as unknown as { ok: boolean; error?: string };
       expect(unconfigured.ok).toBe(false);
-      expect(unconfigured.error).toContain("not configured");
 
       // anthropic IS configured -> allowed
-      const configured = (await byName.get("set_ai_model_override")!.execute(
-        { provider: "anthropic", model: "claude-sonnet-5-5" },
+      const configured = (await byName.get("update_ai_ladder")!.execute(
+        { routes: [{ provider: "anthropic", model: "claude-sonnet-5-5" }] },
         "operator",
-      )) as unknown as { ok: boolean; override?: { provider: string; model: string } };
+      )) as unknown as { ok: boolean; savedLadder?: Array<{ provider: string; model: string }> };
       expect(configured.ok).toBe(true);
-      expect(configured.override).toEqual({
-        provider: "anthropic",
-        model: "claude-sonnet-5-5",
-      });
+      expect(configured.savedLadder).toEqual([
+        { provider: "anthropic", model: "claude-sonnet-5-5" },
+      ]);
     } finally {
       await baseDemo.stop();
       store.close();
@@ -1177,119 +1109,6 @@ describe("chat-tools/settings-tools", () => {
     }
   });
 
-  test("F2 regression: set_model_disabled refuses without mutating disabledModelStore when models.editable is false or models is absent", async () => {
-    const baseDemo = createDemoSecurityRuntime();
-    try {
-      const basePelen = baseDemo.pelen!;
-      let disabledStoreCalls = 0;
-      const trackingDisabledStore = {
-        async list() {
-          return [];
-        },
-        async setDisabled() {
-          disabledStoreCalls += 1;
-        },
-      };
-
-      // Case A: aiSettingsService.models exists with editable: false
-      const readOnlyModelsRuntime: SecurityRuntime = {
-        ...baseDemo,
-        pelen: {
-          ...basePelen,
-          disabledModelStore: trackingDisabledStore,
-          aiSettingsService: {
-            ...basePelen.aiSettingsService,
-            models: {
-              editable: false,
-              list: basePelen.aiSettingsService.models!.list,
-              setEnabled: basePelen.aiSettingsService.models!.setEnabled,
-            },
-          },
-        },
-      };
-      const readOnlyTools = createSettingsTools(readOnlyModelsRuntime);
-      const readOnlyDisable = readOnlyTools.find((t) => t.name === "set_model_disabled")!;
-      const resA = (await readOnlyDisable.execute(
-        { provider: "openai", model: "gpt-6.2-sol", disabled: true },
-        "operator",
-      )) as unknown as { ok: boolean; error?: string };
-      expect(resA.ok).toBe(false);
-      expect(resA.error).toContain("read-only");
-      expect(disabledStoreCalls).toBe(0);
-
-      // Case B: aiSettingsService.models is absent
-      const noModelsRuntime: SecurityRuntime = {
-        ...baseDemo,
-        pelen: {
-          ...basePelen,
-          disabledModelStore: trackingDisabledStore,
-          aiSettingsService: {
-            get: basePelen.aiSettingsService.get,
-            setOverride: basePelen.aiSettingsService.setOverride,
-            resetOverride: basePelen.aiSettingsService.resetOverride,
-            ladder: basePelen.aiSettingsService.ladder,
-            voice: basePelen.aiSettingsService.voice,
-          },
-        },
-      };
-      const noModelsTools = createSettingsTools(noModelsRuntime);
-      const noModelsDisable = noModelsTools.find((t) => t.name === "set_model_disabled")!;
-      const resB = (await noModelsDisable.execute(
-        { provider: "openai", model: "gpt-6.2-sol", disabled: true },
-        "operator",
-      )) as unknown as { ok: boolean; error?: string };
-      expect(resB.ok).toBe(false);
-      expect(resB.error).toContain("read-only");
-      expect(disabledStoreCalls).toBe(0);
-    } finally {
-      await baseDemo.stop();
-    }
-  });
-
-  test("F3 regression: set_voice_override refuses clear, browser, and local modes without calling setVoiceOverride when voice.editable is false", async () => {
-    const baseDemo = createDemoSecurityRuntime();
-    try {
-      const basePelen = baseDemo.pelen!;
-      let voiceWriteCalls = 0;
-      const readOnlyVoiceRuntime: SecurityRuntime = {
-        ...baseDemo,
-        pelen: {
-          ...basePelen,
-          setVoiceOverride() {
-            voiceWriteCalls += 1;
-          },
-          aiSettingsService: {
-            ...basePelen.aiSettingsService,
-            voice: {
-              editable: false,
-              setOverride: basePelen.aiSettingsService.voice!.setOverride,
-              resetOverride: basePelen.aiSettingsService.voice!.resetOverride,
-              resolveOverride: basePelen.aiSettingsService.voice!.resolveOverride,
-            },
-          },
-        },
-      };
-
-      const tools = createSettingsTools(readOnlyVoiceRuntime);
-      const setVoice = tools.find((t) => t.name === "set_voice_override")!;
-
-      for (const payload of [
-        { clear: true },
-        { mode: "browser" },
-        { mode: "local" },
-      ]) {
-        const res = (await setVoice.execute(payload, "operator")) as unknown as {
-          ok: boolean;
-          error?: string;
-        };
-        expect(res.ok).toBe(false);
-        expect(res.error).toContain("read-only");
-      }
-      expect(voiceWriteCalls).toBe(0);
-    } finally {
-      await baseDemo.stop();
-    }
-  });
 });
 
 describe("Auditor agent registration and /api/chat end-to-end integration", () => {
@@ -1313,10 +1132,8 @@ describe("Auditor agent registration and /api/chat end-to-end integration", () =
         "update_audit_prompt",
         "reset_audit_prompt",
         "get_ai_settings",
-        "set_ai_model_override",
         "update_ai_ladder",
         "set_model_disabled",
-        "set_voice_override",
       ];
 
       for (const toolName of expectedNewTools) {
@@ -1406,7 +1223,7 @@ describe("Auditor agent registration and /api/chat end-to-end integration", () =
     }
   });
 
-  test("POST /api/chat invokes containment proposal, security settings, audit prompt, and AI model override tools end-to-end", async () => {
+  test("POST /api/chat invokes containment proposal, security settings, audit prompt, and AI ladder tools end-to-end", async () => {
     const baseDemo = createDemoSecurityRuntime();
     const store = new SecurityStore(":memory:");
 
@@ -1434,8 +1251,8 @@ describe("Auditor agent registration and /api/chat end-to-end integration", () =
       },
       {
         id: "call-4",
-        name: "set_ai_model_override",
-        arguments: JSON.stringify({ provider: "scripted", model: "scripted-2" }),
+        name: "update_ai_ladder",
+        arguments: JSON.stringify({ routes: [{ provider: "scripted", model: "scripted-2" }] }),
       },
     ];
 
@@ -1453,7 +1270,7 @@ describe("Auditor agent registration and /api/chat end-to-end integration", () =
           };
         }
         return {
-          text: "Queued containment proposal, updated security settings, saved audit prompt, and set AI model override.",
+          text: "Queued containment proposal, updated security settings, saved audit prompt, and updated the AI ladder.",
           toolCalls: [],
           finishReason: "stop",
           route,
@@ -1495,14 +1312,11 @@ describe("Auditor agent registration and /api/chat end-to-end integration", () =
       env: {},
     });
 
-    const aiStores = createBashoAiSettingsStores<string>(store);
+    const aiStore = createBashoAiSettingsStore<string>(store);
     const chatSessionStore = createBashoChatSessionStore<string>(store);
     const aiSettingsService = createAiSettingsService<string>({
       router,
-      getOverride: aiStores.getOverride,
-      setOverride: aiStores.setOverride,
-      ladderStore: aiStores.ladderStore,
-      disabledModelStore: aiStores.disabledModelStore,
+      store: aiStore,
     });
 
     const runtime: SecurityRuntime = {
@@ -1510,11 +1324,7 @@ describe("Auditor agent registration and /api/chat end-to-end integration", () =
       pelen: {
         router,
         aiSettingsService,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-        quickPicks: [],
+        aiSettingsStore: aiStore,
         chatSessionStore,
       },
     };
@@ -1542,7 +1352,7 @@ describe("Auditor agent registration and /api/chat end-to-end integration", () =
       expect(sse).toContain("create_containment_proposal");
       expect(sse).toContain("update_security_settings");
       expect(sse).toContain("update_audit_prompt");
-      expect(sse).toContain("set_ai_model_override");
+      expect(sse).toContain("update_ai_ladder");
       expect(sse).toContain('"type":"done"');
 
       // Verify state changes actually persisted on runtime and AI stores
@@ -1561,10 +1371,9 @@ describe("Auditor agent registration and /api/chat end-to-end integration", () =
       expect(view.settings.aiSystemPrompt).toBe(
         "Focus on SSH brute-force and LAN exposures.",
       );
-      expect(aiStores.getOverride("operator")).toEqual({
-        provider: "scripted",
-        model: "scripted-2",
-      });
+      expect((await aiStore.readLadder("operator", "chat")).routes).toEqual([
+        { provider: "scripted", model: "scripted-2" },
+      ]);
     } finally {
       await baseDemo.stop();
       store.close();

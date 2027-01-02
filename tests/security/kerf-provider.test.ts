@@ -9,7 +9,6 @@ import type { CooldownStore } from "@pelen/kit/ai";
 import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_LMSTUDIO_MODEL,
-  buildSecurityQuickPicks,
   createSecurityAiRouter,
 } from "../../src/security/ai-provider";
 import { loadSecurityConfig } from "../../src/security/config";
@@ -2676,52 +2675,8 @@ test("classifies an HTTP-5xx-only cooldown as provider_unavailable", async () =>
 });
 
 // ---------------------------------------------------------------------------
-// LM Studio provider and quick-picks
+// LM Studio provider
 // ---------------------------------------------------------------------------
-
-test("buildSecurityQuickPicks includes LM Studio only when configured in kerf mode", () => {
-  const withoutLm = buildSecurityQuickPicks(settings(), new Set(["opencode-go"]));
-  expect(withoutLm.some((pick) => pick.provider === "lmstudio")).toBe(false);
-
-  const defaultModelPicks = buildSecurityQuickPicks(
-    settings({ lmstudioBaseURL: "http://127.0.0.1:1234/v1", lmstudioModel: "   " }),
-    new Set(["lmstudio"]),
-  );
-  expect(defaultModelPicks).toEqual([
-    {
-      id: "lmstudio-local",
-      label: DEFAULT_LMSTUDIO_MODEL,
-      description: "Local · LM Studio",
-      provider: "lmstudio",
-      model: DEFAULT_LMSTUDIO_MODEL,
-    },
-  ]);
-
-  const customModelPicks = buildSecurityQuickPicks(
-    settings({
-      lmstudioBaseURL: "http://127.0.0.1:1234/v1",
-      lmstudioModel: "llama-3.3-70b-instruct",
-    }),
-    new Set(["opencode-go", "lmstudio"]),
-  );
-  expect(customModelPicks.at(-1)).toEqual({
-    id: "lmstudio-local",
-    label: "llama-3.3-70b-instruct",
-    description: "Local · LM Studio",
-    provider: "lmstudio",
-    model: "llama-3.3-70b-instruct",
-  });
-
-  const compatPicks = buildSecurityQuickPicks(
-    settings({
-      provider: "openai-compatible",
-      baseURL: "https://custom.example.test/v1",
-      lmstudioBaseURL: "http://127.0.0.1:1234/v1",
-    }),
-    new Set(["openai-compatible", "lmstudio"]),
-  );
-  expect(compatPicks.some((pick) => pick.provider === "lmstudio")).toBe(false);
-});
 
 test("routes directly to LM Studio when only LMSTUDIO_BASE_URL is configured", async () => {
   const { fetcher, requests } = recordingFetch(() => openaiResponse());
@@ -2745,16 +2700,6 @@ test("routes directly to LM Studio when only LMSTUDIO_BASE_URL is configured", a
     "gemini",
     "lmstudio",
   ]);
-  expect(bundle.quickPicks).toEqual([
-    {
-      id: "lmstudio-local",
-      label: DEFAULT_LMSTUDIO_MODEL,
-      description: "Local · LM Studio",
-      provider: "lmstudio",
-      model: DEFAULT_LMSTUDIO_MODEL,
-    },
-  ]);
-
   const client = createAiProviderClient(loadedSettings, secrets, { router: bundle });
   expect(client).toBeDefined();
   expect(await client!.complete(request())).toEqual({
@@ -2848,10 +2793,6 @@ test("resolves BASHO_AI_MODEL to LM Studio by bare model or provider prefix whil
     fetcher: bareFetch.fetcher,
     cooldowns: memoryCooldownStore(),
   });
-  expect(bareBundle.defaultRoute).toEqual({
-    provider: "lmstudio",
-    model: "qwen4-35b-a3b",
-  });
   const bareClient = createAiProviderClient(bare.settings, bare.secrets, {
     router: bareBundle,
   })!;
@@ -2875,10 +2816,6 @@ test("resolves BASHO_AI_MODEL to LM Studio by bare model or provider prefix whil
   const prefixedBundle = createSecurityAiRouter(prefixed.settings, prefixed.secrets, {
     fetcher: prefixedFetch.fetcher,
     cooldowns: memoryCooldownStore(),
-  });
-  expect(prefixedBundle.defaultRoute).toEqual({
-    provider: "lmstudio",
-    model: "custom-local-model",
   });
   const prefixedClient = createAiProviderClient(prefixed.settings, prefixed.secrets, {
     router: prefixedBundle,
@@ -2975,10 +2912,6 @@ test("resolves LM Studio publisher/model IDs containing slashes via bare and pre
     fetcher: bareFetch.fetcher,
     cooldowns: memoryCooldownStore(),
   });
-  expect(bareBundle.defaultRoute).toEqual({
-    provider: "lmstudio",
-    model: "qwen/qwen3-32b",
-  });
   const bareClient = createAiProviderClient(bare.settings, bare.secrets, {
     router: bareBundle,
   })!;
@@ -3002,10 +2935,6 @@ test("resolves LM Studio publisher/model IDs containing slashes via bare and pre
   const prefixedBundle = createSecurityAiRouter(prefixed.settings, prefixed.secrets, {
     fetcher: prefixedFetch.fetcher,
     cooldowns: memoryCooldownStore(),
-  });
-  expect(prefixedBundle.defaultRoute).toEqual({
-    provider: "lmstudio",
-    model: "qwen/qwen3-32b",
   });
   const prefixedClient = createAiProviderClient(prefixed.settings, prefixed.secrets, {
     router: prefixedBundle,
@@ -3050,10 +2979,6 @@ test("resolves colliding bare BASHO_AI_MODEL cleanly when LM Studio shares a clo
     fetcher: lmOnlyFetch.fetcher,
     cooldowns: memoryCooldownStore(),
   });
-  expect(lmOnlyBundle.defaultRoute).toEqual({
-    provider: "lmstudio",
-    model: "deepseek-v4.1-flash",
-  });
   const lmOnlyClient = createAiProviderClient(lmOnly.settings, lmOnly.secrets, {
     router: lmOnlyBundle,
   })!;
@@ -3077,10 +3002,6 @@ test("resolves colliding bare BASHO_AI_MODEL cleanly when LM Studio shares a clo
   const bothBareBundle = createSecurityAiRouter(bothBare.settings, bothBare.secrets, {
     fetcher: bothBareFetch.fetcher,
     cooldowns: memoryCooldownStore(),
-  });
-  expect(bothBareBundle.defaultRoute).toEqual({
-    provider: "opencode-go",
-    model: "deepseek-v4.1-flash",
   });
   const bothBareClient = createAiProviderClient(bothBare.settings, bothBare.secrets, {
     router: bothBareBundle,
@@ -3106,10 +3027,6 @@ test("resolves colliding bare BASHO_AI_MODEL cleanly when LM Studio shares a clo
     fetcher: bothPrefixedFetch.fetcher,
     cooldowns: memoryCooldownStore(),
   });
-  expect(bothPrefixedBundle.defaultRoute).toEqual({
-    provider: "lmstudio",
-    model: "deepseek-v4.1-flash",
-  });
   const bothPrefixedClient = createAiProviderClient(bothPrefixed.settings, bothPrefixed.secrets, {
     router: bothPrefixedBundle,
   })!;
@@ -3120,42 +3037,20 @@ test("resolves colliding bare BASHO_AI_MODEL cleanly when LM Studio shares a clo
   expect(bothPrefixedFetch.requests.map((entry) => hostOf(entry.url))).toEqual(["127.0.0.1"]);
 });
 
-test("ignores stale dynamic lmstudio override and falls back to configured cloud providers", async () => {
-  const { fetcher, requests } = recordingFetch(() => openaiResponse('{"recovered":true}'));
-  const client = createAiProviderClient(settings(), { aiKey: SECRETS.aiKey, openaiApiKey: SECRETS.openaiApiKey }, {
+test("falls back to the deployment routing when a saved ladder names unregistered lmstudio", async () => {
+  const { fetcher, requests } = recordingFetch(() => openaiResponse('{"deployment":true}'));
+  const client = createAiProviderClient(settings(), { aiKey: SECRETS.aiKey }, {
     fetcher,
     cooldowns: memoryCooldownStore(),
-    resolveRouting: () => ({
-      override: { provider: "lmstudio", model: "qwen4-35b-a3b" },
-      ladder: [{ provider: "openai", model: "gpt-6.2-sol" }],
-    }),
+    resolveLadder: async () => [{ provider: "lmstudio", model: "qwen4-35b-a3b" }],
   })!;
 
   expect(await client.complete(request())).toEqual({
-    content: '{"recovered":true}',
-    calls: [],
-  });
-  expect(requests).toHaveLength(1);
-  expect(hostOf(requests[0]!.url)).toBe("api.openai.com");
-  expect(requests[0]!.body.model).toBe("gpt-6.2-sol");
-
-  // When both override and ladder reference unregistered lmstudio, falls back to deployment ladder.
-  const deploymentFetch = recordingFetch(() => openaiResponse('{"deployment":true}'));
-  const deploymentClient = createAiProviderClient(settings(), { aiKey: SECRETS.aiKey }, {
-    fetcher: deploymentFetch.fetcher,
-    cooldowns: memoryCooldownStore(),
-    resolveRouting: () => ({
-      override: { provider: "lmstudio", model: "qwen4-35b-a3b" },
-      ladder: [{ provider: "lmstudio", model: "qwen4-35b-a3b" }],
-    }),
-  })!;
-
-  expect(await deploymentClient.complete(request())).toEqual({
     content: '{"deployment":true}',
     calls: [],
   });
-  expect(deploymentFetch.requests).toHaveLength(1);
-  expect(hostOf(deploymentFetch.requests[0]!.url)).toBe("opencode.ai");
+  expect(requests).toHaveLength(1);
+  expect(hostOf(requests[0]!.url)).toBe("opencode.ai");
 });
 
 function geminiResponse(text = "{}"): Response {
@@ -3195,12 +3090,6 @@ test("routes directly to Google Gemini with gemini-3.8-flash default via GEMINI_
       "anthropic",
       "gemini",
     ]);
-    expect(bundle.quickPicks.map((pick) => `${pick.provider}/${pick.model}`)).toEqual([
-      `gemini/${DEFAULT_GEMINI_MODEL}`,
-      "gemini/gemini-4-hydrogen",
-      "gemini/gemini-4-carbon",
-    ]);
-
     const client = createAiProviderClient(loadedSettings, secrets, { router: bundle });
     expect(client).toBeDefined();
     expect(await client!.complete(request())).toEqual({
@@ -3358,7 +3247,7 @@ test("falls back through 403 and 401 auth errors from Go and OpenAI to Anthropic
   ]);
 });
 
-test("falls back on auth errors along a saved subset ladder and from an explicit dynamic override", async () => {
+test("falls back on auth errors along a saved subset ladder", async () => {
   // Saved subset ladder ["opencode-go", "anthropic"] skips un-listed openai and lands on anthropic.
   const subsetFetch = recordingFetch(({ url }) =>
     hostOf(url) === "opencode.ai"
@@ -3368,12 +3257,10 @@ test("falls back on auth errors along a saved subset ladder and from an explicit
   const subsetClient = createAiProviderClient(settings(), SECRETS, {
     fetcher: subsetFetch.fetcher,
     cooldowns: memoryCooldownStore(),
-    resolveRouting: () => ({
-      ladder: [
-        { provider: "opencode-go", model: "deepseek-v4.1-flash" },
-        { provider: "anthropic", model: "claude-haiku-5-5" },
-      ],
-    }),
+    resolveLadder: async () => [
+      { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      { provider: "anthropic", model: "claude-haiku-5-5" },
+    ],
   })!;
 
   expect(await subsetClient.complete(request())).toEqual({
@@ -3383,29 +3270,6 @@ test("falls back on auth errors along a saved subset ladder and from an explicit
   expect(subsetFetch.requests.map((entry) => hostOf(entry.url))).toEqual([
     "opencode.ai",
     "api.anthropic.com",
-  ]);
-
-  // Explicit dynamic override on opencode-go falls back to openai on 401.
-  const overrideFetch = recordingFetch(({ url }) =>
-    hostOf(url) === "opencode.ai"
-      ? Response.json({ error: { message: "expired go key" } }, { status: 401 })
-      : openaiResponse('{"overrideFallback":"openai"}'),
-  );
-  const overrideClient = createAiProviderClient(settings(), SECRETS, {
-    fetcher: overrideFetch.fetcher,
-    cooldowns: memoryCooldownStore(),
-    resolveRouting: () => ({
-      override: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
-    }),
-  })!;
-
-  expect(await overrideClient.complete(request())).toEqual({
-    content: '{"overrideFallback":"openai"}',
-    calls: [],
-  });
-  expect(overrideFetch.requests.map((entry) => hostOf(entry.url))).toEqual([
-    "opencode.ai",
-    "api.openai.com",
   ]);
 });
 

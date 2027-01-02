@@ -2243,7 +2243,7 @@ describe("web/src/stores/security hardening", () => {
     expect(recordedToasts.some((t) => t.title === "Session expired")).toBe(true);
   });
 
-  test("SettingsView uses @pelen/kit/ui AiSettingsPanel directly without forked AiSettingsSection or deprecated Separator", async () => {
+  test("SettingsView composes the shared @pelen/kit/ui AI settings blocks without forks or deprecated Separator", async () => {
     const settingsSource = await Bun.file(
       new URL("../../web/src/views/SettingsView.tsx", import.meta.url),
     ).text();
@@ -2252,13 +2252,21 @@ describe("web/src/stores/security hardening", () => {
     ).exists();
 
     expect(forkedExists).toBe(false);
-    expect(settingsSource).toContain("AiSettingsPanel");
-    expect(settingsSource).toContain("<AiSettingsPanel");
-    expect(settingsSource).toContain('capabilities={["chat"]}');
+    for (const block of [
+      "<AiSettingsProvider",
+      "<CapabilityLabel",
+      "<ActiveRoute",
+      "<ModelPicker",
+      "<FallbackLadderEditor",
+      "<ProviderStatusList",
+      "<ModelManager",
+    ]) {
+      expect(settingsSource).toContain(block);
+    }
+    expect(settingsSource).toContain('["chat", "transcription"]');
     expect(settingsSource).not.toContain('"embedding"');
     expect(settingsSource).not.toContain('"image"');
-    expect(settingsSource).not.toContain('"transcription"');
-    expect(settingsSource).not.toContain("AiSettingsSection");
+    expect(settingsSource).not.toContain("AiSettingsPanel");
 
     for (const relPath of [
       "../../web/src/components/security/SecurityScheduleSettingsTab.tsx",
@@ -2511,17 +2519,21 @@ describe("web/src/stores/security hardening", () => {
       Bun.file("web/src/views/ChatView.tsx").text(),
     ]);
 
-    expect(settingsSrc).toContain("ChatSettingsPanel");
-    expect(settingsSrc).toContain("<ChatSettingsPanel");
+    expect(settingsSrc).toContain("<ChatPreferences");
+    expect(settingsSrc).toContain("<VoiceModeSelect");
+    expect(settingsSrc).toContain("<BrowserSpeechSettings");
+    expect(settingsSrc).toContain("<LocalVoiceModels");
+    expect(settingsSrc).toContain("<VadSettings");
     expect(settingsSrc).toContain('value="chat"');
-    expect(settingsSrc).toContain("voiceController");
-    expect(settingsSrc).not.toContain("sections={{ voice: true }}");
+    expect(settingsSrc).toContain("controller={voice()}");
 
     expect(appSrc).toContain("ChatSettingsProvider");
     expect(appSrc).toContain("<ChatSettingsProvider");
     expect(appSrc).toContain("createVoiceController");
     expect(appSrc).toContain("FloatingVadButton");
-    expect(appSrc).toContain("<FloatingVadButton controller={voice} />");
+    expect(appSrc).toMatch(/<FloatingVadButton\s+controller=\{voice\}\s+hidden=\{chatUiVisible\(\)/);
+    expect(appSrc).toContain("onVadTranscript");
+    expect(appSrc).toContain("migrateChatPreferences(localStorage)");
     expect(appSrc).toContain("createProviderTranscriber");
     expect(appSrc).toContain("createBashoLocalVoiceEngine");
     expect(appSrc).toContain("createVoiceTranscriptMerger");

@@ -36,6 +36,10 @@ import {
   createProviderTranscriber,
   createVoiceTranscriptMerger,
 } from "../../web/src/lib/voice";
+import {
+  CHAT_PREFERENCES_STORAGE_KEY,
+  migrateChatPreferences,
+} from "../../web/src/lib/chat-preferences";
 import type { ExposureEntry, SecurityViewDto } from "../../web/src/lib/types";
 
 function makeBaseView(overrides: Partial<SecurityViewDto> = {}): SecurityViewDto {
@@ -1258,5 +1262,52 @@ describe("web/src/lib/local-voice-models & onnx-runtime", () => {
     expect(() => unwrapOnnxRuntimeModule({})).toThrow(
       "Loaded onnxruntime-web module is missing Tensor or InferenceSession.create.",
     );
+  });
+});
+
+describe("migrateChatPreferences", () => {
+  const memoryStorage = (initial: Record<string, string>) => {
+    const values = new Map(Object.entries(initial));
+    return {
+      values,
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => void values.set(key, value),
+      removeItem: (key: string) => void values.delete(key),
+    };
+  };
+
+  test("carries old choices to the new key without the never-chosen vadEnabled: false", () => {
+    const storage = memoryStorage({
+      "basho-chat-settings": JSON.stringify({
+        showFloatingButton: false,
+        sttEnabled: true,
+        vadEnabled: false,
+        vadShortcut: "Alt+D",
+      }),
+    });
+    migrateChatPreferences(storage);
+    expect(JSON.parse(storage.values.get(CHAT_PREFERENCES_STORAGE_KEY)!)).toEqual({
+      showFloatingButton: false,
+      sttEnabled: true,
+      vadShortcut: "Alt+D",
+    });
+    expect(storage.values.has("basho-chat-settings")).toBe(false);
+  });
+
+  test("keeps vadEnabled: true, existing new choices, and survives unreadable data", () => {
+    const enabled = memoryStorage({ "basho-chat-settings": JSON.stringify({ vadEnabled: true }) });
+    migrateChatPreferences(enabled);
+    expect(JSON.parse(enabled.values.get(CHAT_PREFERENCES_STORAGE_KEY)!)).toEqual({ vadEnabled: true });
+
+    const existing = memoryStorage({
+      "basho-chat-settings": JSON.stringify({ sttEnabled: false }),
+      [CHAT_PREFERENCES_STORAGE_KEY]: '{"sttEnabled":true}',
+    });
+    migrateChatPreferences(existing);
+    expect(existing.values.get(CHAT_PREFERENCES_STORAGE_KEY)).toBe('{"sttEnabled":true}');
+
+    const broken = memoryStorage({ "basho-chat-settings": "not json" });
+    expect(() => migrateChatPreferences(broken)).not.toThrow();
+    expect(broken.values.has(CHAT_PREFERENCES_STORAGE_KEY)).toBe(false);
   });
 });

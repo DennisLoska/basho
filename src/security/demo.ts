@@ -13,7 +13,7 @@ import {
   describeRollback,
 } from "./lockdown";
 import {
-  createBashoAiSettingsStores,
+  createBashoAiSettingsStore,
   createBashoChatSessionStore,
 } from "./pelen-stores";
 import {
@@ -799,30 +799,18 @@ export function createDemoSecurityRuntime(): SecurityRuntime {
   seedDemoContainmentAndAlerts(store, initialScan, now);
 
   const demoAi = createDemoAiRouter(() => (stopped ? (cachedView ? freezeViewForStop(cachedView) : buildFallbackStoppedView()) : readLiveView()));
-  const aiSettingsStores = createBashoAiSettingsStores<string>(store);
+  const aiSettingsStore = createBashoAiSettingsStore<string>(store);
   const chatSessionStore = createBashoChatSessionStore<string>(store);
   const aiSettingsService = createAiSettingsService<string>({
     router: demoAi.router,
-    getOverride: aiSettingsStores.getOverride,
-    setOverride: aiSettingsStores.setOverride,
-    getVoiceOverride: aiSettingsStores.getVoiceOverride,
-    setVoiceOverride: aiSettingsStores.setVoiceOverride,
-    ladderStore: aiSettingsStores.ladderStore,
-    disabledModelStore: aiSettingsStores.disabledModelStore,
-    quickPicks: demoAi.quickPicks,
+    store: aiSettingsStore,
   });
 
   return {
     pelen: {
       router: demoAi.router,
       aiSettingsService,
-      getOverride: aiSettingsStores.getOverride,
-      setOverride: aiSettingsStores.setOverride,
-      getVoiceOverride: aiSettingsStores.getVoiceOverride,
-      setVoiceOverride: aiSettingsStores.setVoiceOverride,
-      ladderStore: aiSettingsStores.ladderStore,
-      disabledModelStore: aiSettingsStores.disabledModelStore,
-      quickPicks: demoAi.quickPicks,
+      aiSettingsStore,
       chatSessionStore,
     },
 

@@ -5,16 +5,13 @@ import {
   AlertTitle,
   Badge,
   Button,
-  CpuCard,
-  DiskCard,
-  GpuCard,
   Grid,
   IconPause,
   IconPlay,
   IconRefresh,
   PageHeader,
-  RamCard,
   VStack,
+  SystemMetricCard,
   type SystemTelemetryController,
 } from "@pelen/kit/ui";
 import { formatUptimeSec } from "../lib/format";
@@ -132,10 +129,10 @@ export function ResourcesView(props: ResourcesViewProps): JSX.Element {
       </Show>
 
       <Grid columns={{ base: 1, lg: 2 }} gap="lg">
-        <CpuCard telemetry={props.telemetry} />
-        <RamCard telemetry={props.telemetry} />
-        <GpuCard telemetry={props.telemetry} />
-        <DiskCard telemetry={props.telemetry} title="Physical Storage & I/O" />
+        <SystemMetricCard metric="cpu" telemetry={props.telemetry} />
+        <SystemMetricCard metric="ram" telemetry={props.telemetry} />
+        <SystemMetricCard metric="gpu" telemetry={props.telemetry} />
+        <SystemMetricCard metric="disk" telemetry={props.telemetry} title="Physical Storage & I/O" />
       </Grid>
     </VStack>
   );

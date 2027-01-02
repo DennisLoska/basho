@@ -32,6 +32,7 @@ import {
   VStack,
   type NavItem,
 } from "@pelen/kit/ui";
+import { CHAT_PREFERENCES_STORAGE_KEY, migrateChatPreferences } from "./lib/chat-preferences";
 import { severityBadgeVariant } from "./lib/format";
 import { createAuthorizedPelenFetch } from "./lib/pelen-fetch";
 import { AppLink, currentPath, navigate, useHistorySync } from "./lib/router";
@@ -43,7 +44,11 @@ import {
   createBashoLocalVoiceEngine,
   resolvePreferredLocalVoiceModelId,
 } from "./lib/local-voice-engine";
-import { createProviderTranscriber, createVoiceTranscriptMerger } from "./lib/voice";
+import {
+  appendTranscript,
+  createProviderTranscriber,
+  createVoiceTranscriptMerger,
+} from "./lib/voice";
 import type { SecurityDotState } from "./lib/types";
 import { createSecurityStore } from "./stores/security";
 import { AUDITOR_CHAT_SUGGESTIONS, ChatView } from "./views/ChatView";
@@ -149,6 +154,13 @@ function AppContent(): JSX.Element {
     onTranscript: (text, mode) => {
       setComposerDraft((prev) => voiceTranscriptMerger.apply(prev, text, mode));
     },
+    onVadTranscript: (text) => {
+      // Hands-free transcripts carry only the new words.
+      setComposerDraft((prev) => appendTranscript(prev, text));
+      if (!chatUiVisible()) {
+        toast({ title: "Added to your chat message", description: text });
+      }
+    },
     onError: (message) => {
       toast({
         title: "Voice input error",
@@ -236,6 +248,21 @@ function AppContent(): JSX.Element {
   });
 
   const showStatusStrip = () => availableShellWidth() >= STATUS_STRIP_MIN_SHELL_WIDTH_PX;
+
+  const signedIn = () => security.session()?.authenticated === true;
+
+  // Signed out there is no VAD control on screen, so nothing may keep the microphone open.
+  createEffect(
+    on(
+      signedIn,
+      (authenticated) => {
+        if (authenticated) return;
+        voice.stopVad();
+        cancelVoice();
+      },
+      { defer: true },
+    ),
+  );
 
   createEffect(() => {
     if (hideChatDrawer() && chatOpen()) {
@@ -466,7 +493,12 @@ function AppContent(): JSX.Element {
         </Switch>
       </AppShell>
 
-      <FloatingVadButton controller={voice} />
+      {/* On chat surfaces the composer has its own VAD toggle; the shortcut stays active. */}
+      <FloatingVadButton
+        controller={voice}
+        hidden={chatUiVisible() || !signedIn()}
+        {...(signedIn() ? {} : { shortcut: false as const })}
+      />
       <ChatLauncher
         hidden={hideChatDrawer()}
         open={chatOpen()}
@@ -516,9 +548,14 @@ function AppContent(): JSX.Element {
 }
 
 export function App(): JSX.Element {
+  if (typeof localStorage !== "undefined") migrateChatPreferences(localStorage);
+
   return (
     <PelenApiProvider apiBase="/api">
-      <ChatSettingsProvider storageKey="basho-chat-settings">
+      <ChatSettingsProvider
+        storageKey={CHAT_PREFERENCES_STORAGE_KEY}
+        defaults={{ vadEnabled: true }}
+      >
         <AppContent />
       </ChatSettingsProvider>
     </PelenApiProvider>

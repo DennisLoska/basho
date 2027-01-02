@@ -2,12 +2,10 @@ import { accessSync, constants as fsConstants } from "node:fs";
 import { hostname } from "node:os";
 import {
   createAiSettingsService,
-  type AiDisabledModelStore,
-  type AiLadderStore,
+  type AiSettingsStore,
   type AiSettingsService,
   type ChatSessionStore,
 } from "@pelen/kit/chat/server";
-import type { AiModelOverride, AiQuickPick, AiVoiceOverride } from "@pelen/kit/chat";
 import type { Router } from "@pelen/kit/ai";
 import {
   AiAnalyst,
@@ -38,7 +36,8 @@ import {
 } from "./lockdown";
 import { NotificationDispatcher } from "./notifications";
 import {
-  createBashoAiSettingsStores,
+  createBashoAiSettingsStore,
+  migrateModelOverrides,
   createBashoChatSessionStore,
 } from "./pelen-stores";
 import { createCommandRunner } from "./runner";
@@ -100,14 +99,7 @@ export type SecurityUpdate = {
 export interface SecurityPelenContext {
   router: Router;
   aiSettingsService: AiSettingsService<string>;
-  getOverride(ctx: string): AiModelOverride | null | Promise<AiModelOverride | null>;
-  setOverride(ctx: string, override: AiModelOverride | null): void | Promise<void>;
-  getVoiceOverride?(ctx: string): AiVoiceOverride | null | Promise<AiVoiceOverride | null>;
-  setVoiceOverride?(ctx: string, override: AiVoiceOverride | null): void | Promise<void>;
-  ladderStore: AiLadderStore<string>;
-  disabledModelStore: AiDisabledModelStore<string>;
-  quickPicks: readonly AiQuickPick[];
-  defaultRoute?: AiModelOverride;
+  aiSettingsStore: AiSettingsStore<string>;
   chatSessionStore: ChatSessionStore<string>;
   redactError?: (message: string) => string;
 }
@@ -1378,73 +1370,6 @@ function isHelperBinaryExecutable(path: string): boolean {
   }
 }
 
-export async function resolveEffectiveAuditRouting(params: {
-  router: Router;
-  aiSettingsService: AiSettingsService<string>;
-  ladderStore: AiLadderStore<string>;
-  disabledModelStore: AiDisabledModelStore<string>;
-  principal?: string;
-}): Promise<{ override?: AiModelOverride; ladder?: readonly AiModelOverride[] }> {
-  const principal = params.principal ?? "operator";
-  const routing = params.aiSettingsService.ladder
-    ? await params.aiSettingsService.ladder.resolveRouting(principal)
-    : {};
-
-  const [savedLadderResult, disabledResult] = await Promise.allSettled([
-    params.ladderStore.read(principal),
-    params.disabledModelStore.list(principal),
-  ]);
-  const disabledLoaded = disabledResult.status === "fulfilled";
-  const disabledKeys = new Set(
-    disabledLoaded
-      ? disabledResult.value.map((entry) => `${entry.provider}\0${entry.model}`)
-      : [],
-  );
-
-  let configuredProviderIds: ReadonlySet<string> | undefined;
-  if (routing.override !== undefined && typeof params.router.status === "function") {
-    try {
-      const status = await params.router.status();
-      configuredProviderIds = new Set(
-        status.providers
-          .filter((entry) => entry.configured)
-          .map((entry) => String(entry.provider)),
-      );
-    } catch {
-      // Status check failure falls back to modelSettings.allows().
-    }
-  }
-
-  const validOverride =
-    routing.override !== undefined &&
-    (params.router.modelSettings?.allows(routing.override) ?? true) &&
-    !disabledKeys.has(`${routing.override.provider}\0${routing.override.model}`) &&
-    (configuredProviderIds === undefined || configuredProviderIds.has(routing.override.provider))
-      ? routing.override
-      : undefined;
-
-  let validLadder: readonly AiModelOverride[] | undefined;
-  try {
-    const routes = savedLadderResult.status === "fulfilled" ? savedLadderResult.value.routes : null;
-    if (disabledLoaded && routes && routes.length > 0) {
-      const hasDisabled = routes.some((r) => disabledKeys.has(`${r.provider}\0${r.model}`));
-      if (!hasDisabled) {
-        params.router.ladderSettings?.validateLadder(routes);
-        validLadder = routes;
-      }
-    }
-  } catch {
-    // Stale or invalid saved ladder must never block a valid active override or fallback.
-  }
-
-  if (validOverride) {
-    return validLadder
-      ? { override: validOverride, ladder: validLadder }
-      : { override: validOverride };
-  }
-  return validLadder ? { ladder: validLadder } : {};
-}
-
 export function createLiveSecurityRuntime(
   options: LiveSecurityRuntimeOptions = {},
 ): SecurityRuntime {
@@ -1485,31 +1410,22 @@ export function createLiveSecurityRuntime(
     });
 
     const aiRouterBundle = createSecurityAiRouter(effectiveSettings, loaded.secrets);
-    const aiSettingsStores = createBashoAiSettingsStores<string>(store);
+    const aiSettingsStore = createBashoAiSettingsStore<string>(store);
     const chatSessionStore = createBashoChatSessionStore<string>(store, {
       secrets: loaded.secrets,
     });
     const aiSettingsService = createAiSettingsService<string>({
       router: aiRouterBundle.router,
-      getOverride: aiSettingsStores.getOverride,
-      setOverride: aiSettingsStores.setOverride,
-      getVoiceOverride: aiSettingsStores.getVoiceOverride,
-      setVoiceOverride: aiSettingsStores.setVoiceOverride,
-      ladderStore: aiSettingsStores.ladderStore,
-      disabledModelStore: aiSettingsStores.disabledModelStore,
-      quickPicks: aiRouterBundle.quickPicks,
-      ...(aiRouterBundle.defaultRoute ? { defaults: aiRouterBundle.defaultRoute } : {}),
+      store: aiSettingsStore,
     });
 
     aiClient = createAiProviderClient(effectiveSettings, loaded.secrets, {
       router: aiRouterBundle,
-      resolveRouting: () =>
-        resolveEffectiveAuditRouting({
-          router: aiRouterBundle.router,
-          aiSettingsService,
-          ladderStore: aiSettingsStores.ladderStore,
-          disabledModelStore: aiSettingsStores.disabledModelStore,
-        }),
+      resolveLadder: () => aiSettingsService.routes("operator", "chat").catch(() => undefined),
+    });
+
+    void migrateModelOverrides(store, aiSettingsService).catch(() => {
+      console.warn("[pelen:migration] failed, retrying on the next start");
     });
 
     let runtimeRef: SecurityRuntime | null = null;
@@ -1590,14 +1506,7 @@ export function createLiveSecurityRuntime(
       pelen: {
         router: aiRouterBundle.router,
         aiSettingsService,
-        getOverride: aiSettingsStores.getOverride,
-        setOverride: aiSettingsStores.setOverride,
-        getVoiceOverride: aiSettingsStores.getVoiceOverride,
-        setVoiceOverride: aiSettingsStores.setVoiceOverride,
-        ladderStore: aiSettingsStores.ladderStore,
-        disabledModelStore: aiSettingsStores.disabledModelStore,
-        quickPicks: aiRouterBundle.quickPicks,
-        ...(aiRouterBundle.defaultRoute ? { defaultRoute: aiRouterBundle.defaultRoute } : {}),
+        aiSettingsStore,
         chatSessionStore,
         redactError: (message: string) => redactSecrets(message, loaded.secrets),
       },
