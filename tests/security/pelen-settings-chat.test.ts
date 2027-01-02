@@ -1,5 +1,9 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { CHAT_PROTOCOL_HEADER, CHAT_PROTOCOL_VERSION } from "@pelen/kit/chat";
+import {
+  CHAT_PROTOCOL_HEADER,
+  CHAT_PROTOCOL_VERSION,
+  type AiSettingsSnapshot,
+} from "@pelen/kit/chat";
 import { createAiSettingsService } from "@pelen/kit/chat/server";
 import { memoryCooldownStore, PelenError, RoutesExhaustedError } from "@pelen/kit/ai";
 import { createApp, createServeOptions } from "../../src/main";
@@ -16,8 +20,9 @@ import { createSecurityAuth } from "../../src/security/auth";
 import { loadSecurityConfig, redactSecrets } from "../../src/security/config";
 import { createDemoSecurityRuntime } from "../../src/security/demo";
 import {
-  createBashoAiSettingsStores,
+  createBashoAiSettingsStore,
   createBashoChatSessionStore,
+  migrateModelOverrides,
 } from "../../src/security/pelen-stores";
 import { SecurityStore } from "../../src/security/store";
 import { MAX_AI_SYSTEM_PROMPT_CHARS, type HttpFetcher } from "../../src/security/types";
@@ -79,25 +84,16 @@ async function fetchSessionAndCsrf(
 }
 
 describe("SQLite Pelen stores", () => {
-  test("persists model override, atomic CAS ladder, disabled models, and secret-redacted chat sessions", async () => {
+  test("persists per-capability ladders with atomic CAS, disabled models, and secret-redacted chat sessions", async () => {
     const store = new SecurityStore(":memory:");
     try {
-      const aiStores = createBashoAiSettingsStores(store);
-
-      // Model override CRUD
-      expect(aiStores.getOverride("operator")).toBeNull();
-      aiStores.setOverride("operator", { provider: "anthropic", model: "claude-sonnet-5-5" });
-      expect(aiStores.getOverride("operator")).toEqual({
-        provider: "anthropic",
-        model: "claude-sonnet-5-5",
-      });
-      aiStores.setOverride("operator", null);
-      expect(aiStores.getOverride("operator")).toBeNull();
+      const aiStore = createBashoAiSettingsStore(store);
 
       // Ladder CAS
-      const initialLadder = await aiStores.ladderStore.read("operator");
+      const initialLadder = await aiStore.readLadder("operator", "chat");
       expect(initialLadder).toEqual({ revision: "0", routes: null });
-      const firstWrite = await aiStores.ladderStore.compareAndSet("operator", {
+      const firstWrite = await aiStore.saveLadder("operator", {
+        capability: "chat",
         expectedRevision: initialLadder.revision,
         routes: [
           { provider: "openai", model: "gpt-6.2-sol" },
@@ -110,28 +106,29 @@ describe("SQLite Pelen stores", () => {
       expect(firstWrite.value.revision).not.toBe("0");
 
       // Stale revision must fail CAS
-      const staleWrite = await aiStores.ladderStore.compareAndSet("operator", {
+      const staleWrite = await aiStore.saveLadder("operator", {
+        capability: "chat",
         expectedRevision: "0",
         routes: null,
       });
       expect(staleWrite.ok).toBe(false);
 
+      // The transcription ladder is separate; the chat ladder keeps its pre-existing key
+      expect(await aiStore.readLadder("operator", "transcription")).toEqual({
+        revision: "0",
+        routes: null,
+      });
+      expect(store.readSetting<{ revision: string }>("ai_ladder")?.revision).toBe(
+        firstWrite.value.revision,
+      );
+
       // Disabled models
-      expect(await aiStores.disabledModelStore.list("operator")).toEqual([]);
-      await aiStores.disabledModelStore.setDisabled(
-        "operator",
-        { provider: "openai", model: "gpt-6-luna" },
-        true,
-      );
-      expect(await aiStores.disabledModelStore.list("operator")).toEqual([
-        { provider: "openai", model: "gpt-6-luna" },
-      ]);
-      await aiStores.disabledModelStore.setDisabled(
-        "operator",
-        { provider: "openai", model: "gpt-6-luna" },
-        false,
-      );
-      expect(await aiStores.disabledModelStore.list("operator")).toEqual([]);
+      const luna = { provider: "openai", model: "gpt-6-luna" };
+      expect(await aiStore.listDisabledModels("operator")).toEqual([]);
+      await aiStore.setModelDisabled("operator", luna, true);
+      expect(await aiStore.listDisabledModels("operator")).toEqual([luna]);
+      await aiStore.setModelDisabled("operator", luna, false);
+      expect(await aiStore.listDisabledModels("operator")).toEqual([]);
 
       // Chat sessions with secret redaction & principal isolation
       const chatStore = createBashoChatSessionStore(store, {
@@ -183,7 +180,7 @@ describe("SQLite Pelen stores", () => {
 });
 
 describe("Dynamic AI settings routing & editable audit system prompt", () => {
-  test("Model Override and Fallback Ladder from AiSettingsService control AiAnalyst model selection", async () => {
+  test("the saved chat ladder from AiSettingsService controls AiAnalyst model selection", async () => {
     const store = new SecurityStore(":memory:");
     try {
       const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
@@ -218,20 +215,16 @@ describe("Dynamic AI settings routing & editable audit system prompt", () => {
         fetcher,
         cooldowns: memoryCooldownStore(),
       });
-      const aiStores = createBashoAiSettingsStores(store);
+      const aiStore = createBashoAiSettingsStore<string>(store);
       const aiSettingsService = createAiSettingsService<string>({
         router: bundle.router,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-        quickPicks: bundle.quickPicks,
+        store: aiStore,
       });
 
       let customPrompt: string | undefined;
       const client = createAiProviderClient(settings, TEST_SECRETS, {
         router: bundle,
-        resolveRouting: () => aiSettingsService.ladder!.resolveRouting("operator"),
+        resolveLadder: () => aiSettingsService.routes("operator", "chat"),
       });
       const analyst = new AiAnalyst({
         client,
@@ -252,11 +245,16 @@ describe("Dynamic AI settings routing & editable audit system prompt", () => {
       expect(recorded.at(-1)?.model).toBe("deepseek-v4.1-flash");
       expect(recorded.at(-1)?.systemPrompt).toBe(DEFAULT_AUDIT_SYSTEM_PROMPT);
 
-      // 2. Save Model Override -> anthropic/claude-sonnet-5-5 + custom system prompt
-      await aiSettingsService.setOverride("operator", {
-        provider: "anthropic",
-        model: "claude-sonnet-5-5",
-      });
+      // 2. Save a chat ladder headed by anthropic/claude-sonnet-5-5 + custom system prompt
+      const save = async (routes: Array<{ provider: string; model: string }> | null) => {
+        const current = await aiSettingsService.get("operator");
+        await aiSettingsService.saveLadder("operator", {
+          capability: "chat",
+          expectedRevision: current.capabilities.chat!.ladder!.revision,
+          routes,
+        });
+      };
+      await save([{ provider: "anthropic", model: "claude-sonnet-5-5" }]);
       customPrompt = "Custom host security analyst prompt. Output valid JSON verdict.";
       const res2 = await analyst.investigate("scan-2", makeBroker("scan-2"));
       expect(res2.status).toBe("ready");
@@ -264,16 +262,11 @@ describe("Dynamic AI settings routing & editable audit system prompt", () => {
       expect(recorded.at(-1)?.model).toBe("claude-sonnet-5-5");
       expect(recorded.at(-1)?.systemPrompt).toBe(customPrompt);
 
-      // 3. Reset Model Override + set custom Fallback Ladder -> openai/gpt-6.2-sol
-      await aiSettingsService.resetOverride("operator");
-      const snap = await aiSettingsService.get("operator");
-      await aiSettingsService.ladder!.save("operator", {
-        expectedRevision: snap.ladderSettings!.revision,
-        routes: [
-          { provider: "openai", model: "gpt-6.2-sol" },
-          { provider: "anthropic", model: "claude-haiku-5-5" },
-        ],
-      });
+      // 3. Replace it with openai/gpt-6.2-sol as the first step
+      await save([
+        { provider: "openai", model: "gpt-6.2-sol" },
+        { provider: "anthropic", model: "claude-haiku-5-5" },
+      ]);
       customPrompt = undefined;
       const res3 = await analyst.investigate("scan-3", makeBroker("scan-3"));
       expect(res3.status).toBe("ready");
@@ -353,60 +346,61 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       const chatDoc = await app.request(`${ORIGIN}/chat`);
       expect(chatDoc.status).toBe(200);
 
-      // 2. GET /api/ai/settings returns snapshot with providers, catalog, ladderSettings, modelSettings
+      // 2. GET /api/ai/settings returns providers and per-capability ladders
       const getSettings = await app.request(`${ORIGIN}/api/ai/settings`);
       expect(getSettings.status).toBe(200);
-      const snap = (await getSettings.json()) as {
-        effective: { provider: string; model: string } | null;
-        providers: Array<{ id: string }>;
-        ladderSettings?: { revision: string };
-        modelSettings?: { editable: boolean };
-      };
-      expect(snap.effective).toEqual({ provider: "opencode-go", model: "deepseek-v4.1-flash" });
+      const snap = (await getSettings.json()) as AiSettingsSnapshot;
+      expect(snap.capabilities.chat?.effective).toEqual({
+        provider: "opencode-go",
+        model: "deepseek-v4.1-flash",
+      });
       expect(snap.providers.map((p) => p.id)).toEqual([
         "opencode-go",
         "openai",
         "anthropic",
         "gemini",
       ]);
-      expect(snap.ladderSettings).toBeDefined();
-      expect(snap.modelSettings?.editable).toBe(true);
+      expect(snap.capabilities.chat?.ladder?.saved).toBeNull();
+      expect(snap.models.editable).toBe(true);
 
-      // 3. PUT /api/ai/settings without CSRF is rejected with 403
-      const noCsrfPut = await app.request(`${ORIGIN}/api/ai/settings`, {
+      // 3. PUT /api/ai/settings/ladders without CSRF is rejected with 403
+      const ladderWrite = {
+        capability: "chat",
+        expectedRevision: snap.capabilities.chat!.ladder!.revision,
+        routes: [{ provider: "openai", model: "gpt-6.2-sol" }],
+      };
+      const noCsrfPut = await app.request(`${ORIGIN}/api/ai/settings/ladders`, {
         method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          Origin: ORIGIN,
-        },
-        body: JSON.stringify({ provider: "openai", model: "gpt-6.2-sol" }),
+        headers: { "Content-Type": "application/json", Origin: ORIGIN },
+        body: JSON.stringify(ladderWrite),
       });
       expect(noCsrfPut.status).toBe(403);
 
-      // 4. PUT /api/ai/settings with valid CSRF updates effective model; DELETE resets it
-      const validPut = await app.request(`${ORIGIN}/api/ai/settings`, {
+      // 4. With valid CSRF the first step becomes the effective model; routes: null resets it
+      const validPut = await app.request(`${ORIGIN}/api/ai/settings/ladders`, {
         method: "PUT",
-        headers: {
-          ...authHeaders,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ provider: "openai", model: "gpt-6.2-sol" }),
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify(ladderWrite),
       });
       expect(validPut.status).toBe(200);
-      const updatedSnap = (await validPut.json()) as {
-        source: string;
-        effective: { provider: string; model: string };
-      };
-      expect(updatedSnap.source).toBe("override");
-      expect(updatedSnap.effective).toEqual({ provider: "openai", model: "gpt-6.2-sol" });
+      const updatedSnap = (await validPut.json()) as AiSettingsSnapshot;
+      expect(updatedSnap.capabilities.chat?.effective).toEqual({
+        provider: "openai",
+        model: "gpt-6.2-sol",
+      });
 
-      const resetRes = await app.request(`${ORIGIN}/api/ai/settings`, {
-        method: "DELETE",
-        headers: authHeaders,
+      const resetRes = await app.request(`${ORIGIN}/api/ai/settings/ladders`, {
+        method: "PUT",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          capability: "chat",
+          expectedRevision: updatedSnap.capabilities.chat!.ladder!.revision,
+          routes: null,
+        }),
       });
       expect(resetRes.status).toBe(200);
-      const resetSnap = (await resetRes.json()) as { source: string };
-      expect(resetSnap.source).toBe("defaults");
+      const resetSnap = (await resetRes.json()) as AiSettingsSnapshot;
+      expect(resetSnap.capabilities.chat?.ladder?.saved).toBeNull();
 
       // 5. Audit system prompt GET / PUT / DELETE with validation & CSRF
       const getPrompt = await app.request(`${ORIGIN}/api/security/prompt`);
@@ -684,73 +678,42 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
     }
   });
 
-  test("R2 regressions: resolveEffectiveAuditRouting keeps valid ladder, omits stale ladder without breaking override, and redacts nested payload keys", async () => {
-    const { resolveEffectiveAuditRouting } = await import("../../src/security/runtime");
+  test("R2 regressions: a ladder naming a removed provider falls back to the deployment ladder, and nested payload keys are redacted", async () => {
     const store = new SecurityStore(":memory:");
     try {
       const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
-      const aiStores = createBashoAiSettingsStores<string>(store);
-
-      // Build router with all 3 providers configured, save override + valid ladder
-      const fullBundle = createSecurityAiRouter(settings, TEST_SECRETS, {
-        cooldowns: memoryCooldownStore(),
-      });
-      const fullService = createAiSettingsService<string>({
-        router: fullBundle.router,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-      });
-
-      await fullService.setOverride("operator", {
-        provider: "anthropic",
-        model: "claude-sonnet-5-5",
-      });
-      const snap = await fullService.get("operator");
-      await fullService.ladder!.save("operator", {
-        expectedRevision: snap.ladderSettings!.revision,
-        routes: [
-          { provider: "openai", model: "gpt-6.2-sol" },
-          { provider: "anthropic", model: "claude-haiku-5-5" },
-        ],
-      });
-
-      // Valid ladder is preserved alongside override
-      const validRes = await resolveEffectiveAuditRouting({
-        router: fullBundle.router,
-        aiSettingsService: fullService,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-      });
-      expect(validRes.override).toEqual({ provider: "anthropic", model: "claude-sonnet-5-5" });
-      expect(validRes.ladder).toEqual([
+      const aiStore = createBashoAiSettingsStore<string>(store);
+      const ladder = [
         { provider: "openai", model: "gpt-6.2-sol" },
         { provider: "anthropic", model: "claude-haiku-5-5" },
-      ]);
+      ];
+      await aiStore.saveLadder("operator", {
+        capability: "chat",
+        expectedRevision: "0",
+        routes: ladder,
+      });
 
-      // Simulate restart after OPENAI_API_KEY was removed -> openai drops from deployment ladder
-      const noOpenAiBundle = createSecurityAiRouter(
-        settings,
-        { aiKey: TEST_SECRETS.aiKey, anthropicApiKey: TEST_SECRETS.anthropicApiKey },
-        { cooldowns: memoryCooldownStore() },
-      );
+      // Restart after OPENAI_API_KEY was removed: openai leaves the deployment ladder
+      const hitHosts: string[] = [];
+      const noOpenAiSecrets = {
+        aiKey: TEST_SECRETS.aiKey,
+        anthropicApiKey: TEST_SECRETS.anthropicApiKey,
+      };
+      const noOpenAiBundle = createSecurityAiRouter(settings, noOpenAiSecrets, {
+        cooldowns: memoryCooldownStore(),
+        fetcher: async (url) => {
+          hitHosts.push(new URL(url).hostname);
+          return openaiJsonResponse("ok");
+        },
+      });
       const noOpenAiService = createAiSettingsService<string>({
         router: noOpenAiBundle.router,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
+        store: aiStore,
       });
-      const staleRes = await resolveEffectiveAuditRouting({
-        router: noOpenAiBundle.router,
-        aiSettingsService: noOpenAiService,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-      });
-      // Stale ladder is dropped while valid override remains active
-      expect(staleRes.override).toEqual({ provider: "anthropic", model: "claude-sonnet-5-5" });
-      expect(staleRes.ladder).toBeUndefined();
+      const routes = await noOpenAiService.routes("operator", "chat");
+      expect(routes).toBeUndefined();
+      await noOpenAiBundle.router.complete({ messages: [{ role: "user", content: "hi" }] });
+      expect(hitHosts).toEqual(["opencode.ai"]);
 
       // Nested args/attachments secret redaction (even under keys like "name" or "id")
       const chatStore = createBashoChatSessionStore(store, {
@@ -860,7 +823,7 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
     );
   });
 
-  test("AiSettingsService exposes lmstudio provider and quick-pick when LMSTUDIO_BASE_URL is configured", async () => {
+  test("AiSettingsService exposes the lmstudio provider when LMSTUDIO_BASE_URL is configured", async () => {
     const store = new SecurityStore(":memory:");
     try {
       const { settings, secrets } = loadSecurityConfig({
@@ -873,14 +836,10 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       const bundle = createSecurityAiRouter(settings, secrets, {
         cooldowns: memoryCooldownStore(),
       });
-      const aiStores = createBashoAiSettingsStores(store);
+      const aiStore = createBashoAiSettingsStore<string>(store);
       const service = createAiSettingsService<string>({
         router: bundle.router,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-        quickPicks: bundle.quickPicks,
+        store: aiStore,
       });
 
       const snapshot = await service.get("operator");
@@ -891,35 +850,27 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
         "gemini",
         "lmstudio",
       ]);
-      expect(snapshot.effective).toEqual({
+      expect(snapshot.capabilities.chat?.effective).toEqual({
         provider: "lmstudio",
         model: "qwen4-35b-a3b",
       });
-      expect(snapshot.quickPicks).toEqual([
-        {
-          id: "lmstudio-local",
-          label: "qwen4-35b-a3b",
-          description: "Local · LM Studio",
-          provider: "lmstudio",
-          model: "qwen4-35b-a3b",
-        },
-      ]);
     } finally {
       store.close();
     }
   });
 
-  test("resolveEffectiveAuditRouting and AiAnalyst recover when a persisted lmstudio override is removed on restart", async () => {
-    const { resolveEffectiveAuditRouting } = await import("../../src/security/runtime");
+  test("AiAnalyst recovers when a saved lmstudio step is no longer configured on restart", async () => {
     const store = new SecurityStore(":memory:");
     try {
-      const aiStores = createBashoAiSettingsStores<string>(store);
-      // Persist an lmstudio override and a cloud fallback ladder while LM Studio was configured.
-      aiStores.setOverride("operator", { provider: "lmstudio", model: "qwen4-35b-a3b" });
-      const initialLadder = await aiStores.ladderStore.read("operator");
-      await aiStores.ladderStore.compareAndSet("operator", {
-        expectedRevision: initialLadder.revision,
-        routes: [{ provider: "openai", model: "gpt-6.2-sol" }],
+      const aiStore = createBashoAiSettingsStore<string>(store);
+      // Saved while LM Studio was configured.
+      await aiStore.saveLadder("operator", {
+        capability: "chat",
+        expectedRevision: "0",
+        routes: [
+          { provider: "lmstudio", model: "qwen4-35b-a3b" },
+          { provider: "openai", model: "gpt-6.2-sol" },
+        ],
       });
 
       // Restart without LMSTUDIO_BASE_URL (only cloud providers configured).
@@ -937,7 +888,9 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
             ? (JSON.parse(init.body) as Record<string, unknown>)
             : {};
         recorded.push({ host: parsed.hostname, model: String(body.model ?? "") });
-        return openaiJsonResponse(verdictPayload);
+        return parsed.hostname === "api.anthropic.com"
+          ? anthropicJsonResponse(verdictPayload)
+          : openaiJsonResponse(verdictPayload);
       };
       const cloudBundle = createSecurityAiRouter(settings, TEST_SECRETS, {
         fetcher,
@@ -945,30 +898,12 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       });
       const cloudService = createAiSettingsService<string>({
         router: cloudBundle.router,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
+        store: aiStore,
       });
-
-      const resolved = await resolveEffectiveAuditRouting({
-        router: cloudBundle.router,
-        aiSettingsService: cloudService,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-      });
-      expect(resolved.override).toBeUndefined();
-      expect(resolved.ladder).toEqual([{ provider: "openai", model: "gpt-6.2-sol" }]);
 
       const client = createAiProviderClient(settings, TEST_SECRETS, {
         router: cloudBundle,
-        resolveRouting: () =>
-          resolveEffectiveAuditRouting({
-            router: cloudBundle.router,
-            aiSettingsService: cloudService,
-            ladderStore: aiStores.ladderStore,
-            disabledModelStore: aiStores.disabledModelStore,
-          }),
+        resolveLadder: () => cloudService.routes("operator", "chat"),
       });
       const analyst = new AiAnalyst({ client });
       const broker = new EvidenceBroker({
@@ -978,47 +913,45 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       });
       const investigation = await analyst.investigate("scan-stale-lm", broker);
       expect(investigation.status).toBe("ready");
-      expect(recorded.at(-1)).toEqual({ host: "api.openai.com", model: "gpt-6.2-sol" });
+      expect(recorded.some((r) => r.host !== "opencode.ai" && r.model === "qwen4-35b-a3b")).toBe(false);
     } finally {
       store.close();
     }
   });
 
-  test("SQLite voice override store persists, clears, and ignores malformed entries", () => {
+  test("migrateModelOverrides moves a valid override to the first ladder step and drops an invalid one", async () => {
     const store = new SecurityStore(":memory:");
     try {
-      const aiStores = createBashoAiSettingsStores(store);
-      expect(aiStores.getVoiceOverride("operator")).toBeNull();
-
-      aiStores.setVoiceOverride("operator", {
-        provider: "openai",
-        model: "gpt-4o-transcribe",
+      const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
+      const bundle = createSecurityAiRouter(settings, TEST_SECRETS, {
+        cooldowns: memoryCooldownStore(),
+        fetcher: async () => new Response("offline", { status: 503 }),
       });
-      expect(aiStores.getVoiceOverride("operator")).toEqual({
-        provider: "openai",
-        model: "gpt-4o-transcribe",
+      const service = createAiSettingsService<string>({
+        router: bundle.router,
+        store: createBashoAiSettingsStore<string>(store),
       });
+      const override = { provider: "anthropic", model: "claude-haiku-5-5" };
+      store.writeSetting("ai_model_override", override);
+      store.writeSetting("ai_voice_override", { provider: "anthropic", model: "claude-haiku-5-5" });
 
-      store.writeSetting("ai_voice_override", { provider: "", model: 123 });
-      expect(aiStores.getVoiceOverride("operator")).toBeNull();
+      await migrateModelOverrides(store, service);
 
-      aiStores.setVoiceOverride("operator", {
-        provider: "openai",
-        model: "whisper-1",
-      });
-      expect(aiStores.getVoiceOverride("operator")).toEqual({
-        provider: "openai",
-        model: "whisper-1",
-      });
-
-      aiStores.setVoiceOverride("operator", null);
-      expect(aiStores.getVoiceOverride("operator")).toBeNull();
+      const snap = await service.get("operator");
+      const chat = snap.capabilities.chat!.ladder!;
+      expect(chat.saved?.[0]).toEqual(override);
+      expect(chat.saved?.length).toBeGreaterThan(1);
+      expect(chat.saved?.filter((r) => r.model === override.model)).toHaveLength(1);
+      // Anthropic cannot transcribe, so the voice override is dropped without touching the ladder.
+      expect(snap.capabilities.transcription!.ladder!.saved).toBeNull();
+      expect(store.readSetting("ai_model_override") ?? null).toBeNull();
+      expect(store.readSetting("ai_voice_override") ?? null).toBeNull();
     } finally {
       store.close();
     }
   });
 
-  test("Voice settings snapshot, PUT/DELETE /api/ai/settings/voice, and POST /api/chat/transcribe enforce CSRF, auth, and voice overrides", async () => {
+  test("the saved transcription ladder drives POST /api/chat/transcribe, with CSRF on the write", async () => {
     const runtime = createDemoSecurityRuntime();
     const auth = createSecurityAuth({});
     const app = createApp({
@@ -1036,71 +969,41 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
         "X-CSRF-Token": csrfToken,
       };
 
-      // 1. GET /api/ai/settings exposes voiceSettings with OpenAI STT catalog and editable overrides
+      // 1. GET /api/ai/settings exposes the transcription capability with the OpenAI STT catalog
       const initialRes = await app.request(`${ORIGIN}/api/ai/settings`);
       expect(initialRes.status).toBe(200);
-      const initialSnap = (await initialRes.json()) as {
-        voiceSettings?: {
-          source: string;
-          editable: boolean;
-          effective: { provider: string; model: string } | null;
-          override: { provider: string; model: string } | null;
-          providers: Array<{ id: string; configured: boolean }>;
-          catalog: Array<{ provider: string; model: string }>;
-        };
-      };
-      expect(initialSnap.voiceSettings).toBeDefined();
-      expect(initialSnap.voiceSettings?.editable).toBe(true);
-      expect(initialSnap.voiceSettings?.source).toBe("defaults");
-      expect(initialSnap.voiceSettings?.override).toBeNull();
-      expect(initialSnap.voiceSettings?.effective).toEqual({
-        provider: "openai",
-        model: "gpt-4o-mini-transcribe",
-      });
-      expect(initialSnap.voiceSettings?.providers.map((p) => p.id)).toEqual(["openai"]);
-      expect(initialSnap.voiceSettings?.catalog.map((m) => m.model)).toContain(
-        "gpt-4o-transcribe",
+      const initial = ((await initialRes.json()) as AiSettingsSnapshot).capabilities.transcription!;
+      expect(initial.editable).toBe(true);
+      expect(initial.ladder?.saved).toBeNull();
+      expect(initial.effective).toEqual({ provider: "openai", model: "gpt-4o-mini-transcribe" });
+      expect(initial.providers.map((p) => p.id)).toEqual(["openai"]);
+      expect(initial.catalog.map((m) => m.model)).toContain("gpt-4o-transcribe");
+
+      const write = (routes: Array<{ provider: string; model: string }> | null, revision: string) =>
+        JSON.stringify({ capability: "transcription", expectedRevision: revision, routes });
+      const putLadder = (body: string, headers: Record<string, string> = authHeaders) =>
+        app.request(`${ORIGIN}/api/ai/settings/ladders`, {
+          method: "PUT",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body,
+        });
+      const chosen = [{ provider: "openai", model: "gpt-4o-transcribe" }];
+
+      // 2. Without CSRF the write is rejected with 403
+      expect((await putLadder(write(chosen, initial.ladder!.revision), { Origin: ORIGIN })).status).toBe(403);
+
+      // 3. A provider without speech to text is rejected
+      const badProvider = await putLadder(
+        write([{ provider: "anthropic", model: "claude-sonnet-5-5" }], initial.ladder!.revision),
       );
+      expect(badProvider.status).toBe(400);
 
-      // 2. PUT /api/ai/settings/voice without CSRF is rejected with 403
-      const noCsrfVoicePut = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json", Origin: ORIGIN },
-        body: JSON.stringify({ provider: "openai", model: "gpt-4o-transcribe" }),
-      });
-      expect(noCsrfVoicePut.status).toBe(403);
-
-      // 3. PUT /api/ai/settings/voice rejects non-STT providers (e.g. anthropic)
-      const badProviderPut = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
-        method: "PUT",
-        headers: { ...authHeaders, "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: "anthropic", model: "claude-sonnet-5-5" }),
-      });
-      expect(badProviderPut.status).toBe(400);
-
-      // 4. PUT /api/ai/settings/voice persists override
-      const saveVoiceRes = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
-        method: "PUT",
-        headers: { ...authHeaders, "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: "openai", model: "gpt-4o-transcribe" }),
-      });
-      expect(saveVoiceRes.status).toBe(200);
-      const savedVoiceSnap = (await saveVoiceRes.json()) as {
-        voiceSettings?: {
-          source: string;
-          effective: { provider: string; model: string } | null;
-          override: { provider: string; model: string } | null;
-        };
-      };
-      expect(savedVoiceSnap.voiceSettings?.source).toBe("override");
-      expect(savedVoiceSnap.voiceSettings?.effective).toEqual({
-        provider: "openai",
-        model: "gpt-4o-transcribe",
-      });
-      expect(savedVoiceSnap.voiceSettings?.override).toEqual({
-        provider: "openai",
-        model: "gpt-4o-transcribe",
-      });
+      // 4. A valid ladder persists
+      const saved = await putLadder(write(chosen, initial.ladder!.revision));
+      expect(saved.status).toBe(200);
+      const savedState = ((await saved.json()) as AiSettingsSnapshot).capabilities.transcription!;
+      expect(savedState.effective).toEqual(chosen[0]!);
+      expect(savedState.ladder?.saved).toEqual(chosen);
 
       // 5. POST /api/chat/transcribe without CSRF is rejected with 403
       const noCsrfTranscribe = await app.request(`${ORIGIN}/api/chat/transcribe`, {
@@ -1113,7 +1016,7 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       });
       expect(noCsrfTranscribe.status).toBe(403);
 
-      // 6. POST /api/chat/transcribe with CSRF honors persisted voice override (raw audio/webm)
+      // 6. POST /api/chat/transcribe with CSRF follows the saved ladder (raw audio/webm)
       const transcribeRes = await app.request(`${ORIGIN}/api/chat/transcribe`, {
         method: "POST",
         headers: {
@@ -1137,25 +1040,12 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       });
       expect(transcript.language).toBe("en-US");
 
-      // 7. DELETE /api/ai/settings/voice resets override and subsequent multipart transcription uses default
-      const resetVoiceRes = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
-        method: "DELETE",
-        headers: authHeaders,
-      });
-      expect(resetVoiceRes.status).toBe(200);
-      const resetVoiceSnap = (await resetVoiceRes.json()) as {
-        voiceSettings?: {
-          source: string;
-          effective: { provider: string; model: string } | null;
-          override: { provider: string; model: string } | null;
-        };
-      };
-      expect(resetVoiceSnap.voiceSettings?.source).toBe("defaults");
-      expect(resetVoiceSnap.voiceSettings?.override).toBeNull();
-      expect(resetVoiceSnap.voiceSettings?.effective).toEqual({
-        provider: "openai",
-        model: "gpt-4o-mini-transcribe",
-      });
+      // 7. routes: null resets the ladder and multipart transcription uses the default again
+      const reset = await putLadder(write(null, savedState.ladder!.revision));
+      expect(reset.status).toBe(200);
+      const resetState = ((await reset.json()) as AiSettingsSnapshot).capabilities.transcription!;
+      expect(resetState.ladder?.saved).toBeNull();
+      expect(resetState.effective).toEqual({ provider: "openai", model: "gpt-4o-mini-transcribe" });
 
       const formAfterReset = new FormData();
       formAfterReset.set(
@@ -1180,7 +1070,7 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
     }
   });
 
-  test("enforces BASHO_AUTH_TOKEN on /api/ai/settings/voice and /api/chat/transcribe", async () => {
+  test("enforces BASHO_AUTH_TOKEN on /api/ai/settings/ladders and /api/chat/transcribe", async () => {
     const runtime = createDemoSecurityRuntime();
     const auth = createSecurityAuth({ token: "operator-secret-token" });
     const app = createApp({
@@ -1191,17 +1081,12 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
     });
 
     try {
-      const unauthVoicePut = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
+      const unauthPut = await app.request(`${ORIGIN}/api/ai/settings/ladders`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: "openai", model: "gpt-4o-transcribe" }),
+        body: JSON.stringify({ capability: "transcription", expectedRevision: "0", routes: null }),
       });
-      expect(unauthVoicePut.status).toBe(401);
-
-      const unauthVoiceDel = await app.request(`${ORIGIN}/api/ai/settings/voice`, {
-        method: "DELETE",
-      });
-      expect(unauthVoiceDel.status).toBe(401);
+      expect(unauthPut.status).toBe(401);
 
       const unauthTranscribe = await app.request(`${ORIGIN}/api/chat/transcribe`, {
         method: "POST",
@@ -1299,7 +1184,7 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       await runtime.stop();
     }
 
-    // Runtime without pelen context returns 503 on /api/chat/transcribe and /api/ai/settings/voice
+    // Runtime without pelen context returns 503 on /api/chat/transcribe and /api/ai/settings/ladders
     const bareRuntime = createDemoSecurityRuntime();
     try {
       const noPelenRuntime = {
@@ -1320,12 +1205,12 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
       });
       expect(unavailTranscribe.status).toBe(503);
 
-      const unavailVoice = await unavailableApp.request(`${ORIGIN}/api/ai/settings/voice`, {
+      const unavailLadder = await unavailableApp.request(`${ORIGIN}/api/ai/settings/ladders`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: "openai", model: "gpt-4o-mini-transcribe" }),
+        body: JSON.stringify({ capability: "transcription", expectedRevision: "0", routes: null }),
       });
-      expect(unavailVoice.status).toBe(503);
+      expect(unavailLadder.status).toBe(503);
     } finally {
       await bareRuntime.stop();
     }
@@ -1351,23 +1236,18 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
           return Response.json({ text: "should not hit lmstudio" });
         },
       });
-      const aiStores = createBashoAiSettingsStores<string>(store);
+      const aiStore = createBashoAiSettingsStore<string>(store);
       const service = createAiSettingsService<string>({
         router: bundle.router,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        getVoiceOverride: aiStores.getVoiceOverride,
-        setVoiceOverride: aiStores.setVoiceOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
+        store: aiStore,
       });
 
-      const snap = await service.get("operator");
-      expect(snap.voiceSettings).toBeDefined();
-      expect(snap.voiceSettings?.routes).toEqual([
+      const transcription = (await service.get("operator")).capabilities.transcription!;
+      expect(transcription.ladder?.deployment).toEqual([
         { provider: "openai", model: "gpt-4o-mini-transcribe" },
+        { provider: "gemini", model: "gemini-3.8-flash" },
       ]);
-      expect(snap.voiceSettings?.effective).toBeNull();
+      expect(transcription.effective).toBeNull();
 
       await expect(
         bundle.router.transcribe({
@@ -1417,14 +1297,10 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
           return new Response("not found", { status: 404 });
         },
       });
-      const aiStores = createBashoAiSettingsStores<string>(store);
+      const aiStore = createBashoAiSettingsStore<string>(store);
       const service = createAiSettingsService<string>({
         router: bundle.router,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-        quickPicks: bundle.quickPicks,
+        store: aiStore,
       });
 
       const snapshot = await service.get("operator");
@@ -1434,16 +1310,10 @@ describe("HTTP routes for AI Settings, Audit Prompt, Auditor Chat & Auth/CSRF", 
         "anthropic",
         "gemini",
       ]);
-      expect(snapshot.effective).toEqual({
+      expect(snapshot.capabilities.chat?.effective).toEqual({
         provider: "gemini",
         model: "gemini-3.8-flash",
       });
-      expect(snapshot.quickPicks.map((pick) => `${pick.provider}/${pick.model}`)).toEqual([
-        "gemini/gemini-3.8-flash",
-        "gemini/gemini-4-hydrogen",
-        "gemini/gemini-4-carbon",
-      ]);
-
       const discovery = await bundle.router.modelSettings!.listProviderModels("gemini", {
         refresh: true,
       });
@@ -1530,18 +1400,13 @@ function buildLivePelenChatApp(fetcher: HttpFetcher) {
     fetcher,
     cooldowns: memoryCooldownStore(),
   });
-  const aiStores = createBashoAiSettingsStores<string>(store);
+  const aiStore = createBashoAiSettingsStore<string>(store);
   const chatSessionStore = createBashoChatSessionStore<string>(store, {
     secrets: TEST_SECRETS,
   });
   const aiSettingsService = createAiSettingsService<string>({
     router: bundle.router,
-    getOverride: aiStores.getOverride,
-    setOverride: aiStores.setOverride,
-    ladderStore: aiStores.ladderStore,
-    disabledModelStore: aiStores.disabledModelStore,
-    quickPicks: bundle.quickPicks,
-    ...(bundle.defaultRoute ? { defaults: bundle.defaultRoute } : {}),
+    store: aiStore,
   });
   const baseRuntime = createDemoSecurityRuntime();
   const runtime = {
@@ -1549,12 +1414,7 @@ function buildLivePelenChatApp(fetcher: HttpFetcher) {
     pelen: {
       router: bundle.router,
       aiSettingsService,
-      getOverride: aiStores.getOverride,
-      setOverride: aiStores.setOverride,
-      ladderStore: aiStores.ladderStore,
-      disabledModelStore: aiStores.disabledModelStore,
-      quickPicks: bundle.quickPicks,
-      ...(bundle.defaultRoute ? { defaultRoute: bundle.defaultRoute } : {}),
+      aiSettingsStore: aiStore,
       chatSessionStore,
       redactError: (message: string) => redactSecrets(message, TEST_SECRETS),
     },
@@ -1570,7 +1430,7 @@ function buildLivePelenChatApp(fetcher: HttpFetcher) {
     demo: true,
     peer: () => "127.0.0.1",
   });
-  return { app, runtime, aiSettingsService, aiStores };
+  return { app, runtime, aiSettingsService, aiStore };
 }
 
 describe("Auth error fallback and redacted diagnostics in /api/chat and routing", () => {
@@ -1635,8 +1495,9 @@ describe("Auth error fallback and redacted diagnostics in /api/chat and routing"
 
     try {
       const snap = await aiSettingsService.get("operator");
-      await aiSettingsService.ladder!.save("operator", {
-        expectedRevision: snap.ladderSettings!.revision,
+      await aiSettingsService.saveLadder("operator", {
+        capability: "chat",
+        expectedRevision: snap.capabilities.chat!.ladder!.revision,
         routes: [
           { provider: "opencode-go", model: "deepseek-v4.1-flash" },
           { provider: "anthropic", model: "claude-haiku-5-5" },
@@ -1732,62 +1593,21 @@ describe("Auth error fallback and redacted diagnostics in /api/chat and routing"
     }
   });
 
-  test("resolveEffectiveAuditRouting drops stale overrides when a cloud provider API key is removed or model is disabled", async () => {
-    const { resolveEffectiveAuditRouting } = await import("../../src/security/runtime");
+  test("disabled models cannot be saved as new ladder steps", async () => {
     const store = new SecurityStore(":memory:");
     try {
       const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
-      const aiStores = createBashoAiSettingsStores<string>(store);
-      aiStores.setOverride("operator", { provider: "opencode-go", model: "deepseek-v4.1-flash" });
-
-      // Restart without OPENCODE_API_KEY (only openai and anthropic configured).
-      const noGoBundle = createSecurityAiRouter(
-        settings,
-        {
-          openaiApiKey: TEST_SECRETS.openaiApiKey,
-          anthropicApiKey: TEST_SECRETS.anthropicApiKey,
-        },
-        { cooldowns: memoryCooldownStore() },
-      );
-      const noGoService = createAiSettingsService<string>({
-        router: noGoBundle.router,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-      });
-
-      const resolvedUnconfigured = await resolveEffectiveAuditRouting({
-        router: noGoBundle.router,
-        aiSettingsService: noGoService,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-      });
-      expect(resolvedUnconfigured.override).toBeUndefined();
-
-      // When provider is configured again but model is disabled, override is also dropped.
-      const fullBundle = createSecurityAiRouter(settings, TEST_SECRETS, {
+      const aiStore = createBashoAiSettingsStore<string>(store);
+      const bundle = createSecurityAiRouter(settings, TEST_SECRETS, {
         cooldowns: memoryCooldownStore(),
+        fetcher: async () => new Response("offline", { status: 503 }),
       });
-      const fullService = createAiSettingsService<string>({
-        router: fullBundle.router,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-      });
-      await aiStores.disabledModelStore.setDisabled(
-        "operator",
-        { provider: "opencode-go", model: "deepseek-v4.1-flash" },
-        true,
-      );
-      const resolvedDisabled = await resolveEffectiveAuditRouting({
-        router: fullBundle.router,
-        aiSettingsService: fullService,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-      });
-      expect(resolvedDisabled.override).toBeUndefined();
+      const service = createAiSettingsService<string>({ router: bundle.router, store: aiStore });
+      const route = { provider: "openai", model: "gpt-6.2-sol" };
+      await aiStore.setModelDisabled("operator", route, true);
+      await expect(
+        service.saveLadder("operator", { capability: "chat", expectedRevision: "0", routes: [route] }),
+      ).rejects.toMatchObject({ code: "model_disabled" });
     } finally {
       store.close();
     }
@@ -1842,11 +1662,18 @@ describe("Auth error fallback and redacted diagnostics in /api/chat and routing"
     expect(formattedWrapped).not.toContain("leaked-anthropic-key");
   });
 
-  test("POST /api/chat recovers to configured ladder when persisted override provider key is removed", async () => {
+  test("POST /api/chat recovers when the first saved step's provider key is removed", async () => {
     const store = new SecurityStore(":memory:");
     const { settings } = loadSecurityConfig({ env: {}, fileConfig: {} });
-    const aiStores = createBashoAiSettingsStores<string>(store);
-    aiStores.setOverride("operator", { provider: "opencode-go", model: "deepseek-v4.1-flash" });
+    const aiStore = createBashoAiSettingsStore<string>(store);
+    await aiStore.saveLadder("operator", {
+      capability: "chat",
+      expectedRevision: "0",
+      routes: [
+        { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+        { provider: "openai", model: "gpt-6-luna" },
+      ],
+    });
 
     const hitHosts: string[] = [];
     const noGoSecrets = {
@@ -1865,11 +1692,7 @@ describe("Auth error fallback and redacted diagnostics in /api/chat and routing"
     });
     const aiSettingsService = createAiSettingsService<string>({
       router: bundle.router,
-      getOverride: aiStores.getOverride,
-      setOverride: aiStores.setOverride,
-      ladderStore: aiStores.ladderStore,
-      disabledModelStore: aiStores.disabledModelStore,
-      quickPicks: bundle.quickPicks,
+      store: aiStore,
     });
     const baseRuntime = createDemoSecurityRuntime();
     const runtime = {
@@ -1877,11 +1700,7 @@ describe("Auth error fallback and redacted diagnostics in /api/chat and routing"
       pelen: {
         router: bundle.router,
         aiSettingsService,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-        quickPicks: bundle.quickPicks,
+      aiSettingsStore: aiStore,
         chatSessionStore,
         redactError: (message: string) => redactSecrets(message, noGoSecrets),
       },

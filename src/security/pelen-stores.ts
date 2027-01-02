@@ -1,8 +1,9 @@
-import type { AiModelOverride, AiVoiceOverride, ChatUsage, StoredChatMessage } from "@pelen/kit/chat";
+import type { AiRoute, ChatUsage, StoredChatMessage } from "@pelen/kit/chat";
 import {
+  AiSettingsError,
   ChatSessionNotFoundError,
-  type AiDisabledModelStore,
-  type AiLadderStore,
+  type AiSettingsService,
+  type AiSettingsStore,
   type ChatSessionStore,
   type StoredAiLadder,
 } from "@pelen/kit/chat/server";
@@ -10,24 +11,24 @@ import { redactSecrets } from "./config";
 import type { SecurityStore } from "./store";
 import type { SecuritySecrets } from "./types";
 
-const KEY_AI_MODEL_OVERRIDE = "ai_model_override";
-const KEY_AI_VOICE_OVERRIDE = "ai_voice_override";
+// The chat key predates the per-capability ladders and is kept so saved ladders survive.
 const KEY_AI_LADDER = "ai_ladder";
+const KEY_AI_TRANSCRIPTION_LADDER = "ai_ladder_transcription";
 const KEY_AI_DISABLED_MODELS = "ai_disabled_models";
 
-function isValidRoute(value: unknown): value is AiModelOverride {
+function isValidRoute(value: unknown): value is AiRoute {
   return (
     typeof value === "object" &&
     value !== null &&
     !Array.isArray(value) &&
-    typeof (value as AiModelOverride).provider === "string" &&
-    (value as AiModelOverride).provider.trim().length > 0 &&
-    typeof (value as AiModelOverride).model === "string" &&
-    (value as AiModelOverride).model.trim().length > 0
+    typeof (value as AiRoute).provider === "string" &&
+    (value as AiRoute).provider.trim().length > 0 &&
+    typeof (value as AiRoute).model === "string" &&
+    (value as AiRoute).model.trim().length > 0
   );
 }
 
-function cloneRoute(route: AiModelOverride): AiModelOverride {
+function cloneRoute(route: AiRoute): AiRoute {
   return { provider: route.provider, model: route.model };
 }
 
@@ -114,118 +115,71 @@ function aggregateChatUsage(turns: readonly ChatUsage[]): ChatUsage | undefined 
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
-export interface BashoAiSettingsStores<Ctx = string> {
-  getOverride(ctx: Ctx): AiModelOverride | null;
-  setOverride(ctx: Ctx, override: AiModelOverride | null): void;
-  getVoiceOverride(ctx: Ctx): AiVoiceOverride | null;
-  setVoiceOverride(ctx: Ctx, override: AiVoiceOverride | null): void;
-  ladderStore: AiLadderStore<Ctx>;
-  disabledModelStore: AiDisabledModelStore<Ctx>;
+function ladderKey(capability: string): string {
+  if (capability === "chat") return KEY_AI_LADDER;
+  if (capability === "transcription") return KEY_AI_TRANSCRIPTION_LADDER;
+  return `${KEY_AI_LADDER}_${capability}`;
 }
 
-export function createBashoAiSettingsStores<Ctx = string>(
+function normalizeStoredLadder(raw: unknown): StoredAiLadder {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { revision: "0", routes: null };
+  }
+  const candidate = raw as { revision?: unknown; routes?: unknown };
+  const revision =
+    typeof candidate.revision === "string" && candidate.revision.length > 0
+      ? candidate.revision
+      : "0";
+  if (Array.isArray(candidate.routes) && candidate.routes.every(isValidRoute)) {
+    return { revision, routes: candidate.routes.map(cloneRoute) };
+  }
+  return { revision, routes: null };
+}
+
+/** The operator's saved ladders and disabled models, persisted in the security database. */
+export function createBashoAiSettingsStore<Ctx = string>(
   store: SecurityStore,
-): BashoAiSettingsStores<Ctx> {
-  const getOverride = (): AiModelOverride | null => {
-    try {
-      const raw = store.readSetting<unknown>(KEY_AI_MODEL_OVERRIDE);
-      return isValidRoute(raw) ? cloneRoute(raw) : null;
-    } catch {
-      return null;
-    }
-  };
+): AiSettingsStore<Ctx> {
+  const readDisabledList = (raw: unknown): AiRoute[] =>
+    Array.isArray(raw) ? raw.filter(isValidRoute).map(cloneRoute) : [];
 
-  const setOverride = (_ctx: Ctx, override: AiModelOverride | null): void => {
-    if (override === null) {
-      store.deleteSetting(KEY_AI_MODEL_OVERRIDE);
-      return;
-    }
-    store.writeSetting(KEY_AI_MODEL_OVERRIDE, cloneRoute(override));
-  };
-
-  const getVoiceOverride = (): AiVoiceOverride | null => {
-    try {
-      const raw = store.readSetting<unknown>(KEY_AI_VOICE_OVERRIDE);
-      return isValidRoute(raw) ? cloneRoute(raw) : null;
-    } catch {
-      return null;
-    }
-  };
-
-  const setVoiceOverride = (_ctx: Ctx, override: AiVoiceOverride | null): void => {
-    if (override === null) {
-      store.deleteSetting(KEY_AI_VOICE_OVERRIDE);
-      return;
-    }
-    store.writeSetting(KEY_AI_VOICE_OVERRIDE, cloneRoute(override));
-  };
-
-  const normalizeStoredLadder = (raw: unknown): StoredAiLadder => {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-      return { revision: "0", routes: null };
-    }
-    const candidate = raw as { revision?: unknown; routes?: unknown };
-    const revision =
-      typeof candidate.revision === "string" && candidate.revision.length > 0
-        ? candidate.revision
-        : "0";
-    if (candidate.routes === null || candidate.routes === undefined) {
-      return { revision, routes: null };
-    }
-    if (Array.isArray(candidate.routes) && candidate.routes.every(isValidRoute)) {
-      return { revision, routes: candidate.routes.map(cloneRoute) };
-    }
-    return { revision, routes: null };
-  };
-
-  const ladderStore: AiLadderStore<Ctx> = {
-    read(): StoredAiLadder {
+  return {
+    readLadder(_ctx, capability) {
       try {
-        return normalizeStoredLadder(store.readSetting<unknown>(KEY_AI_LADDER));
+        return normalizeStoredLadder(store.readSetting<unknown>(ladderKey(capability)));
       } catch {
         return { revision: "0", routes: null };
       }
     },
-    compareAndSet(_ctx, input) {
-      return store.compareAndSetSetting<StoredAiLadder>(KEY_AI_LADDER, (currentRaw) => {
-        const current = normalizeStoredLadder(currentRaw);
-        if (current.revision !== input.expectedRevision) {
+    saveLadder(_ctx, write) {
+      return store.compareAndSetSetting<StoredAiLadder>(ladderKey(write.capability), (currentRaw) => {
+        if (normalizeStoredLadder(currentRaw).revision !== write.expectedRevision) {
           return { ok: false };
         }
-        const next: StoredAiLadder = {
-          revision: crypto.randomUUID(),
-          routes: input.routes ? input.routes.map(cloneRoute) : null,
+        return {
+          ok: true,
+          value: {
+            revision: crypto.randomUUID(),
+            routes: write.routes ? write.routes.map(cloneRoute) : null,
+          },
         };
-        return { ok: true, value: next };
       });
     },
-  };
-
-  const readDisabledList = (): AiModelOverride[] => {
-    try {
-      const raw = store.readSetting<unknown>(KEY_AI_DISABLED_MODELS);
-      if (!Array.isArray(raw)) return [];
-      return raw.filter(isValidRoute).map(cloneRoute);
-    } catch {
-      return [];
-    }
-  };
-
-  const disabledModelStore: AiDisabledModelStore<Ctx> = {
-    list() {
-      return readDisabledList();
+    listDisabledModels() {
+      try {
+        return readDisabledList(store.readSetting<unknown>(KEY_AI_DISABLED_MODELS));
+      } catch {
+        return [];
+      }
     },
-    setDisabled(_ctx, model, disabled) {
-      store.compareAndSetSetting<AiModelOverride[]>(KEY_AI_DISABLED_MODELS, (currentRaw) => {
-        const list = Array.isArray(currentRaw)
-          ? currentRaw.filter(isValidRoute).map(cloneRoute)
-          : [];
-        const key = `${model.provider}\0${model.model}`;
-        const map = new Map<string, AiModelOverride>(
-          list.map((entry) => [`${entry.provider}\0${entry.model}`, entry]),
+    setModelDisabled(_ctx, route, disabled) {
+      store.compareAndSetSetting<AiRoute[]>(KEY_AI_DISABLED_MODELS, (currentRaw) => {
+        const map = new Map(
+          readDisabledList(currentRaw).map((entry) => [`${entry.provider}\0${entry.model}`, entry]),
         );
+        const key = `${route.provider}\0${route.model}`;
         if (disabled) {
-          map.set(key, cloneRoute(model));
+          map.set(key, cloneRoute(route));
         } else {
           map.delete(key);
         }
@@ -236,15 +190,42 @@ export function createBashoAiSettingsStores<Ctx = string>(
       });
     },
   };
+}
 
-  return {
-    getOverride,
-    setOverride,
-    getVoiceOverride,
-    setVoiceOverride,
-    ladderStore,
-    disabledModelStore,
-  };
+/**
+ * Removes the model overrides of earlier versions. An override becomes the first step of the
+ * capability's ladder when the settings service accepts that ladder, and is dropped otherwise.
+ */
+export async function migrateModelOverrides(
+  store: SecurityStore,
+  service: AiSettingsService<string>,
+  principal = "operator",
+): Promise<void> {
+  const legacy = [
+    { key: "ai_model_override", capability: "chat" },
+    { key: "ai_voice_override", capability: "transcription" },
+  ] as const;
+  for (const { key, capability } of legacy) {
+    const raw = store.readSetting<unknown>(key);
+    if (raw === null || raw === undefined) continue;
+    if (isValidRoute(raw)) {
+      const ladder = (await service.get(principal)).capabilities[capability]?.ladder;
+      if (!ladder) continue;
+      const routes = [
+        cloneRoute(raw),
+        ...(ladder.saved ?? ladder.deployment)
+          .filter((route) => route.provider !== raw.provider || route.model !== raw.model)
+          .map(cloneRoute),
+      ];
+      try {
+        await service.saveLadder(principal, { capability, expectedRevision: ladder.revision, routes });
+      } catch (error) {
+        // Keep the override for the next start when the check itself could not run.
+        if (!(error instanceof AiSettingsError) || error.code === "unavailable") continue;
+      }
+    }
+    store.deleteSetting(key);
+  }
 }
 
 function extractUserPreview(rawJson: string | null): string {

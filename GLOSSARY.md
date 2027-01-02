@@ -153,5 +153,5 @@ The operator-editable system prompt (`aiSystemPrompt`, bounded to `MAX_AI_SYSTEM
 _Avoid_: Raw prompt blob, override template
 
 **SecurityPelenContext**:
-The shared `@pelen/kit` runtime bundle (`router`, `aiSettingsService`, SQLite override/voice-override/ladder/disabled-model/chat-session stores, and quick picks) exposed by `SecurityRuntime` so `AiAnalyst`, `AuditorChat`, `/api/chat/transcribe`, and `/api/ai/settings*` share one provider router, cooldown store, and persisted model and voice configuration.
+The shared `@pelen/kit` runtime bundle (`router`, `aiSettingsService`, the SQLite AI settings store for per-capability ladders and disabled models, and the chat session store) exposed by `SecurityRuntime` so `AiAnalyst`, `AuditorChat`, `/api/chat/transcribe`, and `/api/ai/settings*` share one provider router, cooldown store, and saved ladders.
 _Avoid_: Separate AI backend, duplicate router

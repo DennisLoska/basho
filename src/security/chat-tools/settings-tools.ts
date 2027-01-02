@@ -1,5 +1,5 @@
 import { defineTool } from "@pelen/kit/ai";
-import type { AiModelOverride } from "@pelen/kit/chat";
+import type { AiRoute, AiSettingsSnapshot } from "@pelen/kit/chat";
 import { redactSecrets, validateAiSystemPrompt } from "../config";
 import type { SecurityRuntime } from "../runtime";
 import {
@@ -24,9 +24,9 @@ const SECURITY_SETTINGS_UPDATE_KEYS = new Set<string>([
   "scanIntensity",
   "criteria",
 ]);
-const VOICE_MODES = new Set<string>(["browser", "local", "provider"]);
 const MIN_CHAT_SCAN_INTERVAL_MINUTES = 5;
 const MAX_CHAT_SCAN_INTERVAL_MINUTES = 1_440;
+type LadderCapability = "chat" | "transcription";
 const MAX_CATALOG_RETURNED = 50;
 const OPERATOR_PRINCIPAL = "operator";
 
@@ -343,10 +343,30 @@ export function createSettingsTools(
     },
   });
 
+  const describeCapability = (snap: AiSettingsSnapshot, capability: LadderCapability) => {
+    const state = snap.capabilities[capability];
+    if (!state) return undefined;
+    return {
+      effective: state.effective,
+      ...(state.effectiveStatus ? { effectiveStatus: state.effectiveStatus } : {}),
+      savedLadder: state.ladder?.saved ?? null,
+      deploymentLadder: state.ladder?.deployment ?? [],
+      routes: state.routes,
+      providers: state.providers,
+      catalogCount: state.catalog.length,
+      catalogTruncated: state.catalog.length > MAX_CATALOG_RETURNED,
+      catalog: state.catalog.slice(0, MAX_CATALOG_RETURNED).map((item) => ({
+        provider: item.provider,
+        model: item.model,
+        ...(item.label ? { label: item.label } : {}),
+      })),
+    };
+  };
+
   const getAiSettings = defineTool({
     name: "get_ai_settings",
     description:
-      "Read secret-free AI routing settings: effective model route, active model override, fallback ladder, provider statuses, disabled models, voice transcription override and status, quick picks, and available catalog models.",
+      "Read secret-free AI routing settings per capability (chat and speech-to-text transcription): effective model, saved fallback ladder (first step is the chosen model), deployment ladder, provider statuses, catalog, and disabled models.",
     activityLabel: "Reading AI settings",
     jsonSchema: {
       type: "object",
@@ -362,149 +382,15 @@ export function createSettingsTools(
         };
       }
       try {
-        const [snap, storedVoiceOverride] = await Promise.all([
-          pelenCtx.aiSettingsService.get(OPERATOR_PRINCIPAL),
-          pelenCtx.getVoiceOverride
-            ? Promise.resolve(pelenCtx.getVoiceOverride(OPERATOR_PRINCIPAL))
-            : Promise.resolve(null),
-        ]);
-        const catalog = snap.catalog.slice(0, MAX_CATALOG_RETURNED).map((item) => ({
-          provider: item.provider,
-          model: item.model,
-          ...(item.label ? { label: item.label } : {}),
-        }));
+        const snap = await pelenCtx.aiSettingsService.get(OPERATOR_PRINCIPAL);
         return {
           ok: true,
-          source: snap.source,
-          effective: snap.effective,
-          ...(snap.effectiveStatus ? { effectiveStatus: snap.effectiveStatus } : {}),
-          override: snap.override,
-          ladder: snap.ladder,
-          ladderRoutes: snap.ladderRoutes ?? [],
-          ...(snap.ladderSettings ? { ladderSettings: snap.ladderSettings } : {}),
+          chat: describeCapability(snap, "chat"),
+          transcription: describeCapability(snap, "transcription"),
           providers: snap.providers,
-          disabledModels: snap.modelSettings?.disabled ?? [],
-          inUseModels: snap.modelSettings?.inUse ?? [],
-          voiceOverride: snap.voiceSettings?.override ?? storedVoiceOverride ?? null,
-          ...(snap.voiceSettings ? { voiceSettings: snap.voiceSettings } : {}),
-          quickPicks: snap.quickPicks,
-          catalogCount: snap.catalog.length,
-          catalogTruncated: snap.catalog.length > MAX_CATALOG_RETURNED,
-          catalog,
+          disabledModels: snap.models.disabled,
+          inUseModels: snap.models.inUse,
           updatedAt: snap.updatedAt,
-        };
-      } catch (error) {
-        return {
-          ok: false,
-          error: sanitizeErrorMessage(error, redactError),
-        };
-      }
-    },
-  });
-
-  const setAiModelOverride = defineTool({
-    name: "set_ai_model_override",
-    description:
-      "Pin an explicit AI provider and model override (validating against configured providers and router policy), or clear the override (clear: true) to return to automatic fallback ladder routing. Only invoke when the operator explicitly asks.",
-    activityLabel: (input) => {
-      const rec = isPlainObject(input) ? input : {};
-      if (rec.clear === true) return "Clearing AI model override";
-      const provider = typeof rec.provider === "string" ? rec.provider : "";
-      const model = typeof rec.model === "string" ? rec.model : "";
-      return provider && model
-        ? `Setting AI model override to ${provider}/${model}`
-        : "Updating AI model override";
-    },
-    jsonSchema: {
-      type: "object",
-      properties: {
-        provider: { type: "string" },
-        model: { type: "string" },
-        clear: { type: "boolean" },
-      },
-      additionalProperties: false,
-    },
-    execute: async (rawInput: {
-      provider?: string | null;
-      model?: string | null;
-      clear?: boolean;
-    }) => {
-      const pelenCtx = runtime.pelen;
-      if (!pelenCtx) {
-        return {
-          ok: false,
-          error: "AI settings are unavailable in this runtime.",
-        };
-      }
-      const input = isPlainObject(rawInput) ? rawInput : {};
-      const shouldClear =
-        input.clear === true ||
-        (input.provider === null && (input.model === null || input.model === undefined));
-
-      if (shouldClear) {
-        try {
-          const snap = await pelenCtx.aiSettingsService.resetOverride(OPERATOR_PRINCIPAL);
-          return {
-            ok: true,
-            cleared: true,
-            source: snap.source,
-            override: snap.override,
-            effective: snap.effective,
-          };
-        } catch (error) {
-          return {
-            ok: false,
-            error: sanitizeErrorMessage(error, redactError),
-          };
-        }
-      }
-
-      const provider = typeof input.provider === "string" ? input.provider.trim() : "";
-      const model = typeof input.model === "string" ? input.model.trim() : "";
-      if (!provider || !model) {
-        return {
-          ok: false,
-          error:
-            "Provide both non-empty provider and model to set an override, or pass clear: true to reset.",
-        };
-      }
-
-      const candidate: AiModelOverride = { provider, model };
-
-      try {
-        const status = await pelenCtx.router.status();
-        const providerEntry = status.providers.find(
-          (entry) => String(entry.provider) === provider,
-        );
-        if (!providerEntry) {
-          return {
-            ok: false,
-            error: `Unknown AI provider "${provider}".`,
-          };
-        }
-        if (!providerEntry.configured) {
-          return {
-            ok: false,
-            error: `AI provider "${provider}" is not configured (credentials missing).`,
-          };
-        }
-        if (pelenCtx.router.modelSettings?.allows(candidate) === false) {
-          return {
-            ok: false,
-            error: `Model "${provider}/${model}" is not allowed by router policy.`,
-          };
-        }
-
-        const snap = await pelenCtx.aiSettingsService.setOverride(
-          OPERATOR_PRINCIPAL,
-          candidate,
-        );
-        return {
-          ok: true,
-          cleared: false,
-          source: snap.source,
-          override: snap.override,
-          effective: snap.effective,
         };
       } catch (error) {
         return {
@@ -518,7 +404,7 @@ export function createSettingsTools(
   const updateAiLadder = defineTool({
     name: "update_ai_ladder",
     description:
-      "Update the ordered AI fallback routing ladder (array of { provider, model }) or reset it to the deployment default ladder (reset: true). Only invoke when the operator explicitly asks.",
+      "Update the ordered fallback ladder (array of { provider, model }, first step is the chosen model) of one capability, chat (default) or transcription (speech-to-text), or reset it to the deployment ladder (reset: true). Only invoke when the operator explicitly asks.",
     activityLabel: (input) => {
       const rec = isPlainObject(input) ? input : {};
       return rec.reset === true ? "Resetting AI fallback ladder" : "Updating AI fallback ladder";
@@ -526,6 +412,7 @@ export function createSettingsTools(
     jsonSchema: {
       type: "object",
       properties: {
+        capability: { type: "string", enum: ["chat", "transcription"] },
         routes: {
           type: "array",
           items: {
@@ -543,6 +430,7 @@ export function createSettingsTools(
       additionalProperties: false,
     },
     execute: async (rawInput: {
+      capability?: string;
       routes?: Array<{ provider?: string; model?: string }> | null;
       reset?: boolean;
     }) => {
@@ -553,31 +441,32 @@ export function createSettingsTools(
           error: "AI settings are unavailable in this runtime.",
         };
       }
-      const ladderService = pelenCtx.aiSettingsService.ladder;
-      if (!ladderService) {
-        return {
-          ok: false,
-          error: "AI fallback ladder editing is unavailable in this runtime.",
-        };
-      }
-
       const input = isPlainObject(rawInput) ? rawInput : {};
       const shouldReset = input.reset === true || input.routes === null;
+      const capability = input.capability ?? "chat";
+      if (capability !== "chat" && capability !== "transcription") {
+        return { ok: false, error: 'capability must be "chat" or "transcription".' };
+      }
+
+      const save = async (routes: AiRoute[] | null) => {
+        const current = await pelenCtx.aiSettingsStore.readLadder(OPERATOR_PRINCIPAL, capability);
+        const snap = await pelenCtx.aiSettingsService.saveLadder(OPERATOR_PRINCIPAL, {
+          capability,
+          expectedRevision: current.revision,
+          routes,
+        });
+        return {
+          ok: true,
+          reset: routes === null,
+          capability,
+          savedLadder: snap.capabilities[capability]?.ladder?.saved ?? null,
+          effective: snap.capabilities[capability]?.effective ?? null,
+        };
+      };
 
       if (shouldReset) {
         try {
-          const current = await pelenCtx.ladderStore.read(OPERATOR_PRINCIPAL);
-          const snap = await ladderService.save(OPERATOR_PRINCIPAL, {
-            expectedRevision: current.revision,
-            routes: null,
-          });
-          return {
-            ok: true,
-            reset: true,
-            ladder: snap.ladder,
-            ladderRoutes: snap.ladderRoutes ?? [],
-            effective: snap.effective,
-          };
+          return await save(null);
         } catch (error) {
           return {
             ok: false,
@@ -594,7 +483,7 @@ export function createSettingsTools(
         };
       }
 
-      const parsedRoutes: AiModelOverride[] = [];
+      const parsedRoutes: AiRoute[] = [];
       for (let i = 0; i < input.routes.length; i += 1) {
         const entry = input.routes[i];
         if (!isPlainObject(entry)) {
@@ -615,18 +504,7 @@ export function createSettingsTools(
       }
 
       try {
-        const current = await pelenCtx.ladderStore.read(OPERATOR_PRINCIPAL);
-        const snap = await ladderService.save(OPERATOR_PRINCIPAL, {
-          expectedRevision: current.revision,
-          routes: parsedRoutes,
-        });
-        return {
-          ok: true,
-          reset: false,
-          ladder: snap.ladder,
-          ladderRoutes: snap.ladderRoutes ?? [],
-          effective: snap.effective,
-        };
+        return await save(parsedRoutes);
       } catch (error) {
         return {
           ok: false,
@@ -639,7 +517,7 @@ export function createSettingsTools(
   const setModelDisabled = defineTool({
     name: "set_model_disabled",
     description:
-      "Disable or re-enable a specific provider/model in AI settings. Models currently referenced by an active override or ladder cannot be disabled until removed from active routing. Only invoke when the operator explicitly asks.",
+      "Disable or re-enable a specific provider/model in AI settings. Models currently referenced by an active ladder cannot be disabled until removed from it. Only invoke when the operator explicitly asks.",
     activityLabel: (input) => {
       const rec = isPlainObject(input) ? input : {};
       const action = rec.disabled === true ? "Disabling" : "Enabling";
@@ -692,18 +570,8 @@ export function createSettingsTools(
       }
 
       const disabled = input.disabled;
-      if (!pelenCtx.aiSettingsService.models?.editable) {
-        return {
-          ok: false,
-          provider,
-          model,
-          disabled,
-          error: "Disabled model settings are read-only or unavailable in this runtime.",
-        };
-      }
-
       try {
-        const snap = await pelenCtx.aiSettingsService.models.setEnabled(
+        const snap = await pelenCtx.aiSettingsService.setModelEnabled(
           OPERATOR_PRINCIPAL,
           {
             provider,
@@ -716,7 +584,7 @@ export function createSettingsTools(
           provider,
           model,
           disabled,
-          disabledModels: snap.modelSettings?.disabled ?? [],
+          disabledModels: snap.models.disabled,
         };
       } catch (error) {
         return {
@@ -724,162 +592,6 @@ export function createSettingsTools(
           provider,
           model,
           disabled,
-          error: sanitizeErrorMessage(error, redactError),
-        };
-      }
-    },
-  });
-
-  const setVoiceOverride = defineTool({
-    name: "set_voice_override",
-    description:
-      "Set or clear the server-side voice transcription (STT) provider and model override (mode: provider with provider and model, clear: true to reset, or browser/local to clear the server override). Only invoke when the operator explicitly asks.",
-    activityLabel: (input) => {
-      const rec = isPlainObject(input) ? input : {};
-      if (rec.clear === true) return "Clearing voice transcription override";
-      return "Updating voice transcription override";
-    },
-    jsonSchema: {
-      type: "object",
-      properties: {
-        mode: {
-          type: "string",
-          enum: ["browser", "local", "provider"],
-        },
-        provider: { type: "string" },
-        model: { type: "string" },
-        clear: { type: "boolean" },
-      },
-      additionalProperties: false,
-    },
-    execute: async (rawInput: {
-      mode?: string;
-      provider?: string;
-      model?: string;
-      clear?: boolean;
-    }) => {
-      const pelenCtx = runtime.pelen;
-      if (!pelenCtx) {
-        return {
-          ok: false,
-          error: "AI settings are unavailable in this runtime.",
-        };
-      }
-
-      const input = isPlainObject(rawInput) ? rawInput : {};
-      const mode = input.mode !== undefined ? String(input.mode).trim() : undefined;
-      if (mode !== undefined && !VOICE_MODES.has(mode)) {
-        return {
-          ok: false,
-          error: 'Invalid voice mode. Expected "browser", "local", or "provider".',
-        };
-      }
-
-      const provider = typeof input.provider === "string" ? input.provider.trim() : "";
-      const model = typeof input.model === "string" ? input.model.trim() : "";
-
-      const clearVoiceOverride = async () => {
-        if (pelenCtx.aiSettingsService.voice) {
-          if (!pelenCtx.aiSettingsService.voice.editable) {
-            throw new Error("Voice transcription settings are read-only in this runtime.");
-          }
-          const snap = await pelenCtx.aiSettingsService.voice.resetOverride(
-            OPERATOR_PRINCIPAL,
-          );
-          return {
-            voiceOverride: snap.voiceSettings?.override ?? null,
-            effective: snap.voiceSettings?.effective ?? null,
-            source: snap.voiceSettings?.source ?? "defaults",
-          };
-        }
-        if (pelenCtx.setVoiceOverride) {
-          await pelenCtx.setVoiceOverride(OPERATOR_PRINCIPAL, null);
-          return {
-            voiceOverride: null,
-            effective: null,
-            source: "defaults" as const,
-          };
-        }
-        throw new Error("Voice override persistence is not configured in this runtime.");
-      };
-
-      if (input.clear === true) {
-        try {
-          const cleared = await clearVoiceOverride();
-          return {
-            ok: true,
-            cleared: true,
-            ...cleared,
-          };
-        } catch (error) {
-          return {
-            ok: false,
-            error: sanitizeErrorMessage(error, redactError),
-          };
-        }
-      }
-
-      if (mode === "browser" || mode === "local") {
-        if (provider || model) {
-          return {
-            ok: false,
-            error: `provider and model only apply to server-side "provider" voice transcription, not "${mode}" mode.`,
-          };
-        }
-        try {
-          const cleared = await clearVoiceOverride();
-          return {
-            ok: true,
-            cleared: true,
-            mode,
-            ...cleared,
-            note: `Cleared server-side provider voice override. Voice mode "${mode}" is controlled in the browser under Settings -> Voice.`,
-          };
-        } catch (error) {
-          return {
-            ok: false,
-            error: sanitizeErrorMessage(error, redactError),
-          };
-        }
-      }
-
-      if (!provider || !model) {
-        return {
-          ok: false,
-          error:
-            'Provide both provider and model for server-side voice transcription, mode ("browser" or "local"), or clear: true to reset.',
-        };
-      }
-
-      try {
-        if (pelenCtx.aiSettingsService.voice) {
-          if (!pelenCtx.aiSettingsService.voice.editable) {
-            return {
-              ok: false,
-              error: "Voice override editing is not enabled in this runtime.",
-            };
-          }
-          const snap = await pelenCtx.aiSettingsService.voice.setOverride(
-            OPERATOR_PRINCIPAL,
-            { provider, model },
-          );
-          return {
-            ok: true,
-            cleared: false,
-            mode: "provider",
-            source: snap.voiceSettings?.source ?? "override",
-            voiceOverride: snap.voiceSettings?.override ?? { provider, model },
-            effective: snap.voiceSettings?.effective ?? null,
-          };
-        }
-
-        return {
-          ok: false,
-          error: "Server-side speech-to-text transcription is not configured on this router.",
-        };
-      } catch (error) {
-        return {
-          ok: false,
           error: sanitizeErrorMessage(error, redactError),
         };
       }
@@ -893,9 +605,7 @@ export function createSettingsTools(
     updateAuditPrompt,
     resetAuditPrompt,
     getAiSettings,
-    setAiModelOverride,
     updateAiLadder,
     setModelDisabled,
-    setVoiceOverride,
   ] as const;
 }

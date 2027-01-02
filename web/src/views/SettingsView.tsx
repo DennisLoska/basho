@@ -1,18 +1,34 @@
-import { createEffect, createMemo, createSignal, Show, type Accessor, type JSX } from "solid-js";
 import {
-  AiSettingsPanel,
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  Match,
+  Show,
+  Switch,
+  type Accessor,
+  type JSX,
+} from "solid-js";
+import {
+  ActiveRoute,
+  AiSettingsAlert,
+  AiSettingsProvider,
   Alert,
   AlertDescription,
   AlertTitle,
   Badge,
+  BrowserSpeechSettings,
   Button,
+  CapabilityLabel,
   Card,
   CardContent,
   CardDescription,
   CardFooter,
   CardHeader,
   CardTitle,
-  ChatSettingsPanel,
+  ChatPreferences,
+  createAiSettings,
+  FallbackLadderEditor,
   Field,
   HStack,
   IconClock,
@@ -20,14 +36,19 @@ import {
   IconRefresh,
   IconShield,
   IconSliders,
+  LocalVoiceModels,
+  ModelManager,
+  ModelPicker,
   PageHeader,
+  ProviderStatusList,
   Skeleton,
   Tabs,
   TabsContent,
   TabsList,
   TabsTrigger,
   Textarea,
-  toast,
+  VadSettings,
+  VoiceModeSelect,
   VStack,
   type VoiceController,
 } from "@pelen/kit/ui";
@@ -35,6 +56,32 @@ import { SecurityScheduleSettingsTab } from "../components/security/SecuritySche
 import type { SecurityStore } from "../stores/security";
 
 const MAX_PROMPT_CHARS = 8_000;
+const AI_CAPABILITIES = ["chat", "transcription"] as const;
+
+function CapabilityCard(props: { capability: (typeof AI_CAPABILITIES)[number] }): JSX.Element {
+  return (
+    <Card>
+      <CardHeader>
+        <CapabilityLabel capability={props.capability} as="h3" description />
+      </CardHeader>
+      <CardContent class="grid gap-5">
+        <ActiveRoute capability={props.capability} />
+        <ModelPicker capability={props.capability} />
+      </CardContent>
+    </Card>
+  );
+}
+
+function SettingsCard(props: { title: string; children: JSX.Element }): JSX.Element {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{props.title}</CardTitle>
+      </CardHeader>
+      <CardContent class="grid gap-5">{props.children}</CardContent>
+    </Card>
+  );
+}
 
 export type SettingsTabId = "ai" | "chat" | "security" | "prompt";
 
@@ -50,6 +97,8 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
   const [localTab, setLocalTab] = createSignal<SettingsTabId>("ai");
   const [draftPrompt, setDraftPrompt] = createSignal("");
   const [promptDirty, setPromptDirty] = createSignal(false);
+
+  const aiSettings = createAiSettings({ apiBase: "/api", fetch: props.authorizedFetch });
 
   const activeTab = () => (props.activeTab ? props.activeTab() : localTab());
   const setActiveTab = (tab: SettingsTabId): void => {
@@ -175,34 +224,69 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
         </TabsList>
 
         <TabsContent value="ai">
-          <AiSettingsPanel
-            apiBase="/api"
-            fetch={props.authorizedFetch}
-            capabilities={["chat"]}
-            onSaveOverride={(override) => {
-              toast({
-                title: "Default AI model updated",
-                description: `Security audits and auditor chat now prefer ${override.provider}/${override.model}.`,
-                variant: "success",
-              });
-            }}
-            onResetOverride={() => {
-              toast({
-                title: "AI model reset",
-                description: "Reverted to deployment fallback defaults.",
-                variant: "success",
-              });
-            }}
-          />
+          <AiSettingsProvider settings={aiSettings}>
+            <div class="grid gap-5">
+              <AiSettingsAlert />
+              <div class="grid items-start gap-5 lg:grid-cols-2">
+                <For each={AI_CAPABILITIES}>
+                  {(capability) => <CapabilityCard capability={capability} />}
+                </For>
+              </div>
+              <div class="grid items-start gap-5 lg:grid-cols-2">
+                <For each={AI_CAPABILITIES}>
+                  {(capability) => (
+                    <Card>
+                      <CardHeader>
+                        <CapabilityLabel capability={capability} as="h3" />
+                        <CardDescription>Fallback order</CardDescription>
+                      </CardHeader>
+                      <CardContent>
+                        <FallbackLadderEditor capability={capability} />
+                      </CardContent>
+                    </Card>
+                  )}
+                </For>
+              </div>
+              <SettingsCard title="Providers">
+                <ProviderStatusList />
+              </SettingsCard>
+              <SettingsCard title="Models">
+                <ModelManager searchable />
+              </SettingsCard>
+            </div>
+          </AiSettingsProvider>
         </TabsContent>
 
         <TabsContent value="chat">
-          <ChatSettingsPanel
-            apiBase="/api"
-            fetch={props.authorizedFetch}
-            sections={{ attachments: false }}
-            {...(props.voice ? { voiceController: props.voice } : {})}
-          />
+          <AiSettingsProvider settings={aiSettings}>
+            <div class="grid gap-5">
+              <SettingsCard title="Chat">
+                <ChatPreferences fields={["floatingButton", "speechToText"]} />
+              </SettingsCard>
+              <Show when={props.voice}>
+                {(voice) => (
+                  <SettingsCard title="Speech to text">
+                    <VoiceModeSelect controller={voice()} />
+                    <Switch>
+                      <Match when={voice().requestedMode() === "browser"}>
+                        <BrowserSpeechSettings controller={voice()} />
+                      </Match>
+                      <Match when={voice().requestedMode() === "local"}>
+                        <LocalVoiceModels controller={voice()} />
+                      </Match>
+                      <Match when={voice().requestedMode() === "provider"}>
+                        <ActiveRoute capability="transcription" />
+                        <ModelPicker capability="transcription" />
+                      </Match>
+                    </Switch>
+                  </SettingsCard>
+                )}
+              </Show>
+              <SettingsCard title="Voice activity detection">
+                <VadSettings />
+              </SettingsCard>
+            </div>
+          </AiSettingsProvider>
         </TabsContent>
 
         <TabsContent value="security">

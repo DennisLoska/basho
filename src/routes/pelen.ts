@@ -8,7 +8,7 @@ import {
 } from "../security/auditor-chat";
 import type { SecurityAuth } from "../security/auth";
 import { redactSecrets } from "../security/config";
-import { resolveEffectiveAuditRouting, type SecurityRuntime } from "../security/runtime";
+import type { SecurityRuntime } from "../security/runtime";
 
 export interface PelenRouterOptions {
   runtime: SecurityRuntime;
@@ -118,39 +118,12 @@ export function createBashoPelenRouter(options: PelenRouterOptions): Hono {
     ...options.deps,
     redactError: options.deps?.redactError ?? pelenCtx.redactError,
   });
-  const ladderService = pelenCtx.aiSettingsService.ladder;
   const chatEngine = createChatEngine<string>({
     router: pelenCtx.router,
     store: pelenCtx.chatSessionStore,
     agent,
     maxToolSteps: 12,
-    resolveRouting: ladderService
-      ? (ctx) =>
-          resolveEffectiveAuditRouting({
-            router: pelenCtx.router,
-            aiSettingsService: pelenCtx.aiSettingsService,
-            ladderStore: pelenCtx.ladderStore,
-            disabledModelStore: pelenCtx.disabledModelStore,
-            principal: ctx,
-          })
-      : async (ctx) => {
-          const override = await pelenCtx.getOverride(ctx);
-          if (override && (pelenCtx.router.modelSettings?.allows(override) ?? true)) {
-            if (typeof pelenCtx.router.status === "function") {
-              try {
-                const status = await pelenCtx.router.status();
-                const configured = status.providers.some(
-                  (entry) => String(entry.provider) === override.provider && entry.configured,
-                );
-                if (!configured) return {};
-              } catch {
-                // Status check failure falls back to modelSettings.allows().
-              }
-            }
-            return { override };
-          }
-          return {};
-        },
+    resolveLadder: (ctx) => pelenCtx.aiSettingsService.routes(ctx, "chat"),
     onError: (err) => {
       console.warn("[pelen:chat]", safeErrorMessage(err));
     },
@@ -178,23 +151,7 @@ export function createBashoPelenRouter(options: PelenRouterOptions): Hono {
     },
     settings: aiSettingsFeature<string>({
       router: pelenCtx.router,
-      getOverride: pelenCtx.getOverride,
-      setOverride: pelenCtx.setOverride,
-      ...(pelenCtx.router.transcriptionSettings
-        ? {
-            voice:
-              pelenCtx.getVoiceOverride && pelenCtx.setVoiceOverride
-                ? {
-                    getOverride: pelenCtx.getVoiceOverride,
-                    setOverride: pelenCtx.setVoiceOverride,
-                  }
-                : true,
-          }
-        : {}),
-      ladder: { store: pelenCtx.ladderStore },
-      models: { store: pelenCtx.disabledModelStore },
-      quickPicks: pelenCtx.quickPicks,
-      ...(pelenCtx.defaultRoute ? { defaults: pelenCtx.defaultRoute } : {}),
+      store: pelenCtx.aiSettingsStore,
     }),
     chat: chatFeature<string>({
       engine: chatEngine,

@@ -28,7 +28,7 @@ import {
 } from "../../src/security/chat-tools/system-tools";
 import { createDemoSecurityRuntime } from "../../src/security/demo";
 import {
-  createBashoAiSettingsStores,
+  createBashoAiSettingsStore,
   createBashoChatSessionStore,
 } from "../../src/security/pelen-stores";
 import type { SecurityRuntime } from "../../src/security/runtime";
@@ -1395,10 +1395,8 @@ describe("Security Auditor agent registration, guardrails, and /api/chat integra
         "update_audit_prompt",
         "reset_audit_prompt",
         "get_ai_settings",
-        "set_ai_model_override",
         "update_ai_ladder",
         "set_model_disabled",
-        "set_voice_override",
       ]);
       expect(agent.maxToolSteps).toBe(12);
 
@@ -1624,14 +1622,11 @@ describe("Security Auditor agent registration, guardrails, and /api/chat integra
       env: {},
     });
 
-    const aiStores = createBashoAiSettingsStores<string>(store);
+    const aiStore = createBashoAiSettingsStore<string>(store);
     const chatSessionStore = createBashoChatSessionStore<string>(store);
     const aiSettingsService = createAiSettingsService<string>({
       router,
-      getOverride: aiStores.getOverride,
-      setOverride: aiStores.setOverride,
-      ladderStore: aiStores.ladderStore,
-      disabledModelStore: aiStores.disabledModelStore,
+      store: aiStore,
     });
 
     const liveLikeRuntime: SecurityRuntime = {
@@ -1639,11 +1634,7 @@ describe("Security Auditor agent registration, guardrails, and /api/chat integra
       pelen: {
         router,
         aiSettingsService,
-        getOverride: aiStores.getOverride,
-        setOverride: aiStores.setOverride,
-        ladderStore: aiStores.ladderStore,
-        disabledModelStore: aiStores.disabledModelStore,
-        quickPicks: [],
+        aiSettingsStore: aiStore,
         chatSessionStore,
       },
     };

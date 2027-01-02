@@ -11,8 +11,6 @@ import {
   DataTable,
   EmptyState,
   IconClock,
-  ScrollArea,
-  ScrollBar,
   Select,
   Switch,
   type BarChartItem,
@@ -205,25 +203,14 @@ export function SecurityActivityTab(props: SecurityActivityTabProps): JSX.Elemen
               />
             }
           >
-            <ScrollArea
-              orientation="horizontal"
-              class="w-full"
-              role="region"
-              aria-label="24-hour security activity chart"
-              tabIndex={0}
-            >
-              <div class="min-w-[640px]">
-                <BarChart
-                  orientation="vertical"
-                  data={chartData()}
-                  series={ACTIVITY_SERIES}
-                  height={220}
-                  ariaLabel="24-hour security signal and noise event counts"
-                  class="border-0 bg-transparent p-0 shadow-none"
-                />
-              </div>
-              <ScrollBar orientation="horizontal" />
-            </ScrollArea>
+            <BarChart
+              orientation="vertical"
+              data={chartData()}
+              series={ACTIVITY_SERIES}
+              height={220}
+              ariaLabel="24-hour security signal and noise event counts"
+              class="border-0 bg-transparent p-0 shadow-none"
+            />
           </Show>
         </CardContent>
       </Card>

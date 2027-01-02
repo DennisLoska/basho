@@ -26,8 +26,7 @@ import type {
   ToolDefinition,
 } from "@pelen/kit/ai";
 import { fileCooldownStore } from "@pelen/kit/ai/fs";
-import type { AiModelOverride, AiQuickPick } from "@pelen/kit/chat";
-import type { AiChatRouting } from "@pelen/kit/chat/server";
+import type { AiRoute } from "@pelen/kit/chat";
 import type { AiProviderClient, AiToolCall, AiTurnRequest, AiTurnResponse } from "./ai-analyst";
 import { isLocalOrPrivateHost, redactSecrets } from "./config";
 import type { HttpFetcher, SecuritySecrets, SecuritySettings } from "./types";
@@ -37,7 +36,8 @@ export interface AiProviderClientOptions {
   cooldowns?: CooldownStore;
   timeoutMs?: number;
   router?: SecurityAiRouterBundle;
-  resolveRouting?: () => Promise<AiChatRouting> | AiChatRouting;
+  /** The operator's saved chat ladder, or `undefined` for the deployment routing. */
+  resolveLadder?: () => Promise<readonly AiRoute[] | undefined>;
 }
 
 export interface SecurityAiRouterBundle {
@@ -47,8 +47,8 @@ export interface SecurityAiRouterBundle {
   hasConfiguredProvider: boolean;
   catalog: ReadonlyMap<string, readonly string[]>;
   providerAllowlists: ReadonlyMap<string, readonly string[]>;
-  quickPicks: readonly AiQuickPick[];
-  defaultRoute?: AiModelOverride;
+  /** First step of the deployment ladder when the config file names a model. */
+  defaultRoute?: AiRoute;
   cooldowns: CooldownStore;
   timeoutMs: number;
   session?: AsyncLocalStorage<string>;
@@ -580,118 +580,6 @@ function modelDefs(ids: readonly string[]): ModelDefinition[] {
   }));
 }
 
-export function buildSecurityQuickPicks(
-  settings: SecuritySettings,
-  configuredProviderIds: ReadonlySet<string>,
-): readonly AiQuickPick[] {
-  if (settings.ai.provider === "openai-compatible") {
-    const model = settings.ai.model ?? DEFAULT_GO_MODEL;
-    const cleanModel =
-      model.startsWith("opencode-go/") && model.length > "opencode-go/".length
-        ? model.slice("opencode-go/".length)
-        : model;
-    return [
-      {
-        id: "custom-default",
-        label: cleanModel,
-        description: "Custom OpenAI-compatible endpoint",
-        provider: "openai-compatible",
-        model: cleanModel,
-      },
-    ];
-  }
-
-  const picks: AiQuickPick[] = [];
-  if (configuredProviderIds.has("opencode-go")) {
-    picks.push({
-      id: "go-deepseek-flash",
-      label: "DeepSeek V4.1 Flash",
-      description: "Default · OpenCode Go subscription",
-      provider: "opencode-go",
-      model: DEFAULT_GO_MODEL,
-    });
-  }
-  if (configuredProviderIds.has("openai")) {
-    picks.push(
-      {
-        id: "openai-luna",
-        label: "GPT-6 Luna",
-        description: "Fast · OpenAI",
-        provider: "openai",
-        model: "gpt-6-luna",
-      },
-      {
-        id: "openai-sol",
-        label: "GPT-6.2 Sol",
-        description: "Flagship · OpenAI",
-        provider: "openai",
-        model: "gpt-6.2-sol",
-      },
-    );
-  }
-  if (configuredProviderIds.has("anthropic")) {
-    picks.push(
-      {
-        id: "anthropic-haiku",
-        label: "Claude Haiku 5.5",
-        description: "Fast · Anthropic",
-        provider: "anthropic",
-        model: "claude-haiku-5-5",
-      },
-      {
-        id: "anthropic-sonnet",
-        label: "Claude Sonnet 5.5",
-        description: "Balanced · Anthropic",
-        provider: "anthropic",
-        model: "claude-sonnet-5-5",
-      },
-      {
-        id: "anthropic-opus",
-        label: "Claude Opus 5.5",
-        description: "Deep · Anthropic",
-        provider: "anthropic",
-        model: "claude-opus-5-5",
-      },
-    );
-  }
-  if (configuredProviderIds.has("gemini")) {
-    picks.push(
-      {
-        id: "gemini-3-8-flash",
-        label: "Gemini 3.8 Flash",
-        description: "Default · Google Gemini",
-        provider: "gemini",
-        model: DEFAULT_GEMINI_MODEL,
-      },
-      {
-        id: "gemini-4-hydrogen",
-        label: "Gemini 4 Hydrogen",
-        description: "Fast · Google Gemini",
-        provider: "gemini",
-        model: "gemini-4-hydrogen",
-      },
-      {
-        id: "gemini-4-carbon",
-        label: "Gemini 4 Carbon",
-        description: "Flagship · Google Gemini",
-        provider: "gemini",
-        model: "gemini-4-carbon",
-      },
-    );
-  }
-  if (configuredProviderIds.has("lmstudio")) {
-    const lmModel = settings.ai.lmstudioModel?.trim() || DEFAULT_LMSTUDIO_MODEL;
-    picks.push({
-      id: "lmstudio-local",
-      label: lmModel,
-      description: "Local · LM Studio",
-      provider: "lmstudio",
-      model: lmModel,
-    });
-  }
-  return picks;
-}
-
 export function createSecurityAiRouter(
   settings: SecuritySettings,
   secrets: SecuritySecrets,
@@ -879,7 +767,7 @@ export function createSecurityAiRouter(
     }
   }
 
-  let defaultRoute: AiModelOverride | undefined;
+  let defaultRoute: AiRoute | undefined;
   if (settings.ai.provider === "kerf" && settings.ai.model !== undefined) {
     try {
       const resolved = resolveModel(
@@ -918,7 +806,10 @@ export function createSecurityAiRouter(
     fallback,
     // In kerf mode, restrict default server STT routing to OpenAI so a local LM Studio
     // chat LLM (registered as openai-compatible) is not treated as an active STT route.
-    ...(settings.ai.provider === "kerf" ? { transcription: { routes: ["openai"] } } : {}),
+    // Gemini names its model because the kit's default Gemini STT model is gone (404).
+    ...(settings.ai.provider === "kerf"
+      ? { transcription: { routes: ["openai", { provider: "gemini", model: DEFAULT_GEMINI_MODEL }] } }
+      : {}),
     policy: ROUTING_POLICY,
     cooldowns,
     timeoutMs,
@@ -932,7 +823,6 @@ export function createSecurityAiRouter(
     hasConfiguredProvider: configuredProviderIds.size > 0,
     catalog,
     providerAllowlists,
-    quickPicks: buildSecurityQuickPicks(settings, configuredProviderIds),
     ...(defaultRoute ? { defaultRoute } : {}),
     cooldowns,
     timeoutMs,
@@ -969,36 +859,20 @@ export function createAiProviderClient(
         try {
           if (request.signal.aborted) throw new PelenError("aborted");
 
-          const dynamicRouting = config.resolveRouting
-            ? await config.resolveRouting()
-            : undefined;
-
-          const dynamicOverride =
-            dynamicRouting?.override &&
-            configuredProviderIds.has(dynamicRouting.override.provider) &&
-            (router.modelSettings?.allows(dynamicRouting.override) ?? true)
-              ? dynamicRouting.override
-              : undefined;
-          let validDynamicLadder: readonly AiModelOverride[] | undefined;
-          if (dynamicRouting?.ladder && dynamicRouting.ladder.length > 0) {
+          const savedLadder = config.resolveLadder ? await config.resolveLadder() : undefined;
+          let ladder: readonly AiRoute[] | undefined;
+          if (savedLadder && savedLadder.length > 0) {
             try {
-              router.ladderSettings?.validateLadder(dynamicRouting.ladder);
-              validDynamicLadder = dynamicRouting.ladder;
+              router.ladderSettings?.validateLadder(savedLadder);
+              ladder = savedLadder;
             } catch {
-              validDynamicLadder = undefined;
+              ladder = undefined;
             }
           }
 
           let routeSelection: Partial<RequestOptions> = {};
-          if (dynamicOverride) {
-            routeSelection = {
-              provider: dynamicOverride.provider,
-              model: dynamicOverride.model,
-              fallback: true,
-              ...(validDynamicLadder ? { ladder: validDynamicLadder } : {}),
-            };
-          } else if (validDynamicLadder) {
-            routeSelection = { ladder: validDynamicLadder };
+          if (ladder) {
+            routeSelection = { ladder };
           } else if (settings.ai.provider === "kerf" && settings.ai.model !== undefined) {
             routeSelection = resolveModel(
               settings.ai.model,
