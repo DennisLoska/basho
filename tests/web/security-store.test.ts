@@ -2531,7 +2531,7 @@ describe("web/src/stores/security hardening", () => {
     expect(appSrc).toContain("<ChatSettingsProvider");
     expect(appSrc).toContain("createVoiceController");
     expect(appSrc).toContain("FloatingVadButton");
-    expect(appSrc).toMatch(/<FloatingVadButton\s+controller=\{voice\}\s+hidden=\{!signedIn\(\)\}/);
+    expect(appSrc).toMatch(/<FloatingVadButton\s+controller=\{voice\}[\s\S]*?hidden=\{!signedIn\(\) \|\|/);
     expect(appSrc).toContain("onVadTranscript");
     expect(appSrc).toContain("migrateChatPreferences(localStorage)");
     expect(appSrc).toContain("createProviderTranscriber");

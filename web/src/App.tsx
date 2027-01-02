@@ -495,7 +495,8 @@ function AppContent(): JSX.Element {
 
       <FloatingVadButton
         controller={voice}
-        hidden={!signedIn()}
+        // On /chat it would cover the history list; the composer there has its own VAD toggle.
+        hidden={!signedIn() || currentPath() === "/chat"}
         {...(signedIn() ? {} : { shortcut: false as const })}
       />
       <ChatLauncher
